@@ -1,40 +1,56 @@
-<div align="center" markdown="1">
+# Meshtastic Next
 
-<img src=".github/meshtastic_logo.png" alt="Meshtastic Logo" width="80"/>
-<h1>Meshtastic Firmware</h1>
+Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.com/meshtastic/firmware) built primarily for the **[Elecrow ThinkNode M9](https://meshtastic.org/docs/hardware/devices/elecrow/thinknode/)**. It pairs a keyboard-driven **FlipCTL UI** with **offline vector maps** in the classic Garmin IMG format. You can message a peer, check its signal and see its last reported position without a phone or an internet connection.
 
-![GitHub release downloads](https://img.shields.io/github/downloads/meshtastic/firmware/total)
-[![CI](https://img.shields.io/github/actions/workflow/status/meshtastic/firmware/main_matrix.yml?branch=master&label=actions&logo=github&color=yellow)](https://github.com/meshtastic/firmware/actions/workflows/ci.yml)
-[![CLA assistant](https://cla-assistant.io/readme/badge/meshtastic/firmware)](https://cla-assistant.io/meshtastic/firmware)
-[![Fiscal Contributors](https://opencollective.com/meshtastic/tiers/badge.svg?label=Fiscal%20Contributors&color=deeppink)](https://opencollective.com/meshtastic/)
-[![Vercel](https://img.shields.io/static/v1?label=Powered%20by&message=Vercel&style=flat&logo=vercel&color=000000)](https://vercel.com?utm_source=meshtastic&utm_campaign=oss)
-[![MemBrowse](https://membrowse.com/badge.svg)](https://membrowse.com/public/meshtastic/firmware)
+<p align="center">
+  <img src="images/m9/thinknode-m9.png" width="760" alt="Two ThinkNode M9 mockups showing the FlipCTL home screen and an offline vector map of Podgorica near Millennium Bridge">
+</p>
 
-<a href="https://trendshift.io/repositories/5524" target="_blank"><img src="https://trendshift.io/api/badge/repositories/5524" alt="meshtastic%2Ffirmware | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+*ThinkNode M9 mockups with 320 × 240 emulator captures. The map uses real OpenStreetMap data. Node positions and radio readings are simulated.*
 
-</div>
+## FlipCTL on the M9
 
-</div>
+The [FlipCTL](https://github.com/flipperdevices/flipctl-slint) interface runs on Slint and writes directly to the M9 display. The firmware keeps the black-and-orange UI in a 1-bit buffer and allocates a separate 16-color buffer only while a map is open. It sends changed parts of the screen over SPI.
 
-<div align="center">
-	<a href="https://meshtastic.org">Website</a>
-	-
-	<a href="https://meshtastic.org/docs/">Documentation</a>
-</div>
+| Node details | Channels | MeshWork demo |
+| :---: | :---: | :---: |
+| ![Peer distance, hop count, RSSI, SNR and battery level](images/m9/detail.png) | ![Channel list showing default and custom keys](images/m9/channels.png) | ![MeshWork demo showing approvals, tasks and projects](images/m9/work.png) |
 
-## Overview
+From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a peer, then **Enter** again to open a direct chat. In a conversation, hold **Enter** to read a long message one page at a time.
 
-This repository contains the official device firmware for Meshtastic, an open-source LoRa mesh networking project designed for long-range, low-power communication without relying on internet or cellular infrastructure. The firmware supports various hardware platforms, including ESP32, nRF52, RP2040/RP2350, and Linux-based devices.
+## Offline maps
 
-Meshtastic enables text messaging, location sharing, and telemetry over a decentralized mesh network, making it ideal for outdoor adventures, emergency preparedness, and remote operations.
+| Node positions | Podgorica at city scale | Morača riverfront |
+| :---: | :---: | :---: |
+| ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Podgorica road network and rivers at zoom 12](images/m9/podgorica12.png) | ![Streets, parks and points of interest along the Morača at zoom 15](images/m9/podgorica15.png) |
 
-### Get Started
+- **Without a card**, press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
+- **With a microSD card**, place a compatible map at `/Garmin/gmapsupp.img` and press **Map**. Use the arrow keys to pan, **+** and **−** to zoom, and **C** to center on your position. Press **T** to switch between the two views.
 
-- 🔧 **[Building Instructions](https://meshtastic.org/docs/development/firmware/build)** - Learn how to compile the firmware from source.
-- ⚡ **[Flashing Instructions](https://meshtastic.org/docs/getting-started/flashing-firmware/)** - Install or update the firmware on your device.
+North stays at the top. The blue arrow marks your position and currently points north regardless of travel direction. Blue pins show other nodes. On the node map, magenta highlights the selected peer.
 
-Join our community and help improve Meshtastic! 🚀
+### Garmin IMG compatibility
 
-## Stats
+The [Podgorica map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) shows how to turn an OpenStreetMap extract into a Garmin-compatible vector map with [mkgmap](https://www.mkgmap.org.uk/) and the included style. The M9 renders roads, waterways, land cover, place names and selected points of interest from the file.
 
-![Alt](https://repobeats.axiom.co/api/embed/8025e56c482ec63541593cc5bd322c19d5c0bdcf.svg "Repobeats analytics image")
+The reader supports a **single classic, unencrypted IMG map** with contiguous TRE, RGN and LBL sections and 8-bit labels. It does not support NT/GMP maps, multi-map archives, custom TYP styles or turn-by-turn routing.
+
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The Podgorica example uses the [Geofabrik Montenegro extract](https://download.geofabrik.de/europe/montenegro/index.html).
+
+## Build for ThinkNode M9
+
+Install [PlatformIO](https://platformio.org/) and the [Espressif Rust toolchain](https://github.com/esp-rs/espup). Load the environment generated by `espup`, then run the following commands.
+
+```sh
+git clone --recurse-submodules https://github.com/D4rk4/Meshtastic-next.git
+cd Meshtastic-next
+pio run -e thinknode_m9-slint
+```
+
+The build produces firmware in `.pio/build/thinknode_m9-slint/`. Use a Meshtastic client to set your region and radio configuration. The [M9 firmware guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md) covers the keyboard controls, memory layout, alternate build targets and host simulator.
+
+**Hardware status.** The firmware builds for ESP32-S3 and the UI has been tested in the host simulator. Display behavior, radio traffic and microSD performance still need verification on a physical M9.
+
+## Credits and license
+
+This fork builds on [Meshtastic](https://meshtastic.org/) and [Flipper Devices’ FlipCTL](https://github.com/flipperdevices/flipctl-slint). See the [firmware license](LICENSE) and [UI and font credits](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md#sources).
