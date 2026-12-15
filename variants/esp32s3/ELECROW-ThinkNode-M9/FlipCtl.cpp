@@ -5,6 +5,7 @@
 #ifdef M9_SLINT
 #include "slint/Atlas.h"
 #include "slint/Display.h"
+#include "slint/ListFrame.h"
 #endif
 #include "input/DiacriticRotation.h"
 #include <cmath>
@@ -266,7 +267,7 @@ class Screen
         unsigned n = count();
         cursor.index = n ? std::min(cursor.index, n - 1) : 0;
 #ifdef M9_SLINT
-        rendered = !lv_obj_is_hidden(root) && renderSlint();
+        rendered = !lv_obj_is_hidden(root) && renderPage();
 #endif
         lv_obj_invalidate(root);
         lastUpdate = lv_tick_get();
@@ -403,6 +404,7 @@ class Screen
 
 #ifdef M9_SLINT
 #include "slint/Screen.inc"
+#include "slint/Pages.inc"
 #endif
 
     void openMap(uint32_t id = 0)
@@ -622,7 +624,11 @@ class Screen
     void draw(Paint &p);
     void drawLegacy(Paint &p, const Status &s);
     void dashboard(Paint &p, const Status &s);
-    void list(Paint &p, const Status &s);
+    template <class Painter> void list(Painter &p, const Status &s);
+    static constexpr const char *METRICS[] = {"Distance", "Route", "RSSI", "SNR", "Battery", "Channel"};
+    std::array<std::string, 6> metrics(const Status &s, const NodeRecord &node) const;
+    void message(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const;
+    static std::string draftLine(std::string draft, unsigned pos);
     void detail(Paint &p, const Status &s);
     void conversation(Paint &p);
 
@@ -761,6 +767,32 @@ void Screen::draw(Paint &p)
         p.right(314, 5, 82, "Back", 12, AMBER);
         return;
     }
+#ifdef M9_SLINT
+    if (rendered) {
+        display.draw(p, cursor.page == Page::Map);
+        const bool home = cursor.page == Page::Home;
+        const int pitch = home ? 24 : rowHeight;
+        for (unsigned i = 0; i < rowIcons.size(); ++i) {
+            const auto strip = home ? ICONS[i] : rowIcons[i];
+            const bool selected = home ? i == cursor.index : int(i) == activeRow;
+            if (!strip.empty())
+                p.icon(strip, 11 + (14 - int(strip.front().header.w)) / 2,
+                       (home ? 71 : rowTop) + i * pitch + (pitch - int(strip.front().header.h)) / 2, selected,
+                       selected ? AMBER : INK);
+        }
+    } else
+#endif
+    {
+        drawLegacy(p, s);
+    }
+    if (notice) {
+        p.box(14, 182, 292, 33, INK, 4);
+        p.text(18, 190, 284, notice, 14, AMBER, LV_TEXT_ALIGN_CENTER);
+    }
+}
+
+void Screen::drawLegacy(Paint &p, const Status &s)
+{
     if (cursor.page != Page::Map)
         p.box(0, 0, WIDTH, HEIGHT, AMBER);
     p.box(0, 0, WIDTH, 16);
@@ -785,32 +817,6 @@ void Screen::draw(Paint &p)
         p.icon(icons::BoltOutline, 302, 3);
         p.icon(icons::Bolt, 302, 3, false, AMBER);
     }
-#ifdef M9_SLINT
-    if (rendered && (cursor.page == Page::Home || cursor.page == Page::Map || cursor.page == Page::Atlas)) {
-        display.draw(p, cursor.page == Page::Map);
-        if (cursor.page == Page::Home) {
-            for (unsigned i = 0; i < std::size(ICONS); ++i) {
-                const auto strip = ICONS[i];
-                if (!strip.empty())
-                    p.icon(strip, 11 + (14 - int(strip.front().header.w)) / 2,
-                           71 + i * 24 + (24 - int(strip.front().header.h)) / 2, i == cursor.index,
-                           i == cursor.index ? AMBER : INK);
-            }
-        }
-    } else {
-        drawLegacy(p, s);
-    }
-#else
-    drawLegacy(p, s);
-#endif
-    if (notice) {
-        p.box(14, 182, 292, 33, INK, 4);
-        p.text(18, 190, 284, notice, 14, AMBER, LV_TEXT_ALIGN_CENTER);
-    }
-}
-
-void Screen::drawLegacy(Paint &p, const Status &s)
-{
     switch (cursor.page) {
     case Page::Work:
         meshwork::draw(p);
@@ -895,7 +901,7 @@ void Screen::dashboard(Paint &p, const Status &s)
     p.footer("Chats", "Map", "Preset", "Open");
 }
 
-void Screen::list(Paint &p, const Status &s)
+template <class Painter> void Screen::list(Painter &p, const Status &s)
 {
     const auto page = cursor.page;
     const unsigned n = count();
@@ -935,12 +941,9 @@ void Screen::list(Paint &p, const Status &s)
                             : page == Page::Channels ? "No active channels"
                             : page == Page::Quick    ? "No replies configured"
                                                      : "No messages yet";
-        p.text(5, 96, 310, empty, 16, INK, LV_TEXT_ALIGN_CENTER);
-        p.text(5, 121, 310,
-               page == Page::Chats                 ? "Press Enter to choose a channel"
-               : page == Page::Nodes && !neighbors ? "Right opens the node filter"
-                                                   : "Back to return",
-               12, MUTED, LV_TEXT_ALIGN_CENTER);
+        p.empty(empty, page == Page::Chats                 ? "Press Enter to choose a channel"
+                       : page == Page::Nodes && !neighbors ? "Right opens the node filter"
+                                                           : "Back to return");
     }
     const unsigned visible = page == Page::Settings || page == Page::Tools ? 6 : VISIBLE;
     const unsigned first = cursor.index < visible ? 0 : cursor.index - visible + 1;
@@ -1030,6 +1033,14 @@ void Screen::list(Paint &p, const Status &s)
         p.footer("Back", "Up", "Down", "Select");
 }
 
+std::array<std::string, 6> Screen::metrics(const Status &s, const NodeRecord &node) const
+{
+    const auto battery = node.deviceMetrics.battery_level;
+    return {distance(find(s.own), node), hops(node.hopsAway), node.rssi ? format("%d dBm", node.rssi) : "--",
+            node.rssi ? format("%.1f dB", node.snr) : "--",
+            node.hasDeviceMetrics ? battery > 100 ? "External" : format("%u%%", battery) : "--", name(node.channel)};
+}
+
 void Screen::detail(Paint &p, const Status &s)
 {
     const auto *node = find(selectedNode);
@@ -1038,17 +1049,10 @@ void Screen::detail(Paint &p, const Status &s)
         p.icon(icons::Node, 11, 47);
         p.text(33, 41, 90, shortName(*node), 20);
         p.right(312, 44, 185, value(node->user.long_name), 14);
-        const char *labels[] = {"Distance", "Route", "RSSI", "SNR", "Battery", "Channel"};
-        const auto battery = node->deviceMetrics.battery_level;
-        const std::string items[] = {distance(find(s.own), *node),
-                                     hops(node->hopsAway),
-                                     node->rssi ? format("%d dBm", node->rssi) : "--",
-                                     node->rssi ? format("%.1f dB", node->snr) : "--",
-                                     node->hasDeviceMetrics ? battery > 100 ? "External" : format("%u%%", battery) : "--",
-                                     name(node->channel)};
-        for (unsigned i = 0; i < std::size(labels); ++i) {
+        const auto items = metrics(s, *node);
+        for (unsigned i = 0; i < items.size(); ++i) {
             p.box(8, 68 + i * 20, 304, 1, LINE);
-            p.text(10, 71 + i * 20, 90, labels[i], 12);
+            p.text(10, 71 + i * 20, 90, METRICS[i], 12);
             p.right(309, 70 + i * 20, 210, items[i], 14);
         }
         p.box(7, 190, 306, 24, SHADE, 4);
@@ -1065,6 +1069,39 @@ void Screen::detail(Paint &p, const Status &s)
     p.footer("Back", "Map", "> Route", "Chat");
 }
 
+void Screen::message(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const
+{
+    body = entry.text.c_str();
+    meta = entry.sent ? std::string("Me  ") + delivery(entry) : name(entry.node);
+    const auto newline = body.find('\n');
+    if (newline < 22 && body.substr(0, newline).find(':') != std::string::npos) {
+        if (entry.sent)
+            meta += "  " + body.substr(0, newline);
+        else
+            meta = (recipient < CHANNELS ? "" : meta + "  ") + body.substr(0, newline);
+        body.erase(0, newline + 1);
+    }
+}
+
+std::string Screen::draftLine(std::string draft, unsigned pos)
+{
+    std::replace(draft.begin(), draft.end(), '\f', ' ');
+    size_t at = 0;
+    for (unsigned i = 0; i < pos && at < draft.size(); ++i) {
+        ++at;
+        while (at < draft.size() && (static_cast<unsigned char>(draft[at]) & 0xc0) == 0x80)
+            ++at;
+    }
+    std::string visible = draft.substr(0, at);
+    while (visible.size() && measure(visible.c_str(), 14) > 208) {
+        size_t next = 1;
+        while (next < visible.size() && (static_cast<unsigned char>(visible[next]) & 0xc0) == 0x80)
+            ++next;
+        visible.erase(0, next);
+    }
+    return visible + "|" + draft.substr(at);
+}
+
 void Screen::conversation(Paint &p)
 {
     const auto *history = mesh.history(recipient);
@@ -1078,16 +1115,8 @@ void Screen::conversation(Paint &p)
     int bottom = 178;
     for (size_t i = end; i > 0 && bottom > 76; --i) {
         const auto &entry = history->at(i - 1);
-        std::string body = entry.text.c_str();
-        std::string meta = entry.sent ? std::string("Me  ") + delivery(entry) : name(entry.node);
-        const auto newline = body.find('\n');
-        if (newline < 22 && body.substr(0, newline).find(':') != std::string::npos) {
-            if (entry.sent)
-                meta += "  " + body.substr(0, newline);
-            else
-                meta = (recipient < CHANNELS ? "" : meta + "  ") + body.substr(0, newline);
-            body.erase(0, newline + 1);
-        }
+        std::string meta, body;
+        message(entry, meta, body);
         lv_point_t bounds;
         lv_text_get_size(&bounds, body.c_str(), font(14), 0, 0, 264, LV_TEXT_FLAG_NONE);
         if (bounds.y + 25 > 137) {
@@ -1110,24 +1139,10 @@ void Screen::conversation(Paint &p)
     auto *input = mesh.input();
     std::string draft = lv_textarea_get_text(input);
     const auto pos = lv_textarea_get_cursor_pos(input);
-    std::replace(draft.begin(), draft.end(), '\f', ' ');
     if (draft.empty()) {
         p.text(12, 190, 221, "Type a message...", 14, MUTED);
     } else {
-        size_t at = 0;
-        for (unsigned i = 0; i < pos && at < draft.size(); ++i) {
-            ++at;
-            while (at < draft.size() && (static_cast<unsigned char>(draft[at]) & 0xc0) == 0x80)
-                ++at;
-        }
-        std::string visible = draft.substr(0, at);
-        while (visible.size() && measure(visible.c_str(), 14) > 208) {
-            size_t next = 1;
-            while (next < visible.size() && (static_cast<unsigned char>(visible[next]) & 0xc0) == 0x80)
-                ++next;
-            visible.erase(0, next);
-        }
-        p.text(12, 190, 223, visible + "|" + draft.substr(at));
+        p.text(12, 190, 223, draftLine(draft, pos));
     }
     p.right(307, 191, 70, format("%u / 220", static_cast<unsigned>(draft.size())), 12, MUTED);
     p.footer("Back", "Preset", "Del", "Send");

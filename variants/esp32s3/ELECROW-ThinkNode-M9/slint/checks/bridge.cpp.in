@@ -2,6 +2,7 @@
 #include "../Display.h"
 #include <cassert>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <string>
 
@@ -28,6 +29,8 @@ struct NodeRecord {
 struct Status {
     uint32_t own = 1, now = 1000, unread = 2;
     int zoom = 13;
+    const char *region = "EU_868", *battery = "83%";
+    bool tx = true, charging = false;
     bool gps = true, restored = true, locked = false;
     const char *role = "Client", *name = "M9", *preset = "LongFast";
 };
@@ -60,7 +63,8 @@ static unsigned draws;
 extern "C" void *m9_create() { return &mode; }
 extern "C" bool m9_render(void *, const slint::Frame *f, uint16_t *pixels)
 {
-    pixels[320 * 224 - 1] = 123;
+    pixels[320 * 240 - 1] = 123;
+    assert(f->batteryLevel == 83 && std::string(f->messages) == "MSG 2");
     mode = f->mode;
     markerCount = f->count;
     assert(markerCount <= 32);
@@ -74,7 +78,7 @@ struct Painter {
     void image(const lv_image_dsc_t &src, int y)
     {
         assert(src.header.stride == 640 && src.data_size == 640 * src.header.h);
-        assert((y == 16 && (src.header.h == 20 || src.header.h == 224)) || (y == 217 && src.header.h == 23));
+        assert((y == 0 && (src.header.h == 36 || src.header.h == 240)) || (y == 217 && src.header.h == 23));
         if (y + src.header.h == 240)
             assert(reinterpret_cast<const uint16_t *>(src.data)[src.header.h * 320 - 1] == 123);
         ++draws;

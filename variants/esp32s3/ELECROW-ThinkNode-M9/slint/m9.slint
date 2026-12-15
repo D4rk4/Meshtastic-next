@@ -1,10 +1,16 @@
 import { FlipperTheme } from "@theme";
 import { SelectorFrame, SoftButton } from "frame.slint";
+import "HaxrCorp4090-FlipCTL.ttf";
+import "helvb08-FlipCTL.ttf";
 import "Busy9px-FlipCTL.ttf";
 import "Born2bSportyV2-FlipCTL.ttf";
 
+export struct WorkBlock {
+    px: int, py: int, w: int, h: int, ink: color, radius: int, border: int,
+    align: int, face: int, multiline: bool, label: string,
+}
 export struct MapPin { px: int, py: int, own: bool, active: bool }
-export struct MenuEntry { title: string, detail: string }
+export struct MenuEntry { title: string, detail: string, subtitle: string, sent: bool, ascii-title: bool }
 
 component Caption inherits Text {
     font-size: 16px;
@@ -13,6 +19,10 @@ component Caption inherits Text {
     vertical-alignment: center;
     overflow: elide;
     wrap: no-wrap;
+}
+
+component StatusText inherits Caption {
+    y: 0; height: 16px; font-family: "HaxrCorp 4090"; color: FlipperTheme.white;
 }
 
 component MeshMap inherits Rectangle {
@@ -57,10 +67,10 @@ component MeshMap inherits Rectangle {
     }
 }
 
-// The system status strip occupies the first 16 lines of the LCD.
+// Native M9 LCD geometry, including the status strip.
 export component M9Window inherits Window {
-    width: 320px; height: 224px; background: FlipperTheme.white;
-    default-font-family: "Busy9px";
+    width: 320px; height: 240px; background: FlipperTheme.white;
+    default-font-family: "HaxrCorp 4090";
     default-font-size: 16px;
     in property <int> mode;
     in property <int> selected;
@@ -69,19 +79,51 @@ export component M9Window inherits Window {
     in property <string> name;
     in property <string> radio;
     in property <[MenuEntry]> items;
+    in property <[int]> signal;
+    in property <[WorkBlock]> blocks;
+    in property <int> row-top;
+    in property <int> row-height;
+    // Include the dynamic text repertoire in the software renderer's bitmap fonts.
+    in property <string> glyphs: "ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё°±";
     in property <[string]> buttons;
     in property <[MapPin]> markers;
     in property <int> grid-x;
     in property <int> grid-y;
 
+    in property <string> region;
+    in property <string> indicator;
+    in property <string> clock;
+    in property <string> messages;
+    in property <string> battery;
+    in property <int> battery-level;
+    in property <bool> charging;
+
     Rectangle {
-        x: 0; y: 0; width: 320px; height: 20px; background: #e57500;
-        Caption { x: 5px; width: 180px; height: 20px; text: root.heading; font-family: "Born2bSportyV2"; }
-        Caption { x: 188px; width: 126px; height: 20px; horizontal-alignment: right; text: root.extra; }
+        x: 0; y: 0; width: 320px; height: 16px; background: FlipperTheme.black;
+        for i in [0,1,2,3,4]: Rectangle {
+            x: 4px + i * 2px; y: 9px - i * 1px; width: 1px; height: 3px + i * 1px;
+            background: root.indicator == "RX" ? #b55c00 : FlipperTheme.white;
+        }
+        StatusText { x: 19px; width: 78px; text: root.region; }
+        StatusText { x: 99px; width: 38px; text: root.indicator; }
+        StatusText { x: 139px; width: 42px; horizontal-alignment: center; text: root.clock; }
+        StatusText { x: 185px; width: 62px; horizontal-alignment: right; text: root.messages; }
+        StatusText { x: 249px; width: 45px; horizontal-alignment: right; text: root.battery; }
+        Rectangle { x: 301px; y: 3px; width: 14px; height: 10px;
+                    border-color: FlipperTheme.white; border-width: 1px; }
+        Rectangle { x: 315px; y: 6px; width: 2px; height: 4px; background: FlipperTheme.white; }
+        Rectangle { x: 303px; y: 5px; width: Math.round(root.battery-level / 10) * 1px;
+                    height: 6px; background: FlipperTheme.white; }
+        if root.charging: StatusText { x: 294px; width: 7px; text: "+"; }
+    }
+    Rectangle {
+        x: 0; y: 16px; width: 320px; height: 20px; background: #e57500;
+        Caption { x: 5px; width: 180px; height: 20px; text: root.heading; font-family: "HaxrCorp 4090"; }
+        Caption { x: 188px; width: 126px; height: 20px; horizontal-alignment: right; text: root.extra; font-family: "HaxrCorp 4090"; }
     }
     if root.mode == 0: Rectangle {
-        x: 0; y: 20px; width: 320px; height: 181px;
-        Caption { x: 10px; y: 0; width: 300px; height: 19px; text: root.name; font-family: "Born2bSportyV2"; }
+        x: 0; y: 36px; width: 320px; height: 181px;
+        Caption { x: 10px; y: 0; width: 300px; height: 19px; text: root.name; font-family: "HaxrCorp 4090"; }
         Caption { x: 10px; y: 18px; width: 300px; height: 16px; text: root.radio; color: #4e2900; }
         for item[i] in root.items: Rectangle {
             x: 4px; y: 35px + i * 24px; height: 24px; width: 312px;
@@ -99,12 +141,100 @@ export component M9Window inherits Window {
     }
     // Mode 1 leaves the middle band to the SD/PMTiles renderer.
     if root.mode == 2: MeshMap {
-        x: 0; y: 20px; width: 320px; height: 181px;
+        x: 0; y: 36px; width: 320px; height: 181px;
         pins: root.markers; grid-x: root.grid-x; grid-y: root.grid-y;
         legend: root.name; scale: root.radio;
     }
+    // 3 = standard menus, 4 = MeshWork panels interleaved with menus.
+    if root.mode == 3 || root.mode == 4: Rectangle {
+        x: 0; y: root.row-top * 1px; width: 320px; height: 180px;
+        property <length> pitch: root.row-height * 1px;
+        for item[i] in root.items: Rectangle {
+            x: 4px; y: i * parent.pitch; width: 312px; height: parent.pitch;
+            property <bool> current: i == root.selected;
+            property <color> ink: current ? FlipperTheme.white : FlipperTheme.black;
+            if current: SelectorFrame {
+                x: 0; y: 0; frame-w: 311px; frame-h: parent.height - 1px; filled: true;
+            }
+            if !current: Rectangle {
+                x: 5px; y: parent.height - 1px; width: 302px; height: 1px; background: #c56300;
+            }
+            Caption { x: 29px; y: item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
+                      width: item.detail == "" ? 272px : 167px; height: 17px;
+                      text: item.title; color: parent.ink;
+                      font-family: parent.current && item.ascii-title ? "Born2bSportyV2" : "Busy9px"; }
+            Caption { x: 197px; y: item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
+                      width: 104px; height: 17px; horizontal-alignment: right;
+                      text: item.detail; color: parent.ink; }
+            Caption { x: 29px; y: 17px; width: 272px; height: 16px;
+                      text: item.subtitle; color: parent.current ? FlipperTheme.white : #4e2900; }
+        }
+        if root.mode == 3 && root.items.length == 0: Caption {
+            y: 95px; width: 320px; height: 22px; horizontal-alignment: center; text: root.name;
+        }
+        if root.mode == 3 && root.items.length == 0: Caption {
+            y: 120px; width: 320px; height: 22px; horizontal-alignment: center; text: root.radio; color: #4e2900;
+        }
+    }
+    for block in root.blocks: Rectangle {
+        x: block.px * 1px; y: block.py * 1px; width: block.w * 1px; height: block.h * 1px;
+        background: block.face == 0 && block.border == 0 ? block.ink : transparent;
+        border-color: block.ink; border-width: block.border * 1px; border-radius: block.radius * 1px;
+        if block.face > 0: Caption {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            text: block.label; color: block.ink;
+            font-family: block.face == 12 ? "HaxrCorp 4090" : block.face == 20 ? "Born2bSportyV2" : "Busy9px";
+            wrap: block.multiline ? word-wrap : no-wrap;
+            vertical-alignment: block.multiline ? top : center;
+            horizontal-alignment: block.align == 2 ? right : block.align == 1 ? center : left;
+        }
+    }
+    if root.mode == 5: Rectangle {
+        x: 0; y: 36px; width: 320px; height: 181px;
+        Caption { x: 10px; y: 2px; width: 300px; height: 22px; text: root.name; font-family: "HaxrCorp 4090"; }
+        for item[i] in root.items: Rectangle {
+            x: 8px; y: 27px + 21px * i; width: 304px; height: 21px;
+            Rectangle { y: 0; width: 304px; height: 1px; background: #c56300; }
+            Caption { x: 3px; width: 94px; height: 20px; text: item.title; }
+            Caption { x: 98px; width: 203px; height: 20px; text: item.detail; horizontal-alignment: right; }
+        }
+        if root.items.length > 0: Rectangle {
+            x: 7px; y: 154px; width: 306px; height: 25px; background: #e57500;
+            Caption { x: 5px; width: 75px; height: 25px; text: "Signal"; }
+            if root.signal.length == 0: Caption {
+                x: 90px; width: 208px; height: 25px; horizontal-alignment: right; text: "Waiting for data";
+            }
+            for bar[i] in root.signal: Rectangle {
+                x: 301px - (root.signal.length - i) * 6px; y: 22px - bar * 1px;
+                width: 4px; height: bar * 1px; background: FlipperTheme.black;
+            }
+        }
+    }
+    if root.mode == 6: Rectangle {
+        x: 0; y: 36px; width: 320px; height: 181px;
+        if root.items.length == 0: Caption {
+            y: 52px; width: 320px; height: 22px; horizontal-alignment: center; text: "No messages yet";
+        }
+        for item[i] in root.items: Rectangle {
+            x: item.sent ? 36px : 6px; y: 74px - i * 70px; width: 278px; height: 66px;
+            property <color> ink: item.sent ? FlipperTheme.white : FlipperTheme.black;
+            SelectorFrame { x: 0; y: 0; frame-w: 277px; frame-h: 65px; filled: item.sent; }
+            Caption { x: 8px; y: 2px; width: 262px; height: 16px; text: item.title; color: parent.ink;
+                      font-family: item.ascii-title ? "helvb08" : "Busy9px"; }
+            Caption { x: 8px; y: 19px; width: 262px; height: 44px; text: item.detail;
+                      wrap: word-wrap; vertical-alignment: top; color: parent.ink; }
+        }
+        SelectorFrame { x: 4px; y: 146px; frame-w: 311px; frame-h: 33px; filled: false; }
+        Caption { x: 12px; y: 147px; width: 215px; height: 31px; text: root.name; }
+        Caption { x: 229px; y: 147px; width: 78px; height: 31px; horizontal-alignment: right;
+                  text: root.radio; color: #4e2900; }
+    }
+    if root.mode == 7: Caption {
+        x: 9px; y: 41px; width: 302px; height: 175px;
+        text: root.name; wrap: char-wrap; vertical-alignment: top;
+    }
     for caption[i] in root.buttons: SoftButton {
-        x: i * 81px; y: 210px; width: 77px; label: caption;
+        x: i * 81px; y: 226px; width: 77px; label: caption;
         flush-left: i == 0; flush-right: i == 3;
     }
 }

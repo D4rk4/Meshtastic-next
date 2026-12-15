@@ -78,6 +78,26 @@ void atlasKey(Key key)
     }
 }
 
+bool present(slint::Frame &f, const Status &s)
+{
+    char clock[12] = "--:--";
+    if (s.now) {
+        const time_t stamp = s.now;
+        std::tm local{};
+        if (localtime_r(&stamp, &local))
+            strftime(clock, sizeof(clock), "%H:%M", &local);
+    }
+    const auto messages = format("MSG %u", s.unread);
+    f.region = s.region ? s.region : "--";
+    f.indicator = !s.tx ? "RX" : s.gps ? "GPS" : "";
+    f.clock = clock;
+    f.messages = messages.c_str();
+    f.battery = s.battery ? s.battery : "--";
+    f.batteryLevel = std::clamp(atoi(f.battery), 0, 100);
+    f.charging = s.charging;
+    return display.render(f);
+}
+
 bool renderSlint()
 {
     const auto page = cursor.page;
@@ -122,7 +142,7 @@ bool renderSlint()
         f.buttons[1] = "M Map";
         f.buttons[2] = "Preset";
         f.buttons[3] = "Open";
-        return display.render(f);
+        return present(f, s);
     }
     f.buttons[0] = "Esc Back";
     if (page == Page::Map) {
@@ -133,7 +153,7 @@ bool renderSlint()
         f.buttons[1] = "C Center";
         f.buttons[2] = "T Nodes";
         f.buttons[3] = zoom ? "Enter Pan" : "Enter Zoom";
-        return display.render(f);
+        return present(f, s);
     }
     f.mode = slint::Atlas;
     f.heading = "> Map / Nodes";
@@ -159,5 +179,5 @@ bool renderSlint()
     f.buttons[1] = "N Next";
     f.buttons[2] = "D Details";
     f.buttons[3] = "T Tiles";
-    return display.render(f);
+    return present(f, s);
 }

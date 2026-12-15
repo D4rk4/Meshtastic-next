@@ -2,6 +2,9 @@
 #include "MeshWork.h"
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
+#ifdef M9_SLINT
+#include "slint/ListFrame.h"
+#endif
 #include "MeshWorkObjects.h"
 #include "MeshWorkProtocol.h"
 #include "input/DiacriticRotation.h"
@@ -452,7 +455,7 @@ std::string visible(const std::string &text, int height, unsigned page, bool &ne
     return text.substr(off, len);
 }
 
-void paragraph(Paint &p, const std::string &text, int height)
+template <class Painter> void paragraph(Painter &p, const std::string &text, int height)
 {
     bool more = false;
     const auto part = visible(text, height, c.line, more);
@@ -461,7 +464,7 @@ void paragraph(Paint &p, const std::string &text, int height)
         p.right(310, 44 + height, 96, "Right >");
 }
 
-void chooseButton(Paint &p, const char *no, const char *yes)
+template <class Painter> void chooseButton(Painter &p, const char *no, const char *yes)
 {
     for (int i = 0; i < 2; ++i) {
         const bool selected = c.yes == bool(i);
@@ -476,7 +479,7 @@ std::string count(unsigned i)
     return c.haveStats ? std::to_string(c.counts[i]) : "-";
 }
 
-void list(Paint &p)
+template <class Painter> void list(Painter &p)
 {
     const bool nodes = c.view == View::Nodes;
     p.title(nodes               ? "Select gateway"
@@ -540,7 +543,7 @@ bool edit(Mesh &mesh, uint32_t code)
     return true;
 }
 
-void taskButtons(Paint &p)
+template <class Painter> void taskButtons(Painter &p)
 {
     const bool active = c.taskState == 2 || c.taskState == 4 || c.taskState == 5;
     const char *names[] = {c.taskState == 5   ? "Review"
@@ -554,7 +557,7 @@ void taskButtons(Paint &p)
     p.footer("Back", "Up Log", "Dn Sync", "Select");
 }
 
-void detail(Paint &p)
+template <class Painter> void detail(Painter &p)
 {
     p.title(c.session.subtitle.empty() ? "Task" : c.session.subtitle, STATES[c.taskState]);
     p.text(10, 39, 300, c.session.name, 14);
@@ -1027,7 +1030,7 @@ bool key(Mesh &mesh, uint32_t code)
     return true;
 }
 
-void draw(Paint &p)
+template <class Painter> void drawView(Painter &p)
 {
     if (c.demo) {
         p.box(93, 0, 45, 16, INK);
@@ -1195,5 +1198,15 @@ void draw(Paint &p)
         break;
     }
 }
+
+void draw(Paint &paint) { drawView(paint); }
+
+#ifdef M9_SLINT
+void draw(slint::ListFrame &frame)
+{
+    frame.frame.mode = slint::Work;
+    drawView(frame);
+}
+#endif
 } // namespace flipctl::meshwork
 #endif

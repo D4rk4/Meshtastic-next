@@ -193,6 +193,12 @@ class Paint
         text(33, top + 16, 262, sub, 12, MUTED);
     }
 
+    void empty(const char *label, const char *hint)
+    {
+        text(5, 96, 310, label, 16, INK, LV_TEXT_ALIGN_CENTER);
+        text(5, 121, 310, hint, 12, MUTED, LV_TEXT_ALIGN_CENTER);
+    }
+
     void footer(const char *a, const char *b, const char *c, const char *d)
     {
         const char *cells[] = {a, b, c, d};

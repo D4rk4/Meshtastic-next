@@ -61,6 +61,21 @@ pub struct Marker {
 }
 
 #[repr(C)]
+pub struct Block {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    color: u32,
+    radius: i32,
+    border: i32,
+    align: i32,
+    font: i32,
+    wrap: i32,
+    label: *const c_char,
+}
+
+#[repr(C)]
 pub struct Frame {
     mode: i32,
     selected: i32,
@@ -73,13 +88,31 @@ pub struct Frame {
     titles: [*const c_char; 6],
     details: [*const c_char; 6],
     buttons: [*const c_char; 4],
+    subtitles: [*const c_char; 6],
+    region: *const c_char,
+    indicator: *const c_char,
+    clock: *const c_char,
+    messages: *const c_char,
+    battery: *const c_char,
+    battery_level: i32,
+    charging: u32,
+    sent_mask: u32,
+    signal: [i32; 36],
+    samples: u32,
     count: u32,
     markers: [Marker; 32],
+    row_top: i32,
+    row_height: i32,
+    block_count: u32,
+    blocks: *const Block,
 }
 
 const _: () = assert!(core::mem::size_of::<Marker>() == 12);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Frame>() == 484);
+const _: () = assert!(core::mem::size_of::<Frame>() == 704);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Frame>() == 832);
 
 // Owned by the display task for the lifetime of the firmware.
 #[no_mangle]
@@ -89,14 +122,14 @@ pub extern "C" fn m9_create() -> *mut Display {
         return core::ptr::null_mut();
     }
     let Ok(ui) = M9Window::new() else { return core::ptr::null_mut() };
-    window.set_size(PhysicalSize::new(320, 224));
+    window.set_size(PhysicalSize::new(320, 240));
     if ui.show().is_err() { return core::ptr::null_mut(); }
     Box::into_raw(Box::new(Display { window, ui }))
 }
 
 /// # Safety
 /// Caller owns one non-reentrant display task. Frame strings are NUL-terminated and live
-/// through this call. The exclusive RGB565 buffer holds at least 320 * 224 pixels.
+/// through this call, as does the block_count-element blocks array. The exclusive RGB565 buffer holds at least 320 * 240 pixels.
 #[no_mangle]
 pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, pixels: *mut Rgb565Pixel) -> bool {
     if display.is_null() || frame.is_null() || pixels.is_null() { return false; }
@@ -108,7 +141,29 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, p
         CStr::from_ptr(p).to_str().unwrap_or("?").into()
     };
     platform::update_timers_and_animations();
+    ui.set_region(text(f.region));
+    ui.set_indicator(text(f.indicator));
+    ui.set_clock(text(f.clock));
+    ui.set_messages(text(f.messages));
+    ui.set_battery(text(f.battery));
+    ui.set_battery_level(f.battery_level);
+    ui.set_charging(f.charging != 0);
     ui.set_mode(f.mode);
+    ui.set_row_top(f.row_top);
+    ui.set_row_height(f.row_height);
+    let mut blocks = Vec::new();
+    if f.block_count > 0 {
+        if f.blocks.is_null() { return false; }
+        for b in core::slice::from_raw_parts(f.blocks, f.block_count as usize) {
+            blocks.push(WorkBlock {
+                px: b.x, py: b.y, w: b.width, h: b.height,
+                ink: slint::Color::from_argb_encoded(0xff000000 | b.color),
+                radius: b.radius, border: b.border, align: b.align,
+                face: b.font, multiline: b.wrap != 0, label: text(b.label),
+            });
+        }
+    }
+    ui.set_blocks(Rc::new(VecModel::from(blocks)).into());
     ui.set_selected(f.selected);
     ui.set_heading(text(f.heading));
     ui.set_extra(text(f.extra));
@@ -118,11 +173,21 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, p
     ui.set_grid_y(f.grid_y);
     ui.set_buttons(Rc::new(VecModel::from(f.buttons.map(text).to_vec())).into());
     let mut rows = Vec::new();
-    if f.mode == 0 {
-        for i in 0..6 {
-            rows.push(MenuEntry { title: text(f.titles[i]), detail: text(f.details[i]) });
-        }
+    for (i, title) in f.titles.iter().enumerate() {
+        if title.is_null() { break; }
+        let title = text(*title);
+        rows.push(MenuEntry {
+            // The active and bold faces omit Cyrillic. Retain Busy9px for those rows.
+            ascii_title: title.is_ascii(),
+            title,
+            detail: text(f.details[i]),
+            subtitle: text(f.subtitles[i]),
+            sent: f.sent_mask & (1 << i) != 0,
+        });
     }
+    let bars: Vec<i32> = f.signal.iter().take(f.samples as usize)
+        .map(|&rssi| ((rssi + 135) / 5).clamp(2, 18)).collect();
+    ui.set_signal(Rc::new(VecModel::from(bars)).into());
     ui.set_items(Rc::new(VecModel::from(rows)).into());
     let pins: Vec<MapPin> = f.markers.iter().take(f.count as usize).map(|p| MapPin {
         px: p.x, py: p.y, own: p.flags & 1 != 0, active: p.flags & 2 != 0,
@@ -130,7 +195,7 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, p
     ui.set_markers(Rc::new(VecModel::from(pins)).into());
     display.window.request_redraw();
     display.window.draw_if_needed(|renderer| {
-        renderer.render(core::slice::from_raw_parts_mut(pixels, 320 * 224), 320);
+        renderer.render(core::slice::from_raw_parts_mut(pixels, 320 * 240), 320);
     })
 }
 
@@ -138,12 +203,12 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, p
 mod tests {
     use super::*;
     #[test]
-    fn test_repaint_map_without_display_server() {
+    fn repaint_pages_without_display_server() {
         // A reused home frame used to mask transitions that forgot to request a repaint.
         let display = m9_create();
         assert!(!display.is_null());
         let mut frame: Frame = unsafe { core::mem::zeroed() };
-        let mut pixels = vec![Rgb565Pixel::default(); 320 * 224];
+        let mut pixels = vec![Rgb565Pixel::default(); 320 * 240];
         unsafe {
             assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
             let home = pixels.clone();
@@ -152,8 +217,39 @@ mod tests {
             frame.markers[0] = Marker { x: 100, y: 80, flags: 2 };
             assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
             assert!(home != pixels);
-            assert_ne!(pixels[100 * 320 + 100], pixels[100 * 320 + 111]);
+            assert_ne!(pixels[116 * 320 + 100], pixels[116 * 320 + 111]);
             assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+
+            frame = core::mem::zeroed();
+            frame.mode = 3;
+            frame.row_top = 37;
+            frame.row_height = 36;
+            frame.titles[0] = c"Nodes".as_ptr();
+            frame.titles[1] = c"Север".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            let list = pixels.clone();
+            frame.selected = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            assert_ne!(list[45 * 320 + 16], pixels[45 * 320 + 16]);
+            assert_eq!(list[45 * 320 + 16], pixels[81 * 320 + 16]);
+            // Catch a missing Cyrillic subset even if every letter becomes a box.
+            let russian = pixels.clone();
+            frame.titles[1] = c"Южный".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            assert!(russian != pixels);
+            frame.mode = 5;
+            frame.samples = 36;
+            frame.signal.fill(-90);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            assert_ne!(pixels[210 * 320 + 302], pixels[210 * 320 + 307]);
+            frame.mode = 6;
+            frame.sent_mask = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            assert_ne!(pixels[120 * 320 + 305], pixels[120 * 320 + 20]);
+            frame.mode = 7;
+            frame.name = c"Встречаемся у моста".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr()));
+            assert_eq!(pixels[120 * 320 + 305], pixels[120 * 320 + 20]);
         }
     }
 }

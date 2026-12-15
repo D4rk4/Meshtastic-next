@@ -8,6 +8,10 @@ namespace flipctl
 struct Mesh;
 class Paint;
 
+#ifdef M9_SLINT
+namespace slint { struct ListFrame; }
+#endif
+
 namespace meshwork
 {
 // Both the controller and the keyboard dispatch run in MeshtasticView's display task.
@@ -25,6 +29,9 @@ void open(Mesh &mesh);
 void closeDemo();
 bool key(Mesh &mesh, uint32_t code);
 void draw(Paint &paint);
+#ifdef M9_SLINT
+void draw(slint::ListFrame &frame);
+#endif
 const char *summary();
 } // namespace meshwork
 } // namespace flipctl

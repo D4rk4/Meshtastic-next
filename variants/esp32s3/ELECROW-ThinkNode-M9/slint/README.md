@@ -1,15 +1,20 @@
 # ThinkNode M9 Slint experiment
 
-This opt-in firmware variant shares the display task, keyboard dispatcher, radio transport,
-position store and MeshWork client with the FlipCTL target. The Slint software renderer
-owns the dashboard and the geographic node view. It draws into one 320 × 224 RGB565
-buffer in PSRAM (143,360 bytes). The existing status bar and animated icon masks are
-composited by LVGL. In tile mode, the compositor submits only the two Slint bands
-above and below the 320 × 181 MUI map. This preserves the existing PNG and raster
-PMTiles readers, GPS controls, map settings and storage configuration.
+The opt-in `thinknode_m9-slint` target renders the status strip, dashboard, node
+lists and filters, peer details and RSSI history, channels, chat list, conversation,
+quick replies, message reader, settings and tool menus, MeshWork and the offline
+node map with Slint. It uses one 320 × 240 RGB565 buffer in PSRAM (153,600 bytes).
+The C++ controller lends the renderer only the visible rows, up to two message
+previews, 36 signal samples and 32 map markers. Strings and MeshWork blocks stay
+valid for the synchronous render call. The C ABI is in [Frame.h](Frame.h).
 
-Other screens, including node details, chat, settings, PIN and MeshWork, still use
-the previous UI. The first allocation or platform setup can fail back to that UI.
+LVGL still composites animated icon masks and notices, drives the display and
+owns the input widget. The MUI adapter supplies chat data and actions, tile maps,
+PIN and setup dialogs, native settings editors and diagnostic tools. In tile mode
+only lines 0–35 and 217–239 come from Slint. Rows 36–216 belong to the existing
+PNG and raster PMTiles reader. Garmin IMG files are not supported.
+If Slint setup fails, the existing FlipCTL painter remains available.
+
 The ESP Rust panic handler aborts on subsequent fatal errors, including heap exhaustion.
 Measure peak heap and display task stack on hardware before daily use.
 
@@ -34,6 +39,13 @@ The unsafe-single-threaded Slint feature depends on this invariant.
 
 | Key | Action |
 | --- | --- |
+| Right on Nodes | Choose a filter |
+| Enter on a node | Show details, then Enter to chat |
+| Right on Chats | Choose a channel |
+| Up / Down in chat | Select an older or newer message |
+| Hold Enter in chat | Read the selected message, then use arrows to change pages |
+| Enter in chat | Send the draft |
+| D on MeshWork home | Toggle the local demo |
 | M on Home | Open the node map without SD or network access |
 | Map key or Map menu item | Open the existing tile map |
 | T on a map | Switch between the node map and tiles |
@@ -64,14 +76,36 @@ cargo test --lib
 
 The first command exercises projection, input, marker limits and display band boundaries
 under ASan and UBSan with stand-ins for the device and Rust. The second runs the Slint
-renderer on the host without a desktop window. On an M9, check a cold boot without SD,
+renderer on the host without a desktop window and checks selection, Cyrillic
+glyphs and transitions between the map, lists, details, chat and reader.
+
+### Host display simulator
+
+Install the variant dependencies once with `pio pkg install -e thinknode_m9-slint`
+from the firmware root. From this directory run `sh checks/simulate.sh` with CMake,
+a C++20 compiler supporting ASan and UBSan, and host Cargo on PATH. The script
+uses the LVGL, Crypto and LovyanGFX sources from the variant's PlatformIO
+dependencies. Override `M9_DEPS` if those sources are outside the default tree.
+
+The simulator runs the production FlipCTL key dispatcher, MeshWork demo, Slint
+renderer and LVGL compositor on a memory LCD. It saves twenty PPM frames in
+`target/simulator/frames/` and checks menu scrolling, quick replies, draft recovery,
+reader paging and tile band boundaries. Node and chat data are fixtures. The tile
+layer is a solid test color. The simulator does not emulate ESP32 peripherals,
+radio traffic, SD reads or the MUI settings dialogs.
+
+On an M9, check a cold boot without SD,
 add a positioned peer, cycle views with and without tiles, receive messages while
 panning, check the lock screen, and check the display task stack and free PSRAM.
 
 ## Sources
 
-The unmodified frame.slint and the two TTF files come from
+The unmodified frame.slint and four TTF files come from
 [flipctl-slint d3e1330](https://github.com/flipperdevices/flipctl-slint/tree/d3e1330155d11084248d2262777e067d86263231).
-The M9 palette and dimensions adapt the theme tokens. See [LICENSE.Flipper](LICENSE.Flipper),
-[Busy9px](../fonts/Busy9px.LICENSE) and [Born2bSportyV2](../fonts/Born2bSportyV2.LICENSE).
+The M9 palette and dimensions adapt the theme tokens. See [LICENSE.Flipper](LICENSE.Flipper).
+All fonts use their 16 px design grid. [HaxrCorp 4090](../fonts/HaxrCorp4090.LICENSE)
+is the default for headings, status and soft keys. [Busy9px](../fonts/Busy9px.LICENSE)
+covers body text and Cyrillic. [Born2bSportyV2](../fonts/Born2bSportyV2.LICENSE)
+highlights selected Latin rows and [helvb08](../fonts/helvb08.LICENSE) marks chat
+metadata. The latter two fall back to Busy9px for non-ASCII labels.
 Slint and slint-build are pinned to 1.17.1.
