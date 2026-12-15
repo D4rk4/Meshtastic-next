@@ -9,7 +9,6 @@ export struct WorkBlock {
     px: int, py: int, w: int, h: int, ink: color, radius: int, border: int,
     align: int, face: int, multiline: bool, label: string,
 }
-export struct MapPin { px: int, py: int, own: bool, active: bool }
 export struct MenuEntry { title: string, detail: string, subtitle: string, sent: bool, ascii-title: bool }
 
 component Caption inherits Text {
@@ -26,7 +25,6 @@ component StatusText inherits Caption {
 }
 
 component MeshMap inherits Rectangle {
-    in property <[MapPin]> pins;
     in property <int> grid-x;
     in property <int> grid-y;
     in property <string> legend;
@@ -43,16 +41,6 @@ component MeshMap inherits Rectangle {
     }
     Rectangle { x: 151px; y: 90px; width: 19px; height: 1px; background: #934600; }
     Rectangle { x: 160px; y: 81px; width: 1px; height: 19px; background: #934600; }
-    for pin in root.pins: Rectangle {
-        x: pin.px * 1px - 4px; y: pin.py * 1px - 4px;
-        width: 9px; height: 9px;
-        border-width: 2px; border-color: FlipperTheme.black;
-        background: pin.own ? FlipperTheme.white : FlipperTheme.black;
-        if pin.active: SelectorFrame {
-            x: -4px; y: -4px; frame-w: 17px; frame-h: 17px;
-            shadow: false; filled: false;
-        }
-    }
     Caption {
         x: 6px; y: 2px; width: 28px; height: 16px;
         text: "N ^"; font-family: "Born2bSportyV2";
@@ -75,6 +63,7 @@ export component M9Window inherits Window {
     in property <int> mode;
     in property <int> selected;
     in property <string> heading;
+    in property <string> notice;
     in property <string> extra;
     in property <string> name;
     in property <string> radio;
@@ -86,7 +75,6 @@ export component M9Window inherits Window {
     // Include the dynamic text repertoire in the software renderer's bitmap fonts.
     in property <string> glyphs: "ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё°±";
     in property <[string]> buttons;
-    in property <[MapPin]> markers;
     in property <int> grid-x;
     in property <int> grid-y;
 
@@ -142,7 +130,7 @@ export component M9Window inherits Window {
     // Mode 1 leaves the middle band to the SD/PMTiles renderer.
     if root.mode == 2: MeshMap {
         x: 0; y: 36px; width: 320px; height: 181px;
-        pins: root.markers; grid-x: root.grid-x; grid-y: root.grid-y;
+        grid-x: root.grid-x; grid-y: root.grid-y;
         legend: root.name; scale: root.radio;
     }
     // 3 = standard menus, 4 = MeshWork panels interleaved with menus.
@@ -236,5 +224,10 @@ export component M9Window inherits Window {
     for caption[i] in root.buttons: SoftButton {
         x: i * 81px; y: 226px; width: 77px; label: caption;
         flush-left: i == 0; flush-right: i == 3;
+    }
+    if root.notice != "": Rectangle {
+        x: 0; y: 217px; width: 320px; height: 23px; background: FlipperTheme.black;
+        Caption { x: 4px; width: 312px; height: 23px; text: root.notice;
+                  horizontal-alignment: center; color: FlipperTheme.white; }
     }
 }

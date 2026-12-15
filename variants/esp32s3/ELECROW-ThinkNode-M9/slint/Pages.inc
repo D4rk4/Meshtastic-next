@@ -13,6 +13,14 @@ bool renderPage()
     const auto s = mesh.status();
     slint::Frame f{};
     f.buttons[0] = "Back";
+    if (page == Page::Pin || page == Page::Info) {
+        f.mode = slint::Reader;
+        f.heading = page == Page::Pin ? "> Settings PIN" : tool == Action::Settings ? "> Device info" : "> Tools";
+        const auto body = page == Page::Pin ? "PIN   " + std::string(pin.size(), '*') : mesh.info(tool);
+        f.name = body.c_str();
+        f.buttons[3] = page == Page::Pin ? "Unlock" : "Close";
+        return present(f, s);
+    }
     if (page == Page::Chat) {
         f.mode = slint::Chat;
         const auto *history = mesh.history(recipient);
@@ -31,9 +39,8 @@ bool renderPage()
             if (entry.sent)
                 f.sentMask |= 1U << i;
         }
-        auto *input = mesh.input();
-        const std::string draft = lv_textarea_get_text(input);
-        const auto visible = draft.empty() ? std::string("Type a message...") : draftLine(draft, lv_textarea_get_cursor_pos(input));
+        const auto &draft = mesh.editor.text;
+        const auto visible = draft.empty() ? std::string("Type a message...") : draftLine(draft, mesh.editor.cursor);
         const auto bytes = format("%u / 220", unsigned(draft.size()));
         f.name = visible.c_str();
         f.radio = bytes.c_str();

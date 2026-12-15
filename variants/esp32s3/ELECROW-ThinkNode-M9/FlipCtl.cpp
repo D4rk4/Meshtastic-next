@@ -1,13 +1,10 @@
-#ifdef M9_FLIPCTL_FOCUS
+#ifdef M9_SLINT
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
 #include "MeshWork.h"
-#ifdef M9_SLINT
 #include "slint/Atlas.h"
 #include "slint/Display.h"
 #include "slint/ListFrame.h"
-#endif
-#include "input/DiacriticRotation.h"
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -16,22 +13,16 @@ namespace flipctl
 {
 namespace
 {
-constexpr uint32_t CHAT_KEY = 0x100;
-constexpr uint32_t HOME_KEY = 0x101;
-constexpr uint32_t REPLY_KEY = 0x102;
-constexpr uint32_t PING_KEY = 0x103;
-constexpr uint32_t MAP_KEY = 0x104;
-constexpr uint32_t GPS_KEY = 0x105;
 constexpr uint32_t NO_ID = UINT32_MAX;
 constexpr unsigned CHANNELS = 8;
-constexpr size_t MAX_BYTES = 220;
 constexpr unsigned VISIBLE = 5;
-enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas };
+enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas, Info, Pin, Roles };
 enum class Filter { All, Online, Direct, Location, Key };
 
+const char *const ROLES[] = {"Client", "Client mute", "Tracker", "Lost and found"};
 const char *const FILTERS[] = {"All nodes", "Online", "Direct", "Has position", "Has public key"};
 const char *const TOOLS[] = {"Mesh detector", "Signal scanner", "Trace route", "Neighbors", "Statistics", "Packet log"};
-const char *const SETTINGS[] = {"Tools", "Brightness", "Screen timeout", "Message alert", "Device role", "All settings"};
+const char *const SETTINGS[] = {"Tools", "Brightness", "Screen timeout", "Message alert", "Device role", "Device info"};
 const char *const MENU[] = {"MeshWork", "Chats", "Nodes", "Channels", "Map", "Settings"};
 constexpr Icon ICONS[] = {icons::Tool, icons::Chat, icons::Network, icons::Channel, icons::Map, icons::Settings};
 constexpr Icon TOOL_ICONS[] = {icons::Detector, icons::Scanner, icons::Network, icons::Node, icons::Statistics, icons::Log};
@@ -130,8 +121,12 @@ struct Cursor {
 class Screen
 {
     Mesh &mesh;
-    IconAnimation animation;
-    lv_obj_t *root = nullptr;
+    bool ready = false, redacted = false, pairing = false;
+    Icon animation{};
+    int iconX = 0, iconY = 0;
+    uint32_t iconTick = 0;
+    Action tool = Action::Settings;
+    std::string pin;
     Cursor cursor;
     std::array<Cursor, 8> stack{};
     unsigned depth = 0;
@@ -145,10 +140,7 @@ class Screen
     uint32_t noticeStart = 0;
     const char *notice = nullptr;
     bool zoom = false;
-    bool inNative = false;
-    bool classic = false;
     bool insertAfterOpen = false;
-    bool returnFromSetting = false;
     bool neighbors = false;
     size_t readPage = 0;
     std::vector<std::string> pages;
@@ -157,13 +149,6 @@ class Screen
     uint32_t lastSample = 0;
     std::string savedDraft;
     uint32_t savedId = NO_ID;
-    struct Key {
-        uint32_t code;
-        bool held;
-    };
-    std::array<Key, 12> keys{};
-    unsigned pending = 0;
-
     const NodeRecord *find(uint32_t id) const
     {
         const auto &nodes = mesh.nodes();
@@ -181,7 +166,7 @@ class Screen
 
     void notify(const char *message)
     {
-        noticeStart = lv_tick_get();
+        noticeStart = ticks();
         notice = message;
     }
 
@@ -240,6 +225,8 @@ class Screen
             while (mesh.reply(n))
                 ++n;
             return n;
+        case Page::Roles:
+            return std::size(ROLES);
         case Page::Settings:
             return std::size(SETTINGS);
         case Page::Tools:
@@ -266,11 +253,7 @@ class Screen
         }
         unsigned n = count();
         cursor.index = n ? std::min(cursor.index, n - 1) : 0;
-#ifdef M9_SLINT
-        rendered = !lv_obj_is_hidden(root) && renderPage();
-#endif
-        lv_obj_invalidate(root);
-        lastUpdate = lv_tick_get();
+        lastUpdate = ticks();
     }
 
     void push(Page page, unsigned index = 0)
@@ -291,7 +274,8 @@ class Screen
         pages.clear();
         cursor = {};
         insertAfterOpen = false;
-        inNative = neighbors = returnFromSetting = false;
+        neighbors = false;
+        pin.clear();
     }
 
     void back()
@@ -320,8 +304,8 @@ class Screen
     {
         if (draftOwner != id) {
             const auto previous = draftOwner;
-            std::string oldText = lv_textarea_get_text(mesh.input());
-            lv_textarea_set_text(mesh.input(), savedId == id ? savedDraft.c_str() : "");
+            auto oldText = std::move(mesh.editor.text);
+            mesh.editor.set(savedId == id ? savedDraft : "");
             savedDraft = std::move(oldText);
             savedId = previous;
             draftOwner = id;
@@ -337,18 +321,18 @@ class Screen
 
     void send()
     {
-        auto *input = mesh.input();
-        const char *draft = lv_textarea_get_text(input);
-        if (!*draft)
+        if (mesh.editor.text.empty())
             return notify("Type a message first");
-        if (strlen(draft) > MAX_BYTES)
+        if (mesh.editor.text.size() > Editor::limit)
             return notify("Message too long");
         if (!mesh.status().tx)
             return notify("Radio TX disabled");
         if (mesh.panel() != Panel::Chat || mesh.chatId() != recipient ||
             (recipient < CHANNELS ? !mesh.channelName(recipient) : !find(recipient) || find(recipient)->unmessagable))
             return notify("Recipient unavailable");
-        lv_obj_send_event(input, LV_EVENT_READY, nullptr);
+        if (!mesh.send(recipient, mesh.editor.text))
+            return notify("Send failed");
+        mesh.editor.set("");
         messageOffset = 0;
     }
 
@@ -366,8 +350,6 @@ class Screen
                 return;
             pages.push_back(text.substr(0, length));
             text.erase(0, length);
-            if (!text.empty() && text.front() == '\n')
-                text.erase(0, 1);
         }
         if (!pages.empty()) {
             readPage = 0;
@@ -377,41 +359,35 @@ class Screen
 
     void chatKey(uint32_t code)
     {
-        auto *input = mesh.input();
         const auto *history = mesh.history(recipient);
-        if (code == LV_KEY_ENTER)
+        if (code == Enter)
             return send();
-        if (code == LV_KEY_UP) {
+        if (code == Up) {
             if (history && messageOffset + 1 < history->size())
                 ++messageOffset;
-        } else if (code == LV_KEY_DOWN) {
+        } else if (code == Down) {
             if (messageOffset)
                 --messageOffset;
-        } else if (code == LV_KEY_BACKSPACE)
-            lv_textarea_delete_char(input);
-        else if (code == LV_KEY_LEFT)
-            lv_textarea_cursor_left(input);
-        else if (code == LV_KEY_RIGHT)
-            lv_textarea_cursor_right(input);
-        else if (code == LV_KEY_CUSTOM_DIACRITIC)
-            DiacriticRotation::rotatePreviousCharacter(input);
+        } else if (code == Backspace)
+            mesh.editor.erase();
+        else if (code == Left)
+            mesh.editor.left();
+        else if (code == Right)
+            mesh.editor.right();
+        else if (code == Diacritic)
+            mesh.editor.rotate();
         else if (code >= 32 && code < 127) {
-            if (strlen(lv_textarea_get_text(input)) >= MAX_BYTES)
+            if (!mesh.editor.insert(std::string(1, char(code))))
                 return notify("Message too long");
-            lv_textarea_add_char(input, code);
         }
     }
 
-#ifdef M9_SLINT
 #include "slint/Screen.inc"
 #include "slint/Pages.inc"
-#endif
 
     void openMap(uint32_t id = 0)
     {
-#ifdef M9_SLINT
         mapNode = id;
-#endif
         if (mesh.act(Action::Map, id))
             push(Page::Map);
         else
@@ -420,28 +396,26 @@ class Screen
 
     void mapKey(Key key)
     {
-#ifdef M9_SLINT
         if (key.code == 't' || key.code == 'T')
             return enterAtlas(mapNode);
-#endif
-        if (key.code == MAP_KEY || (key.code == LV_KEY_ENTER && key.held)) {
+        if (key.code == MAP_KEY || (key.code == Enter && key.held)) {
             mesh.act(Action::MapOptions);
             return;
         }
         switch (key.code) {
-        case LV_KEY_ENTER:
+        case Enter:
             zoom = !zoom;
             break;
-        case LV_KEY_UP:
+        case Up:
             mesh.act(zoom ? Action::ZoomIn : Action::PanUp);
             break;
-        case LV_KEY_DOWN:
+        case Down:
             mesh.act(zoom ? Action::ZoomOut : Action::PanDown);
             break;
-        case LV_KEY_LEFT:
+        case Left:
             mesh.act(Action::PanLeft);
             break;
-        case LV_KEY_RIGHT:
+        case Right:
             mesh.act(Action::PanRight);
             break;
         case '+':
@@ -474,7 +448,7 @@ class Screen
             if (SECTIONS[i] == Page::Map)
                 return openMap();
             if ((SECTIONS[i] == Page::Settings || SECTIONS[i] == Page::Work) && mesh.status().locked)
-                return native(Action::Settings);
+                return push(Page::Pin);
             if (SECTIONS[i] == Page::Work)
                 meshwork::open(mesh);
             push(SECTIONS[i]);
@@ -500,22 +474,31 @@ class Screen
             selectChat(mesh.chatAt(i));
             break;
         case Page::Quick: {
-            auto *input = mesh.input();
             const auto *reply = mesh.reply(i);
-            if (!reply || strlen(reply) + strlen(lv_textarea_get_text(input)) > MAX_BYTES)
+            if (!reply || !mesh.editor.insert(reply))
                 return notify("Reply does not fit");
-            lv_textarea_add_text(input, reply);
             back();
             break;
         }
+        case Page::Roles:
+            if (mesh.act(Action::Role, i))
+                back();
+            else
+                notify("Role unavailable");
+            break;
         case Page::Settings:
-            if (i == 0 && !mesh.status().locked)
+            if (i == 4 && !mesh.status().locked)
+                push(Page::Roles);
+            else if (i == 0 && !mesh.status().locked)
                 push(Page::Tools);
             else
                 native(SETTINGS_ACTIONS[i]);
             break;
         case Page::Tools:
-            if (i == 3) {
+            if (i == 2) {
+                push(Page::Nodes);
+                notify("Choose peer, then Right for route");
+            } else if (i == 3) {
                 neighbors = true;
                 ids.clear();
                 push(Page::Nodes);
@@ -530,10 +513,14 @@ class Screen
 
     void native(Action action, uint32_t id = 0)
     {
-        inNative = mesh.act(action, id);
-        returnFromSetting = inNative && action >= Action::Brightness && action <= Action::Role && !mesh.status().locked;
-        if (!inNative)
-            notify("Option unavailable");
+        if (mesh.status().locked)
+            return notify("Settings locked");
+        if (!mesh.act(action, id))
+            return notify("Option unavailable");
+        if (action >= Action::Settings && action <= Action::Packets) {
+            tool = action;
+            push(Page::Info);
+        }
     }
 
     void handle(Key key)
@@ -541,23 +528,42 @@ class Screen
         notice = nullptr;
         const auto code = key.code;
         const Page page = cursor.page;
-        if (mesh.panel() == Panel::Tool && code == LV_KEY_ESC) {
-            mesh.act(Action::Home);
-            inNative = false;
-            return;
-        }
         if (code == HOME_KEY)
             return home();
-        if (page == Page::Home && code == LV_KEY_ENTER && key.held) {
-            classic = mesh.act(Action::Classic);
+        if (page == Page::Pin) {
+            if (code == Escape) {
+                pin.clear();
+                back();
+            } else if (code == Backspace && !pin.empty()) {
+                pin.pop_back();
+            } else if (code >= '0' && code <= '9' && pin.size() < 8) {
+                pin += char(code);
+            } else if (code == Enter) {
+                const bool unlocked = mesh.unlock(pin);
+                pin.clear();
+                back();
+                if (unlocked)
+                    choose();
+                else
+                    notify("Settings locked");
+            }
             return;
         }
+        if (code == PING_KEY || code == GPS_KEY) {
+            if (mesh.status().locked || !mesh.act(code == PING_KEY ? Action::Ping : Action::GPS))
+                return notify("Option unavailable");
+            return notify(code == PING_KEY ? "Ping sent" : "GPS toggled");
+        }
+        if (page == Page::Info && code == Enter)
+            return back();
+        if (page == Page::Home && code == Enter && key.held)
+            return enterAtlas(0);
         if (page == Page::Work && code != MAP_KEY && code != CHAT_KEY && code != REPLY_KEY) {
             if (mesh.status().locked || !meshwork::key(mesh, code))
                 back();
             return;
         }
-        if (code == LV_KEY_ESC)
+        if (code == Escape)
             return back();
         if (code == CHAT_KEY) {
             home();
@@ -572,12 +578,10 @@ class Screen
             insertAfterOpen = true;
             return push(mesh.chatCount() ? Page::Chats : Page::Channels);
         }
-#ifdef M9_SLINT
         if (page == Page::Atlas)
             return atlasKey(key);
         if (page == Page::Home && (code == 'm' || code == 'M'))
             return enterAtlas(0);
-#endif
         if (page == Page::Map)
             return mapKey(key);
         if (code == MAP_KEY) {
@@ -589,22 +593,22 @@ class Screen
             return openMap();
         }
         if (page == Page::Chat) {
-            if (key.held && code == LV_KEY_ENTER)
+            if (key.held && code == Enter)
                 return readMessage();
             return chatKey(code);
         }
         if (page == Page::Reader) {
-            if (code == LV_KEY_ENTER)
+            if (code == Enter)
                 return back();
-            if ((code == LV_KEY_UP || code == LV_KEY_LEFT) && readPage)
+            if ((code == Up || code == Left) && readPage)
                 --readPage;
-            if ((code == LV_KEY_DOWN || code == LV_KEY_RIGHT) && readPage + 1 < pages.size())
+            if ((code == Down || code == Right) && readPage + 1 < pages.size())
                 ++readPage;
             return;
         }
-        if (code == LV_KEY_LEFT)
+        if (code == Left)
             return back();
-        if (code == LV_KEY_RIGHT) {
+        if (code == Right) {
             if (page == Page::Nodes && !neighbors)
                 return push(Page::Filters, static_cast<unsigned>(filter));
             if (page == Page::Detail)
@@ -612,294 +616,110 @@ class Screen
             if (page == Page::Chats)
                 return push(Page::Channels);
         }
-        if (code == LV_KEY_ENTER || code == LV_KEY_RIGHT)
+        if (code == Enter || code == Right)
             return choose();
         unsigned n = count();
-        if (n && code == LV_KEY_UP)
+        if (n && code == Up)
             cursor.index = (cursor.index + n - 1) % n;
-        if (n && code == LV_KEY_DOWN)
+        if (n && code == Down)
             cursor.index = (cursor.index + 1) % n;
     }
 
-    void draw(Paint &p);
-    void drawLegacy(Paint &p, const Status &s);
-    void dashboard(Paint &p, const Status &s);
     template <class Painter> void list(Painter &p, const Status &s);
     static constexpr const char *METRICS[] = {"Distance", "Route", "RSSI", "SNR", "Battery", "Channel"};
     std::array<std::string, 6> metrics(const Status &s, const NodeRecord &node) const;
     void message(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const;
     static std::string draftLine(std::string draft, unsigned pos);
-    void detail(Paint &p, const Status &s);
-    void conversation(Paint &p);
 
   public:
     explicit Screen(Mesh &source) : mesh(source) {}
 
-    bool consume(Key key)
+    const Raster *tick(Key key, bool force)
     {
-        if (!root || key.code == GPS_KEY || key.code == PING_KEY)
-            return false;
-        const Panel panel = mesh.panel();
-        if (classic) {
-            if (key.code == HOME_KEY && panel != Panel::Dialog) {
-                classic = false;
-                draftOwner = mesh.chatId();
-            }
-            return false;
+        const bool locked = mesh.redacted();
+        const bool pair = !locked && mesh.pairing();
+        if (pair != pairing) {
+            pairing = pair;
+            force = true;
         }
-        if (panel == Panel::Tool) {
-            if (key.code != LV_KEY_ESC)
-                return false;
-        } else if (lv_obj_is_hidden(root) || panel == Panel::Dialog || panel == Panel::Native || panel == Panel::Controller)
-            return false;
-        if (pending < keys.size())
-            keys[pending++] = key;
-        return true;
-    }
-
-    void tick(lv_obj_t *screen, lv_obj_t *firstDialog)
-    {
-        if (!root) {
-            root = lv_obj_create(screen);
-            lv_obj_remove_style_all(root);
-            lv_obj_set_clickable(root, false);
-            lv_obj_set_scrollable(root, false);
-            lv_obj_set_size(root, WIDTH, HEIGHT);
-            lv_obj_set_pos(root, 0, 0);
-            lv_obj_move_to_index(root, lv_obj_get_index(firstDialog));
-            lv_obj_add_event_cb(
-                root,
-                [](lv_event_t *event) {
-                    auto *self = static_cast<Screen *>(lv_event_get_user_data(event));
-                    Paint paint(event, self->animation);
-                    self->draw(paint);
-                },
-                LV_EVENT_DRAW_MAIN, this);
-            lv_obj_add_event_cb(
-                root, [](lv_event_t *event) { static_cast<Screen *>(lv_event_get_user_data(event))->root = nullptr; },
-                LV_EVENT_DELETE, this);
-            lv_obj_set_hidden(root, true);
+        if (pair) {
+            if (!force && ready && elapsed(lastUpdate) < 1000)
+                return nullptr;
+            slint::Frame f{};
+            f.mode = slint::Reader;
+            f.heading = "> Bluetooth";
+            const auto code = mesh.pairingCode();
+            f.name = code.c_str();
+            ready = display.render(f);
+            lastUpdate = ticks();
+            return ready ? display.data() : nullptr;
         }
-        if (classic)
-            return;
-        auto panel = mesh.panel();
-        if (panel == Panel::Controller && returnFromSetting) {
-            mesh.act(Action::Home);
-            inNative = returnFromSetting = false;
-            panel = mesh.panel();
-        }
-        if (panel == Panel::Native || panel == Panel::Controller || panel == Panel::Dialog) {
-            pending = 0;
-            lv_obj_set_hidden(root, true);
-            inNative |= panel != Panel::Dialog;
-            return;
-        }
-        if (cursor.page == Page::Work && mesh.status().locked)
+        if (locked != redacted) {
+            redacted = locked;
             home();
-        const bool returning = lv_obj_is_hidden(root);
-        if (panel == Panel::Home && (inNative || cursor.page == Page::Chat || cursor.page == Page::Quick ||
-                                     cursor.page == Page::Reader || cursor.page == Page::Map))
-            home();
-        if (panel == Panel::Chat && (mesh.chatId() != recipient ||
-                                     (cursor.page != Page::Chat && cursor.page != Page::Quick && cursor.page != Page::Reader))) {
-            cursor = {};
-            depth = 0;
-            inNative = false;
-            enterChat(mesh.chatId());
-        }
-        if (panel == Panel::Map && cursor.page != Page::Map) {
-            cursor = {};
-            depth = 0;
-            push(Page::Map);
-        }
-        if (returning)
-            lv_obj_set_hidden(root, false);
-        const bool changed = pending != 0;
-        for (unsigned i = 0; i < pending; ++i) {
-            handle(keys[i]);
-            const auto next = mesh.panel();
-            if (classic || next == Panel::Native || next == Panel::Controller || next == Panel::Dialog) {
-                lv_obj_set_hidden(root, true);
-                break;
-            }
-        }
-        pending = 0;
-        if (notice && lv_tick_elaps(noticeStart) > 1800) {
             notice = nullptr;
-            lv_obj_invalidate(root);
+            force = true;
         }
-        if (returning || changed) {
-            animation = {};
-            animation.lastTick = lv_tick_get();
-        } else if (panel == Panel::Home) {
-            animation.advance(root);
+        if (redacted) {
+            if (!force && ready)
+                return nullptr;
+            slint::Frame f{};
+            f.mode = slint::Reader;
+            f.heading = "> ThinkNode M9";
+            f.name = "Locked";
+            ready = display.render(f);
+            return ready ? display.data() : nullptr;
         }
-        if (returning || changed || lv_tick_elaps(lastUpdate) >= 1000)
-            refresh();
+        if (cursor.page == Page::Work && mesh.status().locked) {
+            home();
+            force = true;
+        }
+        if (key.code) {
+            handle(key);
+            force = true;
+        }
+        if (notice && elapsed(noticeStart) >= 1800) {
+            notice = nullptr;
+            force = true;
+        }
+        if (!force && ready && elapsed(lastUpdate) < 1000) {
+            if (animation.empty() || elapsed(iconTick) < 200)
+                return nullptr;
+            iconTick = ticks();
+            display.data()->begin();
+            display.icon(animation[(iconTick / 200) % animation.size()], iconX, iconY, true, true);
+            return display.data();
+        }
+        refresh();
+        const bool reset = !display.wasTiles();
+        ready = renderPage();
+        if (!ready)
+            return nullptr;
+        if (cursor.page == Page::Map && mesh.tiles(*display.data()->map, reset))
+            display.data()->mapChanged();
+
+        const bool dashboard = cursor.page == Page::Home;
+        const int pitch = dashboard ? 24 : rowHeight;
+        animation = {};
+        for (unsigned i = 0; i < rowIcons.size(); ++i) {
+            const auto strip = dashboard ? ICONS[i] : rowIcons[i];
+            if (strip.empty())
+                continue;
+            const bool selected = dashboard ? i == cursor.index : int(i) == activeRow;
+            const auto &mask = strip[selected ? (ticks() / 200) % strip.size() : 0];
+            const int x = 11 + (14 - int(mask.width)) / 2;
+            const int y = (dashboard ? 71 : rowTop) + int(i) * pitch + (pitch - int(mask.height)) / 2;
+            if (selected && strip.size() > 1) {
+                animation = strip;
+                iconX = x;
+                iconY = y;
+                iconTick = ticks();
+            }
+            display.icon(mask, x, y, selected);
+        }
+        return display.data();
     }
 };
-
-Screen *active = nullptr;
-} // namespace
-
-bool consume(uint32_t key, bool held)
-{
-    return active && active->consume({key, held});
-}
-
-void update(Mesh &mesh, lv_obj_t *screen, lv_obj_t *firstDialog)
-{
-    static Screen display(mesh);
-    active = &display;
-    display.tick(screen, firstDialog);
-}
-
-namespace
-{
-void Screen::draw(Paint &p)
-{
-    const auto s = mesh.status();
-    if (mesh.panel() == Panel::Tool) {
-        p.box(0, 0, WIDTH, 24);
-        const unsigned tool = cursor.page == Page::Detail ? 2 : std::min(cursor.index, 5U);
-        p.icon(TOOL_ICONS[tool], 6, 5, false, AMBER);
-        p.text(26, 3, 204, TOOLS[tool], 16, AMBER);
-        p.right(314, 5, 82, "Back", 12, AMBER);
-        return;
-    }
-#ifdef M9_SLINT
-    if (rendered) {
-        display.draw(p, cursor.page == Page::Map);
-        const bool home = cursor.page == Page::Home;
-        const int pitch = home ? 24 : rowHeight;
-        for (unsigned i = 0; i < rowIcons.size(); ++i) {
-            const auto strip = home ? ICONS[i] : rowIcons[i];
-            const bool selected = home ? i == cursor.index : int(i) == activeRow;
-            if (!strip.empty())
-                p.icon(strip, 11 + (14 - int(strip.front().header.w)) / 2,
-                       (home ? 71 : rowTop) + i * pitch + (pitch - int(strip.front().header.h)) / 2, selected,
-                       selected ? AMBER : INK);
-        }
-    } else
-#endif
-    {
-        drawLegacy(p, s);
-    }
-    if (notice) {
-        p.box(14, 182, 292, 33, INK, 4);
-        p.text(18, 190, 284, notice, 14, AMBER, LV_TEXT_ALIGN_CENTER);
-    }
-}
-
-void Screen::drawLegacy(Paint &p, const Status &s)
-{
-    if (cursor.page != Page::Map)
-        p.box(0, 0, WIDTH, HEIGHT, AMBER);
-    p.box(0, 0, WIDTH, 16);
-    for (int i = 0; i < 5; ++i)
-        p.box(4 + i * 2, 8 - i, 1, 3 + i, s.tx ? AMBER : LINE);
-    p.text(19, 0, 78, value(s.region), 12, AMBER);
-    p.text(99, 0, 43, s.tx ? (s.gps ? "GPS" : "") : "RX", 12, AMBER);
-    char clock[12] = "--:--";
-    if (s.now) {
-        const time_t stamp = s.now;
-        std::tm local{};
-        if (localtime_r(&stamp, &local))
-            strftime(clock, sizeof(clock), "%H:%M", &local);
-    }
-    p.text(139, 0, 42, clock, 12, AMBER, LV_TEXT_ALIGN_CENTER);
-    p.right(247, 0, 62, format("MSG %u", s.unread), 12, AMBER);
-    p.right(294, 0, 45, value(s.battery), 12, AMBER);
-    p.icon(icons::Battery, 302, 3, false, AMBER);
-    if (s.battery && s.battery[0] >= '0' && s.battery[0] <= '9')
-        p.box(304, 5, (std::clamp(atoi(s.battery), 0, 100) + 5) / 10, 5, AMBER);
-    if (s.charging) {
-        p.icon(icons::BoltOutline, 302, 3);
-        p.icon(icons::Bolt, 302, 3, false, AMBER);
-    }
-    switch (cursor.page) {
-    case Page::Work:
-        meshwork::draw(p);
-        break;
-    case Page::Home:
-        dashboard(p, s);
-        break;
-    case Page::Detail:
-        detail(p, s);
-        break;
-    case Page::Chat:
-        conversation(p);
-        break;
-    case Page::Reader:
-        p.title(name(recipient), format("%u / %u", static_cast<unsigned>(readPage + 1), static_cast<unsigned>(pages.size())));
-        if (readPage < pages.size())
-            p.text(12, 42, 296, pages[readPage], 14, INK, LV_TEXT_ALIGN_LEFT, 168);
-        p.footer("Back", "Prev", "Next", "Close");
-        break;
-#ifdef M9_SLINT
-    case Page::Atlas:
-        p.title("Map / Nodes", "Offline");
-        p.text(12, 86, 296, "Map unavailable. Esc to return.", 14);
-        p.footer("Back", "", "", "T Tiles");
-        break;
-#endif
-    case Page::Map:
-        p.title("Map", format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan"));
-        p.footer("Back", "C Center", "Map opts", zoom ? "Pan" : "Zoom");
-        break;
-    default:
-        list(p, s);
-        break;
-    }
-}
-
-void Screen::dashboard(Paint &p, const Status &s)
-{
-    p.title("Meshtastic", "M9 / " + value(s.role));
-    unsigned total = 0, nearby = 0, channels = 0;
-    const NodeRecord *last = nullptr;
-    for (const auto &item : mesh.nodes()) {
-        const auto &node = item.second;
-        if (node.id == s.own)
-            continue;
-        ++total;
-        nearby += online(node, s.now);
-        if (node.rssi && (!last || node.lastHeard > last->lastHeard))
-            last = &node;
-    }
-    for (unsigned i = 0; i < CHANNELS; ++i)
-        channels += mesh.channelName(i) != nullptr;
-
-    for (int i = 0; i < 8; ++i) {
-        p.box(9 + i * 2, 57 - 2 * i, 3, 4);
-        p.box(23 + i * 2, 43 + 2 * i, 3, 4);
-        if (i < 5)
-            p.box(27 + i * 2, 51 - 2 * i, 3, 4);
-        p.box(35 + i * 2, 43 + 2 * i, 3, 4);
-    }
-    p.text(57, 36, 159, value(s.name, "ThinkNode M9"), 16);
-    p.text(57, 54, 159, value(s.preset), 12, MUTED);
-    if (last) {
-        p.right(311, 37, 94, format("%d dBm", last->rssi), 14);
-        p.right(311, 54, 94, format("SNR %.1f dB", last->snr), 12, MUTED);
-    } else {
-        p.right(311, 44, 94, "No signal");
-    }
-    const NodeRecord *self = find(s.own);
-    const auto gps = !s.gps                              ? "GPS off"
-                     : self && self->position.satellites ? format("%u sats", self->position.satellites)
-                                                         : "GPS";
-    const std::string info[] = {s.locked ? "Locked" : meshwork::summary(),
-                                s.restored ? format("%u new", s.unread) : "Syncing",
-                                format("%u / %u online", nearby, total),
-                                format("%u / 8", channels),
-                                gps,
-                                s.locked ? "Locked" : "Tools"};
-    p.box(6, 69, 308, 1, LINE);
-    for (unsigned i = 0; i < std::size(MENU); ++i)
-        p.row(71 + i * 24, 24, cursor.index == i, ICONS[i], MENU[i], info[i]);
-    p.footer("Chats", "Map", "Preset", "Open");
-}
 
 template <class Painter> void Screen::list(Painter &p, const Status &s)
 {
@@ -923,6 +743,9 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
     case Page::Quick:
         title = "Quick replies";
         extra = name(recipient);
+        break;
+    case Page::Roles:
+        title = "Role / reboot";
         break;
     case Page::Settings:
         title = "Settings";
@@ -991,6 +814,9 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
         case Page::Quick:
             p.row(y, height, selected, icons::Chat, value(mesh.reply(i)));
             break;
+        case Page::Roles:
+            p.row(y, height, selected, icons::Role, ROLES[i]);
+            break;
         case Page::Settings: {
             std::string current;
             switch (i) {
@@ -1010,7 +836,7 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
                 current = value(s.role);
                 break;
             case 5:
-                current = "MUI";
+                current = "M9";
                 break;
             }
             p.row(y, height, selected, SETTINGS_ICONS[i], SETTINGS[i], current);
@@ -1041,34 +867,6 @@ std::array<std::string, 6> Screen::metrics(const Status &s, const NodeRecord &no
             node.hasDeviceMetrics ? battery > 100 ? "External" : format("%u%%", battery) : "--", name(node.channel)};
 }
 
-void Screen::detail(Paint &p, const Status &s)
-{
-    const auto *node = find(selectedNode);
-    p.title("Node details", node ? age(s.now, node->lastHeard) : "");
-    if (node) {
-        p.icon(icons::Node, 11, 47);
-        p.text(33, 41, 90, shortName(*node), 20);
-        p.right(312, 44, 185, value(node->user.long_name), 14);
-        const auto items = metrics(s, *node);
-        for (unsigned i = 0; i < items.size(); ++i) {
-            p.box(8, 68 + i * 20, 304, 1, LINE);
-            p.text(10, 71 + i * 20, 90, METRICS[i], 12);
-            p.right(309, 70 + i * 20, 210, items[i], 14);
-        }
-        p.box(7, 190, 306, 24, SHADE, 4);
-        p.text(12, 194, 75, "Signal", 12);
-        if (!samples)
-            p.right(304, 194, 182, "Waiting for data");
-        for (unsigned i = 0; i < samples; ++i) {
-            const int h = std::clamp((signal[i] + 135) / 5, 2, 18);
-            p.box(302 - (samples - i - 1) * 6, 211 - h, 4, h);
-        }
-    } else {
-        p.text(9, 108, 302, "Node no longer available", 16, INK, LV_TEXT_ALIGN_CENTER);
-    }
-    p.footer("Back", "Map", "> Route", "Chat");
-}
-
 void Screen::message(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const
 {
     body = entry.text.c_str();
@@ -1086,67 +884,22 @@ void Screen::message(const ChatHistory::Entry &entry, std::string &meta, std::st
 std::string Screen::draftLine(std::string draft, unsigned pos)
 {
     std::replace(draft.begin(), draft.end(), '\f', ' ');
-    size_t at = 0;
-    for (unsigned i = 0; i < pos && at < draft.size(); ++i) {
-        ++at;
-        while (at < draft.size() && (static_cast<unsigned char>(draft[at]) & 0xc0) == 0x80)
-            ++at;
+    const auto at = std::min<size_t>(pos, draft.size());
+    const auto prefix = draft.substr(0, at);
+    int width = measure(prefix);
+    size_t start = 0;
+    while (width > 200 && start < at) {
+        width -= advance(prefix, start);
+        start = nextChar(prefix, start);
     }
-    std::string visible = draft.substr(0, at);
-    while (visible.size() && measure(visible.c_str(), 14) > 208) {
-        size_t next = 1;
-        while (next < visible.size() && (static_cast<unsigned char>(visible[next]) & 0xc0) == 0x80)
-            ++next;
-        visible.erase(0, next);
-    }
-    return visible + "|" + draft.substr(at);
-}
-
-void Screen::conversation(Paint &p)
-{
-    const auto *history = mesh.history(recipient);
-    const size_t count = history ? history->size() : 0;
-    const size_t end = count ? count - std::min(messageOffset, count - 1) : 0;
-    p.title((recipient < CHANNELS ? "Channel / " : "Chat / ") + name(recipient),
-            count ? format("%u / %u", static_cast<unsigned>(end), static_cast<unsigned>(count)) : "");
-    if (!count)
-        p.text(9, 95, 302, "No messages yet", 14, MUTED, LV_TEXT_ALIGN_CENTER);
-
-    int bottom = 178;
-    for (size_t i = end; i > 0 && bottom > 76; --i) {
-        const auto &entry = history->at(i - 1);
-        std::string meta, body;
-        message(entry, meta, body);
-        lv_point_t bounds;
-        lv_text_get_size(&bounds, body.c_str(), font(14), 0, 0, 264, LV_TEXT_FLAG_NONE);
-        if (bounds.y + 25 > 137) {
-            meta = "Hold Enter to read full message";
-            body.resize(wrappedPrefix(body, 264, 112));
-        }
-        const int width = std::clamp(std::max<int>(bounds.x, measure(meta.c_str(), 12)) + 18, 90, 282);
-        const int height = std::min<int>(bounds.y + 25, 137);
-        if (bottom - height < 37)
-            break;
-        const int x = entry.sent ? 314 - width : 6;
-        bottom -= height;
-        p.box(x, bottom, width, height, INK, 5, entry.sent ? 0 : 1);
-        p.text(x + 8, bottom + 3, width - 16, meta, 12, entry.sent ? AMBER : MUTED);
-        p.text(x + 8, bottom + 19, width - 16, body, 14, entry.sent ? AMBER : INK, LV_TEXT_ALIGN_LEFT, height - 21);
-        bottom -= 4;
-    }
-
-    p.box(4, 182, 312, 33, INK, 5, 2);
-    auto *input = mesh.input();
-    std::string draft = lv_textarea_get_text(input);
-    const auto pos = lv_textarea_get_cursor_pos(input);
-    if (draft.empty()) {
-        p.text(12, 190, 221, "Type a message...", 14, MUTED);
-    } else {
-        p.text(12, 190, 223, draftLine(draft, pos));
-    }
-    p.right(307, 191, 70, format("%u / 220", static_cast<unsigned>(draft.size())), 12, MUTED);
-    p.footer("Back", "Preset", "Del", "Send");
+    return prefix.substr(start) + "|" + draft.substr(at);
 }
 } // namespace
+
+const Raster *update(Mesh &mesh, Key key, bool force)
+{
+    static Screen screen(mesh);
+    return screen.tick(key, force);
+}
 } // namespace flipctl
 #endif

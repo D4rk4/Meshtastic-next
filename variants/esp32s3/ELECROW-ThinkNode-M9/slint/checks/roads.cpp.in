@@ -1,0 +1,73 @@
+#include "../Garmin.h"
+#include <cassert>
+#include <vector>
+
+using namespace flipctl;
+struct Fixture final : carto::Source {
+    std::vector<uint8_t> data;
+    uint32_t size() const override { return data.size(); }
+    bool read(uint32_t offset, uint8_t *dst, size_t count) override
+    {
+        if (offset > size() || count > size() - offset)
+            return false;
+        memcpy(dst, data.data() + offset, count);
+        return true;
+    }
+    void put(int at, int value, unsigned bytes)
+    {
+        for (unsigned i = 0; i < bytes; ++i)
+            data.at(at + i) = uint32_t(value) >> (8 * i);
+    }
+    Fixture() : data(8 * 512)
+    {
+        memcpy(&data[16], "DSKIMG", 6);
+        data[64] = 1;
+        data[97] = 9;
+        for (int i = 0; i < 3; ++i) {
+            const int dir = (1 + i) * 512;
+            data[dir] = 1;
+            memcpy(&data[dir + 1], "00000001", 8);
+            memcpy(&data[dir + 9], &"TRERGNLBL"[3 * i], 3);
+            put(dir + 12, 512, 4);
+            put(dir + 32, 5 + i, 2);
+        }
+        const int tre = 5 * 512, rgn = 6 * 512, lbl = 7 * 512;
+        put(tre + 33, 64, 4);
+        put(tre + 37, 4, 4);
+        put(tre + 41, 68, 4);
+        data[tre + 65] = 24;
+        data[tre + 66] = 2;
+        data[tre + 68 + 3] = data[tre + 82 + 3] = 0x40;
+        data[tre + 82] = 13;
+        data[tre + 96] = 26;
+        data[lbl + 30] = 9;
+        data[rgn + 21] = 64;
+        data[rgn + 25] = 26;
+        // Two separate RGN subdivisions. Each road consists of two 20 px
+        // segments. This exercises the internal join and the common end cap.
+        for (int i = 0; i < 2; ++i) {
+            const int header = rgn + 64 + i * 13;
+            data[header] = 3;
+            put(header + 4, -40 + i * 40, 2);
+            data[header + 8] = 3;
+            data[header + 9] = 3;
+            put(header + 10, 5 | (20 << 4) | (20 << 11), 3);
+        }
+    }
+};
+
+int main()
+{
+    Fixture file;
+    geo::View camera;
+    camera.focus({0.5, 0.5});
+    camera.setZoom(16);
+    MapPixels map{};
+    assert(carto::renderImg(file, map, camera));
+    for (int x = 120; x <= 200; ++x) {
+        assert(map.pixel(x, 90) == MapPixels::palette[MapPixels::Major]);
+        assert(map.pixel(x, 87) == MapPixels::palette[MapPixels::Street]);
+    }
+    file.data.resize(1400);
+    assert(!carto::renderImg(file, map, camera));
+}

@@ -1,7 +1,8 @@
 #pragma once
 
 #include "FlipCtlInput.h"
-#include "graphics/common/ChatHistory.h"
+#include "FlipCtlModel.h"
+#include "slint/Raster.h"
 #include "meshtastic/channel.pb.h"
 #include <array>
 
@@ -10,7 +11,7 @@ namespace flipctl
 enum class ChannelKey { None, Default, Custom, Unknown };
 ChannelKey classifyChannel(const meshtastic_Channel *list, size_t count, uint32_t id);
 
-enum class Panel { Home, Chat, Map, Dialog, Tool, Controller, Native };
+enum class Panel { Home, Chat, Map };
 enum class Action {
     Home,
     Chat,
@@ -33,7 +34,8 @@ enum class Action {
     Route,
     Statistics,
     Packets,
-    Classic
+    Ping,
+    GPS
 };
 
 struct Status {
@@ -67,9 +69,17 @@ struct Mesh {
     virtual uint32_t chatAt(unsigned index) const = 0;
     virtual const ChatHistory *history(uint32_t id) const = 0;
     virtual const char *reply(unsigned index) const = 0;
-    virtual lv_obj_t *input() const = 0;
+    Editor editor;
+    virtual bool send(uint32_t id, const std::string &text) = 0;
+    virtual const char *mapTitle() const { return "> Map"; }
+    virtual bool tiles(MapPixels &pixels, bool reset) = 0;
+    virtual bool unlock(const std::string &) { return false; }
+    virtual bool pairing() const { return false; }
+    virtual std::string pairingCode() const { return {}; }
+    virtual bool redacted() const { return false; }
+    virtual std::string info(Action) const { return {}; }
     virtual bool act(Action action, uint32_t id = 0) = 0;
 };
 
-void update(Mesh &mesh, lv_obj_t *screen, lv_obj_t *firstDialog);
+const Raster *update(Mesh &mesh, Key key = {}, bool force = false);
 } // namespace flipctl

@@ -36,9 +36,11 @@ struct Frame {
     int32_t rowTop, rowHeight;
     uint32_t blockCount;
     const Block *blocks;
+    const char *notice;
 };
-static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 704 : 832));
+static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 708 : 840));
 
 extern "C" void *m9_create();
-extern "C" bool m9_render(void *, const Frame *, uint16_t *);
+using LineWriter = void (*)(void *, unsigned, unsigned, const uint16_t *, unsigned);
+extern "C" bool m9_render(void *, const Frame *, void *, LineWriter);
 } // namespace flipctl::slint

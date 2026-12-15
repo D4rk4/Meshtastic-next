@@ -6,11 +6,11 @@
 #include <map>
 #include <string>
 
-// Exercise the production screen code without Rust, hardware or a device-ui event loop.
+// Exercise the production screen code without Rust or hardware.
 using namespace flipctl;
 enum class Page { Home, Map, Atlas, Detail };
 enum class Action { Home, Map };
-enum { MAP_KEY = 256, LV_KEY_ENTER, LV_KEY_UP, LV_KEY_DOWN, LV_KEY_LEFT, LV_KEY_RIGHT };
+enum { MAP_KEY = 256, Enter, Up, Down, Left, Right };
 constexpr int CHANNELS = 8;
 const char *MENU[] = {"MeshWork", "Chats", "Nodes", "Channels", "Map", "Settings"};
 struct Position {
@@ -37,6 +37,7 @@ struct Status {
 struct Mesh {
     std::map<uint32_t, NodeRecord> data;
     Status state;
+    const char *mapTitle() const { return "> Map"; }
     bool allow = true;
     auto &nodes() { return data; }
     Status status() { return state; }
@@ -59,11 +60,12 @@ template <typename... Args> std::string format(const char *pattern, Args... args
 static uint32_t markerCount, focused;
 static std::string legend;
 static int mode;
-static unsigned draws;
+
 extern "C" void *m9_create() { return &mode; }
-extern "C" bool m9_render(void *, const slint::Frame *f, uint16_t *pixels)
+extern "C" bool m9_render(void *, const slint::Frame *f, void *target, slint::LineWriter write)
 {
-    pixels[320 * 240 - 1] = 123;
+    const uint16_t pixel = 0xfc00;
+    write(target, 239, 319, &pixel, 1);
     assert(f->batteryLevel == 83 && std::string(f->messages) == "MSG 2");
     mode = f->mode;
     markerCount = f->count;
@@ -74,23 +76,13 @@ extern "C" bool m9_render(void *, const slint::Frame *f, uint16_t *pixels)
     legend = f->name ? f->name : "";
     return true;
 }
-struct Painter {
-    void image(const lv_image_dsc_t &src, int y)
-    {
-        assert(src.header.stride == 640 && src.data_size == 640 * src.header.h);
-        assert((y == 0 && (src.header.h == 36 || src.header.h == 240)) || (y == 217 && src.header.h == 23));
-        if (y + src.header.h == 240)
-            assert(reinterpret_cast<const uint16_t *>(src.data)[src.header.h * 320 - 1] == 123);
-        ++draws;
-    }
-};
 struct Screen {
     Mesh mesh;
     bool zoom = false;
     uint32_t selectedNode = 0, samples = 1;
     struct Key { uint32_t code; };
     struct { Page page = Page::Home; unsigned index = 0; } cursor;
-    std::string notice;
+    const char *notice = nullptr;
     const NodeRecord *find(uint32_t id)
     {
         auto it = mesh.data.find(id);
@@ -104,10 +96,9 @@ struct Screen {
 int main()
 {
     static Screen s;
-    Painter painter;
+
     assert(s.renderSlint() && mode == slint::Dashboard);
-    s.display.draw(painter, false);
-    assert(draws == 1);
+    assert(s.display.data()->bits[239][39] == 128);
     // Opening before GPS lock must recover when the first positions arrive.
     s.enterAtlas(0);
     assert(s.renderSlint() && mode == slint::Atlas && markerCount == 0);
@@ -130,8 +121,8 @@ int main()
     assert(s.cursor.page == Page::Atlas);
     s.atlasKey({'C'});
     assert(s.atlas.target == 1);
-    s.atlasKey({LV_KEY_ENTER});
-    s.atlasKey({LV_KEY_UP});
+    s.atlasKey({Enter});
+    s.atlasKey({Up});
     assert(s.atlas.view.zoom() == 14);
     s.atlasKey({'-'});
     assert(s.atlas.view.zoom() == 13);
@@ -142,8 +133,7 @@ int main()
     s.mesh.allow = true;
     s.atlasKey({'T'});
     assert(s.renderSlint() && mode == slint::Tiles && !s.mapNode);
-    s.display.draw(painter, true);
-    assert(draws == 3);
+    assert(s.display.data()->bits[239][39] == 128);
     s.enterAtlas(4);
     assert(s.renderSlint() && s.atlas.target == 4);
 }

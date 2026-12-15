@@ -8,9 +8,6 @@
 #include "comms/PacketServer.h"
 #include "graphics/DeviceScreen.h"
 #include "graphics/driver/DisplayDriverConfig.h"
-#ifdef M9_FLIPCTL_FOCUS
-#include "FlipCtlFocus.h"
-#endif
 #if HAS_MUI_MIRROR
 #include "NodeDB.h"
 #include "graphics/DisplayMirror.h"
@@ -500,9 +497,6 @@ void tftSetup(void)
 #endif
 
     if (deviceScreen) {
-#ifdef M9_FLIPCTL_FOCUS
-        graphics::initFlipCtlFocus();
-#endif
 #if HAS_MUI_MIRROR
         // LVGL is up and the UI task has not started, which DisplayMirror::start needs
         DisplayMirror::start(deviceScreen->getDisplayDriver());

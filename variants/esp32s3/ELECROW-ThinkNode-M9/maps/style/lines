@@ -1,0 +1,9 @@
+name=* { name '${name}' }
+feature=highway [0x01 resolution 18]
+feature=main [0x03 resolution 18]
+feature=arterial [0x04 resolution 20]
+feature=street [0x06 resolution 22]
+feature=path [0x16 resolution 24]
+feature=river [0x1f resolution 18]
+feature=stream | feature=canal [0x18 resolution 22]
+feature=rail [0x14 resolution 20]

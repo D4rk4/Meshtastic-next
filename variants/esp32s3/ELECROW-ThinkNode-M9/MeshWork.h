@@ -6,7 +6,6 @@
 namespace flipctl
 {
 struct Mesh;
-class Paint;
 
 #ifdef M9_SLINT
 namespace slint { struct ListFrame; }
@@ -14,7 +13,7 @@ namespace slint { struct ListFrame; }
 
 namespace meshwork
 {
-// Both the controller and the keyboard dispatch run in MeshtasticView's display task.
+// Both the controller and the keyboard dispatch run in the firmware event loop.
 struct Frame {
     uint32_t destination = 0;
     uint32_t packetId = 0;
@@ -28,7 +27,6 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *bytes, s
 void open(Mesh &mesh);
 void closeDemo();
 bool key(Mesh &mesh, uint32_t code);
-void draw(Paint &paint);
 #ifdef M9_SLINT
 void draw(slint::ListFrame &frame);
 #endif

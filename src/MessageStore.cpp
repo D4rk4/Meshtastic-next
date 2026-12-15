@@ -205,6 +205,22 @@ bool MessageStore::isMessageVisible(const StoredMessage &msg) const
     return true;
 }
 
+#ifdef M9_SLINT
+void MessageStore::applyM9Ack(uint32_t id, uint32_t from, bool failed)
+{
+    for (auto &msg : liveMessages) {
+        if (id && msg.packetId == id && msg.sender == nodeDB->getNodeNum() && msg.ackStatus != AckStatus::ACKED) {
+            msg.ackStatus = failed ? AckStatus::NACKED :
+                (msg.dest == from || msg.dest == NODENUM_BROADCAST) ? AckStatus::ACKED : AckStatus::RELAYED;
+#if ENABLE_MESSAGE_PERSISTENCE
+            markMessageStoreUnsaved();
+#endif
+            return;
+        }
+    }
+}
+#endif
+
 // Add from incoming/outgoing packet
 const StoredMessage *MessageStore::tryAddFromPacket(const meshtastic_MeshPacket &packet)
 {
@@ -216,6 +232,9 @@ const StoredMessage *MessageStore::tryAddFromPacket(const meshtastic_MeshPacket 
     StoredMessage sm;
     assignTimestamp(sm);
     sm.channelIndex = packet.channel;
+#ifdef M9_SLINT
+    sm.packetId = packet.id;
+#endif
 
     const char *payload = reinterpret_cast<const char *>(packet.decoded.payload.bytes);
     // payload.bytes is not NUL-terminated, so bound by the received size too: a shorter message

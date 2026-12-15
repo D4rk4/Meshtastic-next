@@ -75,16 +75,16 @@ struct ListFrame {
     }
 
     void text(int x, int y, int w, std::string label, int size = 14, uint32_t color = INK,
-              lv_text_align_t align = LV_TEXT_ALIGN_LEFT, int wrap = 0)
+              Align align = Align::Start, int wrap = 0)
     {
-        const int alignment = align == LV_TEXT_ALIGN_RIGHT ? 2 : align == LV_TEXT_ALIGN_CENTER ? 1 : 0;
-        blocks.push_back({x, y, w, wrap ? wrap : font(size)->line_height, color, 0, 0, alignment, size, wrap, nullptr});
+        const int alignment = align == Align::End ? 2 : align == Align::Center ? 1 : 0;
+        blocks.push_back({x, y, w, wrap ? wrap : (size == 20 ? 25 : 17), color, 0, 0, alignment, size, wrap, nullptr});
         labels.push_back(std::move(label));
     }
 
     void right(int end, int y, int w, std::string label, int size = 12, uint32_t color = INK)
     {
-        text(end - w, y, w, std::move(label), size, color, LV_TEXT_ALIGN_RIGHT);
+        text(end - w, y, w, std::move(label), size, color, Align::End);
     }
 
     void icon(Icon image, int, int y)
@@ -92,7 +92,7 @@ struct ListFrame {
         // The composer has a single leading icon and no menu rows.
         icons[0] = image;
         frame.rowTop = y;
-        frame.rowHeight = image.front().header.h;
+        frame.rowHeight = image.front().height;
     }
 
     void finish()

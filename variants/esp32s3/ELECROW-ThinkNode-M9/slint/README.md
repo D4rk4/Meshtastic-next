@@ -1,22 +1,27 @@
-# ThinkNode M9 Slint experiment
+# FlipCTL-Slint on the ThinkNode M9
 
-The opt-in `thinknode_m9-slint` target renders the status strip, dashboard, node
-lists and filters, peer details and RSSI history, channels, chat list, conversation,
-quick replies, message reader, settings and tool menus, MeshWork and the offline
-node map with Slint. It uses one 320 × 240 RGB565 buffer in PSRAM (153,600 bytes).
-The C++ controller lends the renderer only the visible rows, up to two message
-previews, 36 signal samples and 32 map markers. Strings and MeshWork blocks stay
-valid for the synchronous render call. The C ABI is in [Frame.h](Frame.h).
+`thinknode_m9-slint` and the compatibility names `thinknode_m9-tft` and
+`thinknode_m9-flipctl` use the same standalone Slint color UI. The base
+`thinknode_m9` target keeps its stock monochrome UI. The M9 profiles do not
+depend on LVGL or meshtastic-device-ui.
 
-LVGL still composites animated icon masks and notices, drives the display and
-owns the input widget. The MUI adapter supplies chat data and actions, tile maps,
-PIN and setup dialogs, native settings editors and diagnostic tools. In tile mode
-only lines 0–35 and 217–239 come from Slint. Rows 36–216 belong to the existing
-PNG and raster PMTiles reader. Garmin IMG files are not supported.
-If Slint setup fails, the existing FlipCTL painter remains available.
+[Native.cpp](../Native.cpp) connects the firmware NodeDB, MessageStore, channels,
+MeshService, MeshWork, GPS and keyboard to the controller. Slint and the editor run
+on the cooperative firmware thread. The display writes strips of at most 12 rows
+to the ST7789 on the shared SPI bus, releasing the bus between strips.
 
-The ESP Rust panic handler aborts on subsequent fatal errors, including heap exhaustion.
-Measure peak heap and display task stack on hardware before daily use.
+| Pixel storage | Bytes |
+| --- | ---: |
+| 320 × 240 monochrome UI | 9,600 |
+| 320 × 181 16-color map, while open | 28,960 |
+| One 320-pixel RGB565 transfer line | 640 |
+
+These figures exclude display metadata, temporary renderer allocations, the
+firmware heap and task stacks. The IMG reader can use an additional 64 KiB of
+PSRAM to retain pages during one draw. It falls back to uncached reads when
+that allocation fails. Each animated selection updates just its mask. Closing
+the map releases its indexed buffer. Slint uses a single-threaded platform and
+aborts on fatal Rust errors, including heap exhaustion.
 
 ## Local build
 
@@ -30,10 +35,12 @@ rustc +esp --print target-list | grep xtensa-esp32s3-none-elf
 pio run -e thinknode_m9-slint
 ```
 
-The pre-script builds the no_std Rust static library for Xtensa and links it only
-into this variant. The stock thinknode_m9-tft and thinknode_m9-flipctl targets
-have no Rust build step. Do not call Slint from the input or radio task.
-The unsafe-single-threaded Slint feature depends on this invariant.
+The pre-script builds the no_std Rust static library for Xtensa. Use
+`sh variants/esp32s3/ELECROW-ThinkNode-M9/slint/checks/firmware.sh` with
+the Espressif tools on PATH to check the ELF and link map. The firmware now
+uses the core message history and configured canned messages. Existing MUI
+message logs are not imported. Use a Meshtastic client for initial region
+selection, radio configuration and options absent from the local settings menu.
 
 ## Controls
 
@@ -47,23 +54,22 @@ The unsafe-single-threaded Slint feature depends on this invariant.
 | Enter in chat | Send the draft |
 | D on MeshWork home | Toggle the local demo |
 | M on Home | Open the node map without SD or network access |
-| Map key or Map menu item | Open the existing tile map |
-| T on a map | Switch between the node map and tiles |
+| Map key or Map menu item | Open the SD map, preferring Garmin IMG |
+| T on a map | Switch between the node map and SD map |
 | N on node map | Center the next positioned peer in numeric node ID order |
 | D on node map | Open the focused peer's details. Enter there opens chat |
 | C | Center local position |
 | Arrows, + and - | Pan and change zoom |
 | Enter on map | Toggle up/down between panning and zoom |
-| Map key on tiles | Show MUI map settings |
+| Map key on SD map | Cycle available map styles |
 | Esc | Return |
-| Hold Enter on Home | Enter classic MUI navigation |
+| Hold Enter on Home | Open the offline node map |
 
 The node view uses Web Mercator with wrapped longitude and zoom levels 1–19.
-The outlined square represents the local node. The extra frame marks the focus.
-The scale approximates 32 pixels at the center latitude. The counter shows
-drawn markers over visible positions. Up to 32 markers are drawn, with priority
-for the focused and local nodes. Tiles and the node view use separate cameras.
-Switching to tiles requests the selected peer when available.
+A north-up blue arrow marks this device, blue pins mark peers and magenta marks
+a selected peer. The offline node map displays at most 32 markers, with priority
+for the selected and local positions. The SD view uses a separate camera.
+See [building a Podgorica IMG](../maps/README.md) for the map profile.
 
 ## Checks
 
@@ -72,31 +78,25 @@ From this directory run
 ```sh
 sh checks/run.sh
 cargo test --lib
+sh checks/simulate.sh
+sh checks/simulate.sh /absolute/path/to/gmapsupp.img
 ```
 
-The first command exercises projection, input, marker limits and display band boundaries
-under ASan and UBSan with stand-ins for the device and Rust. The second runs the Slint
-renderer on the host without a desktop window and checks selection, Cyrillic
-glyphs and transitions between the map, lists, details, chat and reader.
+The simulator needs host Cargo, C++20 with ASan and UBSan, and the Crypto
+and LovyanGFX sources installed by `pio pkg install -e thinknode_m9-slint`.
+Set `M9_DEPS` to override the default PlatformIO dependency directory. The
+optional IMG argument exercises the Podgorica fixture at zoom 12–17.
 
-### Host display simulator
+The memory LCD replays the hardware strip updates and compares every frame
+to the full 320 × 240 output. It captures PPM files in `target/simulator/frames/`.
+The tests cover keyboard navigation, chat, UTF-8 edits, failed sends, locked
+display, MeshWork demo, map boundaries, palette packing, geographic projection
+and IMG reads. Position data and radio traffic are simulated.
 
-Install the variant dependencies once with `pio pkg install -e thinknode_m9-slint`
-from the firmware root. From this directory run `sh checks/simulate.sh` with CMake,
-a C++20 compiler supporting ASan and UBSan, and host Cargo on PATH. The script
-uses the LVGL, Crypto and LovyanGFX sources from the variant's PlatformIO
-dependencies. Override `M9_DEPS` if those sources are outside the default tree.
-
-The simulator runs the production FlipCTL key dispatcher, MeshWork demo, Slint
-renderer and LVGL compositor on a memory LCD. It saves twenty PPM frames in
-`target/simulator/frames/` and checks menu scrolling, quick replies, draft recovery,
-reader paging and tile band boundaries. Node and chat data are fixtures. The tile
-layer is a solid test color. The simulator does not emulate ESP32 peripherals,
-radio traffic, SD reads or the MUI settings dialogs.
-
-On an M9, check a cold boot without SD,
-add a positioned peer, cycle views with and without tiles, receive messages while
-panning, check the lock screen, and check the display task stack and free PSRAM.
+On hardware, verify rotation and colors, wake and backlight, pairing and PIN,
+interactive navigation during radio traffic, message delivery and SD reads.
+Check Settings → Tools → Statistics after panning. Peak UI, map and SPI times
+are in microseconds. The stack low-water mark and minimum heap are in bytes.
 
 ## Sources
 

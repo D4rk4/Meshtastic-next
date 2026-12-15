@@ -37,7 +37,10 @@ class View
     double world() const { return double(256U << level); }
 
   public:
+    Point origin() const { return center; }
     int zoom() const { return level; }
+    int left() const { return int(std::lround(center.x * world())) - width / 2; }
+    int top() const { return int(std::lround(center.y * world())) - height / 2; }
     void setZoom(int z) { level = std::clamp(z, 1, 19); }
     bool ready() const { return centered; }
     void focus(Point p)

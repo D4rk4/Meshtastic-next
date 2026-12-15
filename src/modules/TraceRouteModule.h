@@ -24,6 +24,9 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     TraceRouteModule();
 
     bool startTraceRoute(NodeNum node);
+#ifdef M9_SLINT
+    const char *displayText() const { return resultText.isEmpty() ? bannerText.c_str() : resultText.c_str(); }
+#endif
     void launch(NodeNum node);
     void handleTraceRouteResult(const String &result);
     bool shouldDraw();

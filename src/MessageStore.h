@@ -62,6 +62,9 @@ enum class AckStatus : uint8_t {
 };
 
 struct StoredMessage {
+#ifdef M9_SLINT
+    uint32_t packetId = 0; // RAM only, for matching locally sent messages to delivery reports
+#endif
     uint32_t timestamp;   // When message was created (secs since boot or RTC)
     uint32_t sender;      // NodeNum of sender
     uint8_t channelIndex; // Channel index used
@@ -96,6 +99,9 @@ class MessageStore
     // Add new messages from packets. Returns nullptr if the packet is filtered out.
     const StoredMessage *tryAddFromPacket(const meshtastic_MeshPacket &mp); // Incoming/outgoing -> RAM only
 
+#ifdef M9_SLINT
+    void applyM9Ack(uint32_t packetId, uint32_t from, bool failed);
+#endif
     // Persistence methods (used only on boot/shutdown)
     void saveToFlash();   // Save messages to flash
     void loadFromFlash(); // Load messages from flash

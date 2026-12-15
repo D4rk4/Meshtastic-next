@@ -1,0 +1,7 @@
+name=* { name '${name}' }
+feature=city [0x0300 resolution 18]
+feature=place [0x0b00 resolution 20]
+feature=fuel [0x2f01 resolution 22]
+feature=hospital [0x3002 resolution 22]
+feature=pharmacy [0x2e05 resolution 24]
+feature=parking [0x2f0b resolution 24]

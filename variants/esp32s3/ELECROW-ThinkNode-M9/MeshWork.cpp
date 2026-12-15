@@ -1,13 +1,10 @@
-#ifdef M9_FLIPCTL_FOCUS
+#ifdef M9_SLINT
 #include "MeshWork.h"
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
-#ifdef M9_SLINT
 #include "slint/ListFrame.h"
-#endif
 #include "MeshWorkObjects.h"
 #include "MeshWorkProtocol.h"
-#include "input/DiacriticRotation.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -140,7 +137,7 @@ void fail(const char *error)
 
 bool expired()
 {
-    return c.failed || lv_tick_elaps(c.started) >= TIMEOUT_MS;
+    return c.failed || elapsed(c.started) >= TIMEOUT_MS;
 }
 
 bool valid(const NodeRecord &node)
@@ -178,7 +175,7 @@ std::string &draft()
 
 bool connected()
 {
-    return c.online && (c.demo || lv_tick_elaps(c.lastSeen) < 120000);
+    return c.online && (c.demo || elapsed(c.lastSeen) < 120000);
 }
 
 void previewRequest();
@@ -187,7 +184,7 @@ void queueFrame()
 {
     outbound.packetId = c.frame.packetId = randomId();
     outbound.destination = c.gateway;
-    c.started = lv_tick_get();
+    c.started = ticks();
     c.delivered = c.failed = false;
     c.queued = true;
     show(View::Wait);
@@ -438,9 +435,9 @@ void move(uint32_t code, unsigned count)
 {
     if (!count)
         return;
-    if (code == LV_KEY_UP)
+    if (code == Up)
         c.index = (c.index + count - 1) % count;
-    if (code == LV_KEY_DOWN)
+    if (code == Down)
         c.index = (c.index + 1) % count;
 }
 
@@ -455,21 +452,21 @@ std::string visible(const std::string &text, int height, unsigned page, bool &ne
     return text.substr(off, len);
 }
 
-template <class Painter> void paragraph(Painter &p, const std::string &text, int height)
+void paragraph(slint::ListFrame &p, const std::string &text, int height)
 {
     bool more = false;
     const auto part = visible(text, height, c.line, more);
-    p.text(12, 44, 296, part, 14, INK, LV_TEXT_ALIGN_LEFT, height);
+    p.text(12, 44, 296, part, 14, INK, Align::Start, height);
     if (more)
         p.right(310, 44 + height, 96, "Right >");
 }
 
-template <class Painter> void chooseButton(Painter &p, const char *no, const char *yes)
+void chooseButton(slint::ListFrame &p, const char *no, const char *yes)
 {
     for (int i = 0; i < 2; ++i) {
         const bool selected = c.yes == bool(i);
         p.box(9 + i * 154, 170, 148, 34, selected ? INK : SHADE, 5, selected);
-        p.text(12 + i * 154, 178, 142, i ? yes : no, 16, INK, LV_TEXT_ALIGN_CENTER);
+        p.text(12 + i * 154, 178, 142, i ? yes : no, 16, INK, Align::Center);
     }
     p.footer("Back", "Left", "Right", "Confirm");
 }
@@ -479,7 +476,7 @@ std::string count(unsigned i)
     return c.haveStats ? std::to_string(c.counts[i]) : "-";
 }
 
-template <class Painter> void list(Painter &p)
+void list(slint::ListFrame &p)
 {
     const bool nodes = c.view == View::Nodes;
     p.title(nodes               ? "Select gateway"
@@ -521,16 +518,16 @@ std::string typed(uint32_t code)
 bool edit(Mesh &mesh, uint32_t code)
 {
     auto &text = draft();
-    if (code == LV_KEY_ENTER) {
+    if (code == Enter) {
         if (text.find_first_not_of(' ') != std::string::npos)
             request(mesh, c.task ? Reply : Create, c.target.id, 0, text);
-    } else if (code == LV_KEY_CUSTOM_DIACRITIC || code == LV_KEY_UP)
+    } else if (code == Diacritic || code == Up)
         c.russian = !c.russian;
-    else if (!c.task && !c.projects.empty() && (code == LV_KEY_LEFT || code == LV_KEY_RIGHT)) {
+    else if (!c.task && !c.projects.empty() && (code == Left || code == Right)) {
         auto it = std::find_if(c.projects.begin(), c.projects.end(), [](auto &i) { return i.id == c.target.id; });
         const auto n = c.projects.size();
-        compose(c.projects[(it - c.projects.begin() + (code == LV_KEY_LEFT ? n - 1 : 1)) % n], false);
-    } else if (code == LV_KEY_BACKSPACE && !text.empty()) {
+        compose(c.projects[(it - c.projects.begin() + (code == Left ? n - 1 : 1)) % n], false);
+    } else if (code == Backspace && !text.empty()) {
         size_t pos = text.size() - 1;
         while (pos && (uint8_t(text[pos]) & 192) == 128)
             --pos;
@@ -543,7 +540,7 @@ bool edit(Mesh &mesh, uint32_t code)
     return true;
 }
 
-template <class Painter> void taskButtons(Painter &p)
+void taskButtons(slint::ListFrame &p)
 {
     const bool active = c.taskState == 2 || c.taskState == 4 || c.taskState == 5;
     const char *names[] = {c.taskState == 5   ? "Review"
@@ -552,12 +549,12 @@ template <class Painter> void taskButtons(Painter &p)
                            "Activity", active ? "Stop" : "Reply"};
     for (unsigned i = 0; i < 3; i++) {
         p.box(5 + i * 104, 180, 102, 31, i == c.index ? INK : SHADE, 5, i == c.index);
-        p.text(7 + i * 104, 187, 98, names[i], 14, INK, LV_TEXT_ALIGN_CENTER);
+        p.text(7 + i * 104, 187, 98, names[i], 14, INK, Align::Center);
     }
     p.footer("Back", "Up Log", "Dn Sync", "Select");
 }
 
-template <class Painter> void detail(Painter &p)
+void detail(slint::ListFrame &p)
 {
     p.title(c.session.subtitle.empty() ? "Task" : c.session.subtitle, STATES[c.taskState]);
     p.text(10, 39, 300, c.session.name, 14);
@@ -566,9 +563,9 @@ template <class Painter> void detail(Painter &p)
     const auto answer = sep == std::string::npos ? c.detail : c.detail.substr(sep + 1);
     p.box(6, 59, 308, 52, INK, 5);
     p.text(13, 61, 290, "YOU", 12, AMBER);
-    p.text(13, 75, 292, prompt.substr(0, wrappedPrefix(prompt, 292, 35)), 14, AMBER, LV_TEXT_ALIGN_LEFT, 35);
+    p.text(13, 75, 292, prompt.substr(0, wrappedPrefix(prompt, 292, 35)), 14, AMBER, Align::Start, 35);
     p.text(10, 113, 296, "MESHWORK", 12, MUTED);
-    p.text(10, 127, 300, answer.substr(0, wrappedPrefix(answer, 300, 52)), 14, INK, LV_TEXT_ALIGN_LEFT, 52);
+    p.text(10, 127, 300, answer.substr(0, wrappedPrefix(answer, 300, 52)), 14, INK, Align::Start, 52);
     taskButtons(p);
 }
 } // namespace
@@ -606,7 +603,7 @@ static void receiveObject(const uint8_t *packet, size_t size)
     if (progress == wire::Progress::Ignore)
         return;
     if (progress == wire::Progress::Advanced) {
-        c.started = lv_tick_get();
+        c.started = ticks();
         c.delivered = true;
         c.failed = false;
         return;
@@ -625,7 +622,7 @@ static void receiveObject(const uint8_t *packet, size_t size)
     if (command && (c.sending < 0 || size_t(c.sending) >= c.outbox.size()))
         return;
     objects.accept();
-    c.lastSeen = lv_tick_get();
+    c.lastSeen = ticks();
     c.online = true;
     c.queued = c.more = c.cached = false;
     c.page = 0;
@@ -731,7 +728,7 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
         }
     }
     c.queued = false;
-    c.lastSeen = lv_tick_get();
+    c.lastSeen = ticks();
     c.online = true;
     c.state = state;
     c.page = response.page;
@@ -788,10 +785,10 @@ const char *summary()
 
 bool key(Mesh &mesh, uint32_t code)
 {
-    const bool enter = code == LV_KEY_ENTER, left = code == LV_KEY_LEFT, right = code == LV_KEY_RIGHT;
+    const bool enter = code == Enter, left = code == Left, right = code == Right;
     if (!c.demo)
         c.tx = mesh.status().tx;
-    if (code == LV_KEY_ESC) {
+    if (code == Escape) {
         if (c.view == View::Wait)
             c.queued = false;
         if (c.view == View::Main) {
@@ -867,7 +864,7 @@ bool key(Mesh &mesh, uint32_t code)
                     c.task = read32(c.frame.bytes + 12);
                 c.session = {c.task, c.outbox[c.index].title};
                 transmit(mesh);
-            } else if (code == LV_KEY_BACKSPACE) {
+            } else if (code == Backspace) {
                 c.outbox.erase(c.outbox.begin() + c.index);
                 c.index = 0;
             }
@@ -962,10 +959,10 @@ bool key(Mesh &mesh, uint32_t code)
         return edit(mesh, code);
     case View::Detail:
         if (left || right)
-            move(left ? LV_KEY_UP : LV_KEY_DOWN, 3);
-        else if (code == LV_KEY_UP)
+            move(left ? Up : Down, 3);
+        else if (code == Up)
             request(mesh, History, c.task);
-        else if (code == LV_KEY_DOWN)
+        else if (code == Down)
             request(mesh, Read, c.task);
         else if (enter) {
             if (c.index == 0)
@@ -988,8 +985,8 @@ bool key(Mesh &mesh, uint32_t code)
         }
         bool next = false;
         visible(c.body, review ? 106 : c.view == View::Result ? 122 : 158, c.line, next);
-        const bool forward = right || code == LV_KEY_DOWN;
-        const bool earlier = left || code == LV_KEY_UP;
+        const bool forward = right || code == Down;
+        const bool earlier = left || code == Up;
         if (forward && next) {
             ++c.line;
             break;
@@ -1030,7 +1027,7 @@ bool key(Mesh &mesh, uint32_t code)
     return true;
 }
 
-template <class Painter> void drawView(Painter &p)
+void drawView(slint::ListFrame &p)
 {
     if (c.demo) {
         p.box(93, 0, 45, 16, INK);
@@ -1047,8 +1044,8 @@ template <class Painter> void drawView(Painter &p)
         for (unsigned i = 0; i < 3; i++) {
             int x = 133 + i * 60;
             p.box(x, 46, 1, 33, MUTED);
-            p.text(x + 1, 41, 58, i < 2 ? count(i) : std::to_string(c.outbox.size()), 20, AMBER, LV_TEXT_ALIGN_CENTER);
-            p.text(x + 1, 67, 58, labels[i], 12, AMBER, LV_TEXT_ALIGN_CENTER);
+            p.text(x + 1, 41, 58, i < 2 ? count(i) : std::to_string(c.outbox.size()), 20, AMBER, Align::Center);
+            p.text(x + 1, 67, 58, labels[i], 12, AMBER, Align::Center);
         }
         const std::string info[] = {count(0), count(2), "Create", count(3), status};
         for (unsigned i = 0; i < 5; i++)
@@ -1114,7 +1111,7 @@ template <class Painter> void drawView(Painter &p)
                 ++end;
             text.erase(0, end);
         }
-        p.text(13, 71, 292, text, 14, empty ? MUTED : INK, LV_TEXT_ALIGN_LEFT, 94);
+        p.text(13, 71, 292, text, 14, empty ? MUTED : INK, Align::Start, 94);
         p.text(10, 177, 200, connected() ? "Via Mac" : "Queue on M9", 12, MUTED);
         p.right(311, 177, 106, std::to_string(size) + " / 160 B");
         p.text(10, 195, 300, c.task ? "Continue this session" : "Left / Right changes project", 12, MUTED);
@@ -1172,7 +1169,7 @@ template <class Painter> void drawView(Painter &p)
         p.box(6, 41, 308, (more || c.line || wrappedPrefix(text, 296, 54) != text.size()) ? 135 : 65, INK, 5);
         if (!more && !c.line && wrappedPrefix(text, 296, 54) == text.size())
             p.text(12, 128, 296, "Summary received", 16);
-        p.text(12, 48, 296, text, 14, AMBER, LV_TEXT_ALIGN_LEFT, 122);
+        p.text(12, 48, 296, text, 14, AMBER, Align::Start, 122);
         p.text(12, 187, 296, more || c.more ? "Right for details" : "End of result", 14);
         p.footer("Back", "Prev", "More", "Reply");
         break;
@@ -1180,11 +1177,11 @@ template <class Painter> void drawView(Painter &p)
     case View::Review:
         p.title("Approval", c.session.subtitle);
         if (const auto split = c.body.find('\n'); !c.line && split != std::string::npos &&
-                                                  measure(c.body.substr(0, split).c_str(), 14) <= 292 &&
+                                                  measure(c.body.substr(0, split)) <= 292 &&
                                                   wrappedPrefix(c.body.substr(split + 1), 296, 88) == c.body.size() - split - 1) {
             p.box(6, 42, 308, 27, INK, 5);
             p.text(13, 47, 292, c.body.substr(0, split), 14, AMBER);
-            p.text(12, 75, 296, c.body.substr(split + 1), 14, INK, LV_TEXT_ALIGN_LEFT, 88);
+            p.text(12, 75, 296, c.body.substr(split + 1), 14, INK, Align::Start, 88);
         } else
             paragraph(p, c.body, 106);
         chooseButton(p, "Deny", "Allow once");
@@ -1193,20 +1190,16 @@ template <class Painter> void drawView(Painter &p)
         p.title("Stop task?", c.session.subtitle);
         p.box(6, 42, 308, 28, INK, 5);
         p.text(13, 48, 294, c.session.name, 14, AMBER);
-        p.text(10, 84, 300, "Interrupt this task? Completed changes will remain.", 14, INK, LV_TEXT_ALIGN_LEFT, 75);
+        p.text(10, 84, 300, "Interrupt this task? Completed changes will remain.", 14, INK, Align::Start, 75);
         chooseButton(p, "Cancel", "Stop");
         break;
     }
 }
 
-void draw(Paint &paint) { drawView(paint); }
-
-#ifdef M9_SLINT
 void draw(slint::ListFrame &frame)
 {
     frame.frame.mode = slint::Work;
     drawView(frame);
 }
-#endif
 } // namespace flipctl::meshwork
 #endif

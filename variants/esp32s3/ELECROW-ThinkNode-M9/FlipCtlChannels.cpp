@@ -1,4 +1,4 @@
-#ifdef M9_FLIPCTL_FOCUS
+#ifdef M9_SLINT
 #include "FlipCtl.h"
 #include "mesh/Channels.h"
 

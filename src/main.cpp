@@ -1004,8 +1004,8 @@ void setup()
 #endif
 #endif
 
-    // Initialize the screen first so we can show the logo while we start up everything else.
-#if HAS_SCREEN
+    // The standalone M9 display owns the ST7789 from lateInitVariant().
+#if HAS_SCREEN && !defined(M9_SLINT)
     if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
 
 #if defined(HAS_SPI_TFT) || defined(USE_EINK) || defined(USE_SPISSD1306)

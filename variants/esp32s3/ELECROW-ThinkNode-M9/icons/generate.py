@@ -1,4 +1,4 @@
-"""Generate LVGL A8 strips offline with Pillow from flipctl-slint and flipctl-apps."""
+"""Generate A8 strips offline with Pillow from flipctl-slint and flipctl-apps."""
 
 import sys
 from pathlib import Path

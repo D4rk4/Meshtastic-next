@@ -1,34 +1,62 @@
-// Host M9. Use the actual keyboard dispatcher, fonts, Slint renderer and LVGL
-// compositor with a memory LCD. Only the MUI data source and actions are fake.
+// Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
 #include "../../FlipCtl.cpp"
+#include "../Garmin.h"
 #include <cassert>
 #include <fstream>
+#include <chrono>
 #include <filesystem>
 
 using namespace flipctl;
+static uint32_t now;
+uint32_t flipctl::ticks() { return now; }
+struct FileSource final : carto::Source {
+    std::ifstream input;
+    uint32_t length;
+    unsigned reads = 0, bytes = 0;
+    explicit FileSource(const char *path) : input(path, std::ios::binary | std::ios::ate), length(input.tellg()) { assert(input); }
+    uint32_t size() const override { return length; }
+    bool read(uint32_t pos, uint8_t *dst, size_t count) override
+    {
+        ++reads;
+        bytes += count;
+        return bool(input.seekg(pos).read(reinterpret_cast<char *>(dst), count));
+    }
+};
+
 struct TestMesh final : Mesh {
+    FileSource *file = nullptr;
+    geo::View camera;
     Panel current = Panel::Home;
     uint32_t peer = 0;
-    lv_obj_t *editor = lv_textarea_create(lv_screen_active());
+    bool locked = false;
     NodeStore::Records peers;
     ChatHistory chat;
     TestMesh()
     {
-        lv_obj_set_hidden(editor, true);
+
         const char *names[] = {"M9", "BRDG", "HILL", "NORD", "EAST", "BASE", "PORT"};
         const char *locations[] = {"Podgorica", "Millennium Bridge", "Gorica", "Север", "East Gate", "Base Camp", "Harbor"};
         for (unsigned i = 0; i < std::size(names); ++i) {
-            NodeRecord n{10 + i, {424400000 + int(i) * 6500, 192600000 + int(i % 3) * 55000, 9}, {names[i], locations[i]}};
+            NodeRecord n{};
+            n.id = 10 + i;
+            n.position = {424400000 + int(i) * 6500, 192600000 + int(i % 3) * 55000, 9};
+            std::snprintf(n.user.short_name, sizeof(n.user.short_name), "%s", names[i]);
+            std::snprintf(n.user.long_name, sizeof(n.user.long_name), "%s", locations[i]);
+            n.hasKey = n.hasDeviceMetrics = true;
+            n.deviceMetrics.battery_level = 73;
+            n.rssi = -93;
+            n.snr = 8.5f;
+            n.lastHeard = 1700000000;
             n.lastHeard -= 180 * i;
             n.rssi -= 3 * i;
             n.hopsAway = i % 3;
             peers.emplace(n.id, n);
         }
-        chat.messages = {{"Встречаемся у моста в 18:00?", false, 11}, {"On my way!", true, 10}};
+        chat.messages = {{"Встречаемся у моста в 18:00?", false, 11}, {"On my way!", true, 10, LogMessage::eAcked}};
     }
     Status status() const override
     {
-        return {"EU_868", "LongFast", "CLIENT", "83%", "Podgorica M9", 10, 1700000000, 2, 70, 60, 13,
+        return {"EU_868", "LongFast", "CLIENT", "83%", "Podgorica M9", 10, 1700000000, 2, 70, 60, camera.zoom(),
                 true, true, true, false, true};
     }
     Panel panel() const override { return current; }
@@ -40,9 +68,34 @@ struct TestMesh final : Mesh {
     uint32_t chatAt(unsigned) const override { return 11; }
     const ChatHistory *history(uint32_t) const override { return &chat; }
     const char *reply(unsigned i) const override { return i == 0 ? "OK" : i == 1 ? "Спасибо!" : nullptr; }
-    lv_obj_t *input() const override { return editor; }
+    bool send(uint32_t, const std::string &) override { return false; }
+    bool tiles(MapPixels &pixels, bool) override
+    {
+        if (!file) {
+            memset(pixels.packed, 0x88, sizeof(pixels.packed));
+            return true;
+        }
+        file->reads = file->bytes = 0;
+        const auto start = std::chrono::steady_clock::now();
+        assert(carto::renderImg(*file, pixels, camera));
+        assert(file->reads <= 40);
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        printf("IMG Z%d: %u reads, %u bytes, %lld us (host)\n", camera.zoom(), file->reads, file->bytes, (long long)us.count());
+        for (auto &[id, n] : peers) {
+            auto pt = camera.pixel(geo::project(n.position.latitude, n.position.longitude));
+            pixels.mark(pt.x, pt.y, id == 10, id == 11);
+        }
+        carto::legend(pixels, camera);
+        return true;
+    }
+    const char *mapTitle() const override { return file ? "> Podgorica / OSM" : "> Map"; }
+    bool redacted() const override { return locked; }
     bool act(Action action, uint32_t id) override
     {
+        if (action == Action::ZoomIn || action == Action::ZoomOut) {
+            camera.setZoom(camera.zoom() + (action == Action::ZoomIn ? 1 : -1));
+            return true;
+        }
         if (action == Action::Chat) {
             current = Panel::Chat;
             peer = id;
@@ -58,26 +111,31 @@ struct TestMesh final : Mesh {
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     std::filesystem::create_directories(argv[1]);
-    lv_init();
-    auto *lcd = lv_display_create(320, 240);
-    lv_display_set_color_format(lcd, LV_COLOR_FORMAT_RGB565);
-    alignas(8) static uint16_t pixels[320 * 240];
-    lv_display_set_buffers(lcd, pixels, nullptr, sizeof(pixels), LV_DISPLAY_RENDER_MODE_FULL);
-    lv_display_set_flush_cb(lcd, [](lv_display_t *d, const lv_area_t *, uint8_t *) { lv_display_flush_ready(d); });
     TestMesh mesh;
-    auto *screen = lv_screen_active();
-    // Distinct background stands in for the tile layer below the overlay.
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x00ff00), LV_PART_MAIN);
-    auto *dialog = lv_obj_create(screen);
-    lv_obj_set_hidden(dialog, true);
+    std::array<uint16_t, 320 * 240> pixels{};
+    auto transfer = [&](const Raster &frame) {
+        unsigned bytes = 0;
+        frame.strips([&](unsigned x, unsigned y, unsigned w, unsigned h) {
+            assert(w && h && x + w <= 320 && y + h <= 240 && h <= 12);
+            for (unsigned j = y; j < y + h; ++j)
+                frame.expand(j, pixels.data() + 320 * j + x, x, w);
+            bytes += w * h * 2;
+        });
+        // The partial transfers must reproduce a full LCD refresh byte for byte.
+        for (unsigned y = 0; y < 240; ++y) {
+            uint16_t full[320];
+            frame.expand(y, full);
+            assert(std::equal(full, full + 320, pixels.begin() + 320 * y));
+        }
+        return bytes;
+    };
     auto step = [&](uint32_t key = 0, bool held = false) {
-        lv_tick_inc(50);
-        if (key)
-            assert(consume(key, held));
-        update(mesh, screen, dialog);
-        lv_refr_now(lcd);
+        now += 50;
+        const auto *frame = update(mesh, {key, held}, true);
+        assert(frame);
+        return transfer(*frame);
     };
     auto save = [&](const char *name) {
         std::ofstream out(std::filesystem::path(argv[1]) / (std::string(name) + ".ppm"), std::ios::binary);
@@ -90,78 +148,100 @@ int main(int argc, char **argv)
         assert(out.good());
         std::printf("%s\n", name);
     };
-    step();
+    assert(step() == 320 * 240 * 2);
     save("home");
-    step(LV_KEY_ENTER);
+    assert(!update(mesh));
+    unsigned largest = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        now += 200;
+        if (const auto *frame = update(mesh))
+            largest = std::max(largest, transfer(*frame));
+    }
+    printf("Animation: max %u pixel bytes per update\n", largest);
+    assert(largest <= 24 * 16 * 2);
+    step(Enter);
     step('d');
     assert(std::string(meshwork::summary()) == "Demo");
     save("work");
-    step(LV_KEY_DOWN);
-    step(LV_KEY_ENTER);
+    step(Down);
+    step(Enter);
     save("tasks");
-    step(LV_KEY_ENTER);
+    step(Enter);
     save("task");
-    step(LV_KEY_ENTER);
+    step(Enter);
     save("review");
-    step(LV_KEY_ESC);
-    step(LV_KEY_ESC);
-    step(LV_KEY_ESC);
+    step(Escape);
+    step(Escape);
+    step(Escape);
     step('n');
     step('M');
     step('9');
     save("compose");
     assert(!meshwork::take());
     step(HOME_KEY);
-    step(LV_KEY_DOWN);
-    step(LV_KEY_DOWN);
-    step(LV_KEY_ENTER);
+    step(Down);
+    step(Down);
+    step(Enter);
     save("nodes");
-    // Filled selection is Slint-specific. Catch accidental fallback to the legacy painter.
+    // The selector must follow the visible row after scrolling.
     const auto ink = pixels[0];
     assert(pixels[40 * 320 + 160] == ink && pixels[76 * 320 + 160] != ink);
-    step(LV_KEY_UP);
+    step(Up);
     save("scroll");
     assert(pixels[40 * 320 + 160] != ink && pixels[184 * 320 + 160] == ink);
-    step(LV_KEY_RIGHT);
+    step(Right);
     save("filters");
-    step(LV_KEY_DOWN);
-    step(LV_KEY_ENTER);
-    step(LV_KEY_ENTER);
+    step(Down);
+    step(Enter);
+    step(Enter);
     save("detail");
-    step(LV_KEY_ENTER);
+    step(Enter);
     assert(mesh.panel() == Panel::Chat && mesh.peer == 11);
     step('H');
     step('i');
     step(REPLY_KEY);
-    step(LV_KEY_DOWN);
+    step(Down);
     save("quick");
-    step(LV_KEY_ENTER);
-    assert(std::string(lv_textarea_get_text(mesh.editor)) == "HiСпасибо!");
+    step(Enter);
+    assert(mesh.editor.text == "HiСпасибо!");
     save("chat");
-    step(LV_KEY_UP);
-    step(LV_KEY_ENTER, true);
+    step(Left);
+    step(Backspace);
+    assert(mesh.editor.text == "HiСпасиб!");
+    step(Enter);
+    assert(mesh.editor.text == "HiСпасиб!"); // Failed send retains the draft.
+    mesh.editor.set("HiСпасибо!");
+    mesh.locked = true;
+    step(Enter);
+    assert(mesh.panel() == Panel::Home);
+    save("locked");
+    mesh.locked = false;
+    step(CHAT_KEY);
+    step(Enter);
+    step(Up);
+    step(Enter, true);
     save("reader");
-    step(LV_KEY_ENTER);
+    step(Enter);
     step(CHAT_KEY);
     save("chats");
-    step(LV_KEY_RIGHT);
+    step(Right);
     save("channels");
-    step(LV_KEY_DOWN);
-    step(LV_KEY_ENTER);
-    assert(mesh.peer == 3 && !*lv_textarea_get_text(mesh.input()));
+    step(Down);
+    step(Enter);
+    assert(mesh.peer == 3 && mesh.editor.text.empty());
     step(CHAT_KEY);
-    step(LV_KEY_ENTER);
-    assert(mesh.peer == 11 && std::string(lv_textarea_get_text(mesh.editor)) == "HiСпасибо!");
+    step(Enter);
+    assert(mesh.peer == 11 && mesh.editor.text == "HiСпасибо!");
     mesh.chat.messages.push_back({"01 Hello\n02 Привет\n03 Three\n04 Four\n05 Five\n06 Six\n07 Seven\n08 Eight\n"
                                   "09 Nine\n10 Ten\n11 Eleven\n12 Twelve", false, 11});
-    step(LV_KEY_ENTER, true);
+    step(Enter, true);
     std::array<uint16_t, 320 * 240> first{};
-    std::copy_n(pixels, first.size(), first.begin());
-    step(LV_KEY_DOWN);
-    assert(!std::equal(first.begin(), first.end(), pixels));
+    first = pixels;
+    step(Down);
+    assert(!std::equal(first.begin(), first.end(), pixels.begin()));
     save("last");
-    step(LV_KEY_UP);
-    assert(std::equal(first.begin(), first.end(), pixels));
+    step(Up);
+    assert(std::equal(first.begin(), first.end(), pixels.begin()));
     step(HOME_KEY);
     step('m');
     step('n');
@@ -170,21 +250,48 @@ int main(int argc, char **argv)
     assert(mesh.panel() == Panel::Map);
     for (int y = 0; y < 240; ++y)
         for (int x = 0; x < 320; ++x)
-            assert((pixels[y * 320 + x] == 0x07e0) == (y >= 36 && y < 217));
+            assert((pixels[y * 320 + x] == MapPixels::palette[MapPixels::Lake]) == (y >= 36 && y < 217));
     step('t');
     assert(mesh.panel() == Panel::Home);
     step('d');
-    step(LV_KEY_ESC);
-    step(LV_KEY_ESC);
-    step(LV_KEY_UP);
-    step(LV_KEY_ENTER);
+    step(Escape);
+    step(Escape);
+    step(Up);
+    step(Enter);
     save("settings");
-    step(LV_KEY_ENTER);
+    step(Enter);
     save("tools");
     step(HOME_KEY);
     mesh.peers.clear();
-    step(LV_KEY_DOWN);
-    step(LV_KEY_DOWN);
-    step(LV_KEY_ENTER);
+    step(Down);
+    step(Down);
+    step(Enter);
     save("empty");
+    if (argc == 3) {
+        FileSource source(argv[2]);
+        mesh.file = &source;
+        auto map = std::make_unique<carto::Garmin>(source, mesh.camera);
+        assert(map->center(mesh.camera));
+        const auto center = mesh.camera.origin();
+        const auto city = geo::project(424350000, 192600000);
+        assert(std::abs(center.x - city.x) < 0.0005 && std::abs(center.y - city.y) < 0.0005);
+        auto place = [&](unsigned id, int lat, int lon) {
+            auto &n = mesh.peers[id];
+            n.id = id;
+            n.position = {lat, lon, 9};
+        };
+        place(10, 424416000, 192601000);
+        place(11, 424435000, 192564000);
+        place(12, 424387000, 192643000);
+        place(13, 424491000, 192701000);
+        mesh.camera.focus(geo::project(424417000, 192595000));
+        mesh.camera.setZoom(12);
+        step(HOME_KEY);
+        step(MAP_KEY);
+        save("podgorica12");
+        for (int z = 13; z <= 17; ++z) {
+            step('+');
+            save(("podgorica" + std::to_string(z)).c_str());
+        }
+    }
 }

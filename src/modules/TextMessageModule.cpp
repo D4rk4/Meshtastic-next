@@ -22,6 +22,9 @@ ProcessMessage TextMessageModule::handleReceived(const meshtastic_MeshPacket &mp
     textPacketList[textPacketListIndex] = mp.id;
     textPacketListIndex = (textPacketListIndex + 1) % TEXT_PACKET_LIST_SIZE;
 
+#ifdef M9_SLINT
+    messageStore.tryAddFromPacket(mp);
+#else
     IF_SCREEN(
         // Guard against running in MeshtasticUI or with no screen
         if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
@@ -35,6 +38,7 @@ ProcessMessage TextMessageModule::handleReceived(const meshtastic_MeshPacket &mp
             auto *display = screen ? screen->getDisplayDevice() : nullptr;
             graphics::MessageRenderer::handleNewMessage(display, *sm, mp);
         })
+#endif
     // Only trigger screen wake if configuration allows it and the channel/sender isn't muted.
     // An alert breaks through the mute: in COLOR display mode handleNewMessage() above never runs,
     // so this trigger is the only wake an alert would get.

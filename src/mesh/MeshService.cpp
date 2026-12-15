@@ -122,6 +122,11 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
         return 0;
     }
 
+#ifdef M9_SLINT
+    // Observe the decoded packet without consuming the phone queue.
+    extern void m9Receive(const meshtastic_MeshPacket &);
+    m9Receive(*mp);
+#endif
     printPacket("Forwarding to phone", mp);
     if (auto *toPhone = packetPool.allocCopy(*mp)) {
         // Also overwrites whatever value arrived with the packet.

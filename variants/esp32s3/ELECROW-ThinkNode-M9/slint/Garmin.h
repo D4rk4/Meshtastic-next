@@ -1,0 +1,500 @@
+#pragma once
+#include "Cartography.h"
+#include <array>
+#ifdef ARCH_ESP32
+#include <esp_heap_caps.h>
+#endif
+#include <memory>
+#include <new>
+
+// Classic unlocked IMG output from mkgmap with one contiguous TRE/RGN/LBL
+// family, 8-bit labels, no routing index and standard (non-extended) types.
+// The SD adapter and the simulator use the same bounded random-access reader.
+namespace flipctl::carto
+{
+struct Source {
+    virtual uint32_t size() const = 0;
+    virtual bool read(uint32_t offset, uint8_t *dst, size_t count) = 0;
+};
+
+// Six drawing layers traverse the same visible subdivisions. Pin the first
+// 64 KiB of *visited* pages for one render, never the entire IMG. If the
+// optional PSRAM allocation fails the three small reader pages still work.
+class PageCache final : public Source
+{
+    static constexpr unsigned slots = 32, chunk = 2048;
+    Source &source;
+    uint32_t offsets[slots]{};
+    unsigned used = 0;
+    uint8_t *bytes;
+
+  public:
+    explicit PageCache(Source &s) : source(s)
+    {
+#ifdef ARCH_ESP32
+        bytes = static_cast<uint8_t *>(heap_caps_malloc(slots * chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#else
+        bytes = static_cast<uint8_t *>(std::malloc(slots * chunk));
+#endif
+    }
+    ~PageCache()
+    {
+#ifdef ARCH_ESP32
+        heap_caps_free(bytes);
+#else
+        std::free(bytes);
+#endif
+    }
+    PageCache(const PageCache &) = delete;
+    PageCache &operator=(const PageCache &) = delete;
+    uint32_t size() const override { return source.size(); }
+    bool read(uint32_t pos, uint8_t *dst, size_t count) override
+    {
+        if (pos > size() || count > size() - pos)
+            return false;
+        const uint32_t base = pos & ~(chunk - 1);
+        if (!bytes || pos - base + count > chunk)
+            return source.read(pos, dst, count);
+        unsigned i = 0;
+        while (i < used && offsets[i] != base)
+            ++i;
+        if (i == used) {
+            if (used == slots)
+                return source.read(pos, dst, count);
+            if (!source.read(base, bytes + i * chunk, std::min<uint32_t>(chunk, size() - base)))
+                return false;
+            offsets[used++] = base;
+        }
+        memcpy(dst, bytes + i * chunk + (pos - base), count);
+        return true;
+    }
+};
+
+class Garmin
+{
+    Source &file;
+    C *target = nullptr;
+    const geo::View &view;
+    struct Section { uint32_t start = 0, length = 0; };
+    Section tre, rgn, lbl;
+    unsigned multiplier = 1;
+    struct Cache {
+        uint8_t bytes[1024];
+        uint32_t base = UINT32_MAX;
+    } cache[3];
+    bool good = true;
+    unsigned budget = 2000000;
+    int cx = 0, cy = 0, unit = 1;
+    double xScale = 1, yScale = 1, mapX = 0, mapY = 0;
+    std::array<P, 512> points;
+    struct Caption {
+        int x, y, w;
+        unsigned rank;
+        char text[34];
+    };
+    Caption labels[32]{};
+    unsigned used = 0;
+
+    uint32_t get(const Section &s, uint32_t offset, unsigned n)
+    {
+        if (!good || budget < n || offset > s.length || n > s.length - offset) {
+            good = false;
+            return 0;
+        }
+        budget -= n;
+        auto &page = cache[&s == &tre ? 0 : &s == &rgn ? 1 : 2];
+        uint32_t value = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t pos = s.start + offset + i;
+            const uint32_t base = pos & ~1023u;
+            if (page.base != base) {
+                if (!file.read(base, page.bytes, std::min<uint32_t>(1024, file.size() - base))) {
+                    good = false;
+                    return 0;
+                }
+                page.base = base;
+            }
+            value |= uint32_t(page.bytes[pos - base]) << (8 * i);
+        }
+        return value;
+    }
+
+    bool directory()
+    {
+        uint8_t b[512];
+        if (file.size() < 1024 || !file.read(0, b, sizeof(b)) || b[0] || memcmp(b + 16, "DSKIMG", 6))
+            return false;
+        const unsigned exponent = b[97] + b[98];
+        if (exponent < 9 || exponent > 20 || !b[64])
+            return false;
+        const uint32_t block = 1u << exponent;
+        uint32_t limit = std::min<uint32_t>(file.size(), 1024 * 1024);
+        char family[8]{};
+        for (uint32_t off = b[64] * 512; off + 512 <= limit; off += 512) {
+            if (!file.read(off, b, sizeof(b)) || b[0] != 1)
+                break;
+            const uint32_t length = uint32_t(b[12]) | uint32_t(b[13]) << 8 | uint32_t(b[14]) << 16 | uint32_t(b[15]) << 24;
+            if (b[16]) {
+                if (!b[17])
+                    limit = std::min(limit, length);
+                continue;
+            }
+            Section *s = !memcmp(b + 9, "TRE", 3) ? &tre : !memcmp(b + 9, "RGN", 3) ? &rgn :
+                         !memcmp(b + 9, "LBL", 3) ? &lbl : nullptr;
+            if (!s)
+                continue;
+            if (!family[0])
+                memcpy(family, b + 1, 8);
+            if (memcmp(family, b + 1, 8))
+                return false;
+            const uint64_t start = uint64_t(b[32] + 256 * b[33]) * block;
+            if (!b[17]) {
+                if (start + length > file.size() || s->length)
+                    return false;
+                *s = {uint32_t(start), length};
+            }
+            for (unsigned j = 0; j < 240; ++j) {
+                const uint64_t at = uint64_t(240 * b[17] + j) * block;
+                if (at >= s->length)
+                    break;
+                if (uint64_t(b[32 + j * 2] + 256 * b[33 + j * 2]) * block != s->start + at)
+                    return false;
+            }
+        }
+        if (!tre.length || !rgn.length || !lbl.length || get(tre, 13, 1) || get(lbl, 30, 1) != 9)
+            return false;
+        auto skip = [&](Section &s) {
+            const unsigned start = get(s, 21, 4), size = get(s, 25, 4);
+            if (start > s.length || size > s.length - start)
+                return false;
+            s.start += start;
+            s.length = size;
+            return true;
+        };
+        const auto shift = get(lbl, 29, 1);
+        if (shift > 8)
+            return false;
+        multiplier = 1u << shift;
+        return skip(lbl) && skip(rgn) && good;
+    }
+
+    P project(int x, int y) const
+    {
+        return {160 + int(std::round((x - mapX) * xScale)), 90 - int(std::round((y - mapY) * yScale))};
+    }
+
+    void caption(P p, uint32_t id, unsigned rank)
+    {
+        if (!id || id >= lbl.length / multiplier || p.x < 0 || p.x >= 320 || p.y < 8 || p.y >= 173)
+            return;
+        char text[34]{};
+        unsigned n = 0;
+        for (uint32_t i = id * multiplier; i < lbl.length && n < 33; ++i) {
+            auto ch = get(lbl, i, 1);
+            if (!ch)
+                break;
+            if (ch >= 32 && ch < 127)
+                text[n++] = char(ch);
+        }
+        if (n < 3)
+            return;
+        int w = width(text);
+        if (w > 146 || (rank < 4 && w > 104))
+            return;
+        const int x = std::clamp(p.x - w / 2, 4, 316 - w);
+        const int y = p.y - 6;
+        if ((x + w > 296 && y < 30) || (x < 74 && y > 141))
+            return;
+        for (unsigned i = 0; i < used; ++i) {
+            const auto &l = labels[i];
+            if (!strcmp(text, l.text))
+                return;
+            if (x + w + 9 > l.x && x < l.x + l.w + 9 && std::abs(y - l.y) < 23 && rank <= l.rank)
+                return;
+        }
+        for (unsigned i = 0; i < used;) {
+            const auto &l = labels[i];
+            if (x + w + 9 > l.x && x < l.x + l.w + 9 && std::abs(y - l.y) < 23)
+                labels[i] = labels[--used];
+            else
+                ++i;
+        }
+        if (used == std::size(labels))
+            return;
+        auto &l = labels[used++];
+        l = {x, y, w, rank, {}};
+        memcpy(l.text, text, n);
+    }
+
+    void polygon(int count, uint8_t color)
+    {
+        auto &out = *target;
+        int ymin = 181, ymax = 0;
+        for (int i = 0; i < count; ++i) {
+            ymin = std::min(ymin, points[i].y);
+            ymax = std::max(ymax, points[i].y);
+        }
+        for (int y = std::max(0, ymin); y < std::min(181, ymax); ++y) {
+            int cuts[512], n = 0;
+            for (int i = 0, j = count - 1; i < count; j = i++) {
+                const auto a = points[j], b = points[i];
+                if ((a.y > y) != (b.y > y))
+                    cuts[n++] = a.x + int(int64_t(y - a.y) * (b.x - a.x) / (b.y - a.y));
+            }
+            std::sort(cuts, cuts + n);
+            for (int i = 1; i < n; i += 2)
+                for (int x = std::max(0, cuts[i-1]); x < std::min(320, cuts[i]); ++x)
+                    out.put(x, y, color);
+        }
+    }
+
+    struct Bits {
+        Garmin &map;
+        uint32_t pos, end;
+        unsigned remaining() const { return end - pos; }
+        int read(unsigned n)
+        {
+            if (n > remaining()) {
+                map.good = false;
+                return 0;
+            }
+            const auto value = map.get(map.rgn, pos / 8, (pos % 8 + n + 7) / 8) >> (pos % 8);
+            pos += n;
+            return int(value & ((1u << n) - 1));
+        }
+        struct Axis { unsigned bits; int sign; };
+        Axis axis(unsigned base)
+        {
+            const int sign = read(1) ? (read(1) ? -1 : 1) : 0;
+            return {2 + (base < 10 ? base : 2 * base - 9) + !sign, sign};
+        }
+        int delta(Axis a)
+        {
+            int value = read(a.bits);
+            if (a.sign)
+                return a.sign * value;
+            const int top = 1 << (a.bits - 1);
+            int total = 0;
+            while (value == top && map.good) {
+                if (total > 0x1000000) {
+                    map.good = false;
+                    return 0;
+                }
+                total += top - 1;
+                value = read(a.bits);
+            }
+            return value < top ? total + value : value - 2 * top - total;
+        }
+    };
+
+    // Complete each layer across all visible subdivisions. A later road
+    // segment must never draw a casing over an already filled junction.
+    enum class Layer { Areas, Terrain, Casing, Streets, Arteries, Places };
+
+    // Standard RGN objects have a start point followed by bit-packed deltas
+    // in the coordinates of the selected TRE level.
+    void shapes(uint32_t pos, uint32_t end, Layer layer)
+    {
+        auto &out = *target;
+        while (good && pos + 10 <= end) {
+            const unsigned header = get(rgn, pos, 1), type = header & (layer == Layer::Areas ? 127 : 63);
+            const auto name = get(rgn, pos + 1, 3);
+            int64_t x = cx + int16_t(get(rgn, pos + 4, 2)) * unit;
+            int64_t y = cy + int16_t(get(rgn, pos + 6, 2)) * unit;
+            const unsigned bytes = header & 128 ? 2 : 1;
+            const auto len = get(rgn, pos + 8, bytes), base = get(rgn, pos + 8 + bytes, 1);
+            pos += 9 + bytes;
+            if (pos > end || len > end - pos || !len) {
+                good = false;
+                return;
+            }
+            Bits bits{*this, pos * 8, (pos + len) * 8};
+            pos += len;
+            const bool road = type >= 1 && type <= 4;
+            const bool street = type == 6;
+            const bool detail = view.zoom() >= 15;
+            if ((layer == Layer::Terrain && (road || street)) ||
+                (layer == Layer::Casing && !road && !(street && detail)) ||
+                (layer == Layer::Streets && !street) ||
+                (layer == Layer::Arteries && !road))
+                continue;
+            auto ax = bits.axis(base & 15), ay = bits.axis(base >> 4);
+            const unsigned extra = (name >> 22) & 1;
+            if (extra)
+                bits.read(1);
+            int count = 0;
+            for (;;) {
+                if (std::abs(x) > 8388608 || std::abs(y) > 4194304 || count == int(points.size()))
+                    break;
+                points[count++] = project(int(x), int(y));
+                if (!good || bits.remaining() < ax.bits + ay.bits + extra)
+                    break;
+                x += int64_t(bits.delta(ax)) * unit;
+                y += int64_t(bits.delta(ay)) * unit;
+                if (extra)
+                    bits.read(1);
+            }
+            if (layer == Layer::Areas) {
+                if (type == 0x3c || type == 0x50 || type == 0x17 || type == 0x0c)
+                    polygon(count, type == 0x3c ? C::Water : type == 0x50 ? C::Forest : type == 0x17 ? C::Park : C::Sand);
+                continue;
+            }
+            const bool river = type == 0x1f || type == 0x18;
+            const int radius = road ? (detail && type < 4 ? 2 : 1) : (river && type == 0x1f ? 1 : 0);
+            const uint8_t ink = river ? C::Lake : type == 0x14 ? C::Rock : road ? (type < 3 ? C::Highway : C::Major) :
+                                type == 0x16 ? C::Grid : C::Paper;
+            int longest = 0;
+            P anchor{};
+            for (int i = 1; i < count; ++i) {
+                const auto a = points[i-1], b = points[i];
+                if (std::max(std::abs(a.x-b.x), std::abs(a.y-b.y)) > 4096)
+                    continue;
+                if (layer == Layer::Casing) {
+                    line(out, a, b, C::Street, radius + 1);
+                    continue;
+                }
+                line(out, a, b, ink, radius);
+                const int span = std::abs(a.x - b.x) + std::abs(a.y - b.y);
+                const P mid{(a.x + b.x)/2, (a.y + b.y)/2};
+                if (span > longest && mid.x > 25 && mid.x < 295 && mid.y > 24 && mid.y < 169) {
+                    anchor = mid;
+                    longest = span;
+                }
+            }
+            if ((name & 0x800000) == 0 && longest > (road || river ? 18 : 58) &&
+                (river || (road && view.zoom() >= 13) || (detail && type == 6))) {
+                anchor.y -= 9;
+                caption(anchor, name & 0x3fffff, river ? 5 : road ? 3 : 1);
+            }
+        }
+    }
+
+    void places(unsigned pos, unsigned end)
+    {
+        auto &out = *target;
+        while (good && pos + 8 <= end) {
+            const auto type = get(rgn, pos, 1), name = get(rgn, pos + 1, 3);
+            const P pt = project(cx + int16_t(get(rgn, pos + 4, 2)) * unit, cy + int16_t(get(rgn, pos + 6, 2)) * unit);
+            pos += 8;
+            const unsigned sub = name & 0x800000 ? get(rgn, pos++, 1) : 0;
+            if (pt.x < 5 || pt.x > 314 || pt.y < 5 || pt.y > 175)
+                continue;
+            if (type <= 0x11 && !(name & 0x400000)) {
+                if (type == 3 || view.zoom() >= 12)
+                    caption({pt.x, pt.y - 12}, name & 0x3fffff, type == 3 ? 10 : 4);
+            } else if (view.zoom() >= 15) {
+                const char *symbol = type == 0x30 ? "+" : type == 0x2e ? "H" : sub == 11 ? "P" : "F";
+                const auto bg = type == 0x30 ? C::Highway : type == 0x2e ? C::Forest : C::Pin;
+                for (int j = -6; j <= 6; ++j)
+                    line(out, {pt.x-6, pt.y+j}, {pt.x+6, pt.y+j}, bg);
+                label(out, pt.x - width(symbol)/2, pt.y - 5, symbol, C::Paper, bg);
+            }
+        }
+    }
+
+    void paint(uint32_t dir, unsigned stride, unsigned count, Layer layer)
+    {
+        for (unsigned i = 0; good && i < count; ++i, dir += stride) {
+            unsigned mask = get(tre, dir + 3, 1) >> 4;
+            if (!mask)
+                continue;
+            auto signed24 = [](uint32_t v) { return int(v ^ 0x800000) - 0x800000; };
+            cx = signed24(get(tre, dir + 4, 3));
+            cy = signed24(get(tre, dir + 7, 3));
+            const int w = (get(tre, dir + 10, 2) & 32767) * unit, h = get(tre, dir + 12, 2) * unit;
+            if (std::abs(cx - mapX) > w + 164 / xScale || std::abs(cy - mapY) > h + 94 / yScale)
+                continue;
+            const auto start = get(tre, dir, 3), end = get(tre, dir + stride, 3);
+            if (end > rgn.length || end <= start)
+                continue;
+            uint32_t section[5] = {end, end, end, end, end};
+            unsigned head = start;
+            int first = -1;
+            for (int k = 0; k < 4; ++k)
+                if (mask & (1u << k)) {
+                    if (first < 0) {
+                        first = k;
+                    } else {
+                        section[k] = start + get(rgn, head, 2);
+                        head += 2;
+                    }
+                }
+            section[first] = head;
+            for (int k = 3; k >= 0; --k) {
+                if (!(mask & (1u << k)))
+                    section[k] = section[k+1];
+                if (section[k] > section[k+1] || section[k] < head) {
+                    good = false;
+                    return;
+                }
+            }
+            if (layer == Layer::Places)
+                places(head, section[2]);
+            else if (layer == Layer::Areas)
+                shapes(section[3], section[4], layer);
+            else
+                shapes(section[2], section[3], layer);
+        }
+    }
+
+  public:
+    Garmin(Source &source, const geo::View &camera) : file(source), view(camera) {}
+    bool center(geo::View &camera)
+    {
+        if (!directory())
+            return false;
+        auto coord = [&](unsigned i) { return int(get(tre, i, 3) ^ 0x800000) - 0x800000; };
+        const double step = 1800000000.0 / 16777216;
+        const double lat = (coord(21) + coord(27)) * step;
+        const double lon = (coord(24) + coord(30)) * step;
+        if (!good || lat < -900000000 || lat > 900000000)
+            return false;
+        camera.focus(geo::project(int32_t(lat), int32_t(lon)));
+        return true;
+    }
+
+    bool render(C &out)
+    {
+        target = &out;
+        if (!directory())
+            return false;
+        constexpr double units = 16777216.0;
+        const auto center = view.origin();
+        const double lat = std::atan(std::sinh((0.5 - center.y) * 2 * geo::pi));
+        mapX = (center.x - 0.5) * units;
+        mapY = lat * units / (2 * geo::pi);
+        xScale = std::ldexp(1.0, view.zoom() - 16);
+        yScale = xScale / std::cos(lat);
+        const auto levels = get(tre, 33, 4), size = get(tre, 37, 4);
+        auto dir = get(tre, 41, 4);
+        if (size > 64 || size % 4)
+            return false;
+        for (unsigned i = 0; good && i < size; i += 4) {
+            const auto bits = get(tre, levels + i + 1, 1), count = get(tre, levels + i + 2, 2);
+            const unsigned stride = i + 4 == size ? 14 : 16;
+            if (bits < 12 || bits > 24 || count > 8192)
+                return false;
+            if (!(get(tre, levels + i, 1) & 128) && (bits >= unsigned(view.zoom() + 8) || stride == 14)) {
+                unit = 1 << (24 - bits);
+                memset(out.packed, 0x22, sizeof(out.packed));
+                for (auto layer : {Layer::Areas, Layer::Terrain, Layer::Casing, Layer::Streets, Layer::Arteries, Layer::Places})
+                    paint(dir, stride, count, layer);
+                for (unsigned k = 0; k < used; ++k) {
+                    const auto &l = labels[k];
+                    label(out, l.x, l.y, l.text, l.rank == 5 ? C::Pointer : C::Ink, l.rank == 10 ? C::Paper : C::Land);
+                }
+                return good;
+            }
+            dir += stride * count;
+        }
+        return false;
+    }
+};
+
+inline bool renderImg(Source &file, C &out, const geo::View &view)
+{
+    PageCache cached(file);
+    std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(cached, view));
+    return reader && reader->render(out);
+}
+} // namespace flipctl::carto

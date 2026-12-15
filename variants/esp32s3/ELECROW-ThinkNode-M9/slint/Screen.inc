@@ -1,7 +1,6 @@
-// Included in Screen. All Slint calls run on the MUI display task, outside LVGL draw events.
+// Included in Screen. Only the cooperative UI thread enters Slint.
 slint::Display display;
 geo::Atlas atlas;
-bool rendered = false;
 uint32_t mapNode = 0;
 
 void enterAtlas(uint32_t id)
@@ -56,19 +55,19 @@ void atlasKey(Key key)
         if (!atlas.focus(find(own)))
             notify("No local position");
         break;
-    case LV_KEY_ENTER:
+    case Enter:
         atlas.zoomKeys = !atlas.zoomKeys;
         break;
-    case LV_KEY_LEFT:
-    case LV_KEY_RIGHT:
-        view.pan(key.code == LV_KEY_LEFT ? -32 : 32, 0);
+    case Left:
+    case Right:
+        view.pan(key.code == Left ? -32 : 32, 0);
         break;
-    case LV_KEY_UP:
-    case LV_KEY_DOWN:
+    case Up:
+    case Down:
         if (atlas.zoomKeys)
-            view.setZoom(view.zoom() + (key.code == LV_KEY_UP ? 1 : -1));
+            view.setZoom(view.zoom() + (key.code == Up ? 1 : -1));
         else
-            view.pan(0, key.code == LV_KEY_UP ? -32 : 32);
+            view.pan(0, key.code == Up ? -32 : 32);
         break;
     case '+':
     case '=':
@@ -95,6 +94,7 @@ bool present(slint::Frame &f, const Status &s)
     f.battery = s.battery ? s.battery : "--";
     f.batteryLevel = std::clamp(atoi(f.battery), 0, 100);
     f.charging = s.charging;
+    f.notice = notice;
     return display.render(f);
 }
 
@@ -147,7 +147,7 @@ bool renderSlint()
     f.buttons[0] = "Esc Back";
     if (page == Page::Map) {
         f.mode = slint::Tiles;
-        f.heading = "> Map / Tiles";
+        f.heading = mesh.mapTitle();
         const auto extra = format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan");
         f.extra = extra.c_str();
         f.buttons[1] = "C Center";
@@ -178,6 +178,6 @@ bool renderSlint()
     f.name = label.c_str();
     f.buttons[1] = "N Next";
     f.buttons[2] = "D Details";
-    f.buttons[3] = "T Tiles";
+    f.buttons[3] = "T Map";
     return present(f, s);
 }

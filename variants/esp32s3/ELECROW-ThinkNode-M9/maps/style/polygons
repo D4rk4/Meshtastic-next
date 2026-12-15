@@ -1,0 +1,4 @@
+feature=water [0x3c resolution 18]
+feature=forest [0x50 resolution 18]
+feature=park [0x17 resolution 20]
+feature=industry [0x0c resolution 20]

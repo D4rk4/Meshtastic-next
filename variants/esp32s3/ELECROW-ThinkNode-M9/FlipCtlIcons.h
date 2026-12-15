@@ -1,30 +1,26 @@
 #pragma once
 
-#include "lvgl.h"
+#include <cstdint>
+#include <cstddef>
 #include <array>
 #include <span>
 
 namespace flipctl
 {
-using Icon = std::span<const lv_image_dsc_t>;
+struct Mask {
+    unsigned width, height, stride;
+    const uint8_t *data;
+};
+using Icon = std::span<const Mask>;
 
 namespace icons
 {
-// Both the descriptors and their alpha planes must outlive LVGL's deferred draw tasks.
 template <unsigned W, unsigned H, unsigned Stride, size_t N> constexpr auto frames(const uint8_t (&pixels)[N])
 {
     static_assert(Stride >= W && N % (Stride * H) == 0);
-    std::array<lv_image_dsc_t, N / (Stride * H)> result{};
-    for (size_t i = 0; i < result.size(); ++i) {
-        auto &frame = result[i];
-        frame.header.magic = LV_IMAGE_HEADER_MAGIC;
-        frame.header.cf = LV_COLOR_FORMAT_A8;
-        frame.header.w = W;
-        frame.header.h = H;
-        frame.header.stride = Stride;
-        frame.data_size = Stride * H;
-        frame.data = pixels + i * Stride * H;
-    }
+    std::array<Mask, N / (Stride * H)> result{};
+    for (size_t i = 0; i < result.size(); ++i)
+        result[i] = {W, H, Stride, pixels + i * Stride * H};
     return result;
 }
 
@@ -54,23 +50,4 @@ inline constexpr auto Key = frames<14, 14, 16>(keyMask.pixels);
 inline constexpr auto Check = frames<14, 14, 16>(checkMask.pixels);
 } // namespace icons
 
-struct IconAnimation {
-    lv_area_t area{};
-    uint32_t lastTick = 0;
-    unsigned frame = 1;
-    unsigned count = 0;
-
-    void advance(lv_obj_t *root)
-    {
-        constexpr unsigned FRAME_MS = 200;
-        if (count < 2)
-            return;
-        const auto steps = lv_tick_elaps(lastTick) / FRAME_MS;
-        if (steps) {
-            lastTick += steps * FRAME_MS;
-            frame = (frame + steps) % count;
-            lv_obj_invalidate_area(root, &area);
-        }
-    }
-};
 } // namespace flipctl

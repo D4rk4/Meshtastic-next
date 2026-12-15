@@ -1,62 +1,102 @@
 #pragma once
-
-#include <algorithm>
+#include "../FlipCtlIcons.h"
 #include "Frame.h"
+#include "Raster.h"
 #include <esp_heap_caps.h>
-#include "lvgl.h"
+#include <new>
 
 namespace flipctl::slint
 {
 class Display
 {
-    static constexpr int stride = 320;
     void *handle = nullptr;
-    uint16_t *pixels = nullptr;
-    lv_image_dsc_t full{}, top{}, bottom{};
-    bool attempted = false;
+    Raster *pixels = nullptr;
+    Mode previous = Dashboard;
+    bool first = true;
 
-    void band(lv_image_dsc_t &src, int start, int height)
+    static void line(void *context, unsigned y, unsigned start, const uint16_t *src, unsigned len)
     {
-        src.header.magic = LV_IMAGE_HEADER_MAGIC;
-        src.header.cf = LV_COLOR_FORMAT_RGB565;
-        src.header.w = stride;
-        src.header.h = height;
-        src.header.stride = stride * sizeof(uint16_t);
-        src.data = reinterpret_cast<const uint8_t *>(pixels + start * stride);
-        src.data_size = height * src.header.stride;
+        auto &out = *static_cast<Raster *>(context);
+        if (out.map && y >= 36 && y < 217) {
+            for (unsigned i = 0; i < len; ++i) {
+                const auto c = src[i];
+                out.map->put(start + i, y - 36, c == 0xfc00 ? MapPixels::Land
+                                              : c == rgb565(227, 116, 0) ? MapPixels::Grid
+                                              : c == rgb565(147, 70, 0) ? MapPixels::Street
+                                              : MapPixels::Ink);
+            }
+        } else {
+            unsigned i = 0;
+            while (i < len && (start + i) % 8) {
+                out.put(start + i, y, (src[i] >> 11) >= 26);
+                ++i;
+            }
+            for (; i + 8 <= len; i += 8) {
+                uint8_t packed = 0;
+                for (int bit = 0; bit < 8; ++bit)
+                    packed |= ((src[i + bit] >> 11) >= 26) << bit;
+                out.store((start + i) / 8, y, packed);
+            }
+            for (; i < len; ++i)
+                out.put(start + i, y, (src[i] >> 11) >= 26);
+        }
     }
 
   public:
     bool available()
     {
-        if (!attempted) {
-            attempted = true;
-            pixels = static_cast<uint16_t *>(heap_caps_malloc(stride * 240 * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (!pixels)
-                return false;
-            handle = m9_create();
-            if (!handle) {
-                heap_caps_free(pixels);
-                pixels = nullptr;
-                return false;
-            }
-            band(full, 0, 240);
-            band(top, 0, 36);
-            band(bottom, 217, 23);
+        if (handle)
+            return true;
+        void *mem = heap_caps_malloc(sizeof(Raster), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!mem)
+            return false;
+        pixels = new (mem) Raster{};
+        handle = m9_create();
+        if (!handle) {
+            heap_caps_free(pixels);
+            pixels = nullptr;
         }
         return handle != nullptr;
     }
 
-    bool render(const Frame &frame) { return available() && m9_render(handle, &frame, pixels); }
-
-    template <class Painter> void draw(Painter &p, bool tiles) const
+    bool render(const Frame &frame)
     {
-        if (tiles) {
-            p.image(top, 0);
-            p.image(bottom, 217);
-        } else {
-            p.image(full, 0);
+        if (!available())
+            return false;
+        const bool map = frame.mode == Tiles || frame.mode == Atlas;
+        if (!map && pixels->map) {
+            heap_caps_free(pixels->map);
+            pixels->map = nullptr;
         }
+        if (map && !pixels->map) {
+            void *mem = heap_caps_malloc(sizeof(MapPixels), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!mem)
+                return false;
+            pixels->map = new (mem) MapPixels{};
+        }
+        pixels->begin(first);
+        if (frame.mode == Atlas || (previous != frame.mode && (map || previous == Tiles || previous == Atlas)))
+            pixels->mapChanged();
+        if (!m9_render(handle, &frame, pixels, line))
+            return false;
+        if (frame.mode == Atlas)
+            for (uint32_t i = 0; i < frame.count; ++i) {
+                const auto &pin = frame.markers[i];
+                pixels->map->mark(pin.x, pin.y, pin.flags & 1, pin.flags & 2);
+            }
+        first = false;
+        previous = frame.mode;
+        return true;
+    }
+
+    bool wasTiles() const { return previous == Tiles; }
+    Raster *data() const { return pixels; }
+    void icon(const Mask &mask, int x, int y, bool selected, bool replace = false)
+    {
+        for (unsigned j = 0; j < mask.height; ++j)
+            for (unsigned i = 0; i < mask.width; ++i)
+                if (unsigned(x + int(i)) < 320 && unsigned(y + int(j)) < 240 && (replace || mask.data[j * mask.stride + i]))
+                    pixels->put(x + i, y + j, mask.data[j * mask.stride + i] ? selected : !selected);
     }
 };
 } // namespace flipctl::slint
