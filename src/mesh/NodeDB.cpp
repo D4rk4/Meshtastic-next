@@ -3902,6 +3902,11 @@ void NodeDB::updatePosition(uint32_t nodeId, const meshtastic_Position &p, RxSou
                 slot.time = tmp_time;
         }
     }
+#ifdef M9_SLINT
+    // Hand off the accepted fix outside satelliteMutex, before the next UI snapshot.
+    extern void m9Position(uint32_t, const meshtastic_Position &);
+    m9Position(nodeId, p);
+#endif
     updateGUIforNode = info;
     notifyObservers(true); // Force an update whether or not our node counts have changed
 #endif

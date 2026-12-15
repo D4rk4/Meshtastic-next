@@ -1,5 +1,6 @@
 #include "../Atlas.h"
 #include "../Display.h"
+#include "../Motion.h"
 #include <cassert>
 #include <cstdio>
 #include <ctime>
@@ -25,6 +26,7 @@ struct NodeRecord {
     int rssi = -90;
     uint32_t lastHeard = 0;
     float snr = 8;
+    Motion motion{};
 };
 struct Status {
     uint32_t own = 1, now = 1000, unread = 2;
@@ -37,6 +39,7 @@ struct Status {
 struct Mesh {
     std::map<uint32_t, NodeRecord> data;
     Status state;
+    const geo::View *mapView() const { return nullptr; }
     const char *mapTitle() const { return "> Map"; }
     bool allow = true;
     auto &nodes() { return data; }
@@ -57,6 +60,7 @@ template <typename... Args> std::string format(const char *pattern, Args... args
     return buffer;
 }
 
+uint32_t ticks() { return 100; }
 static uint32_t markerCount, focused;
 static std::string legend;
 static int mode;

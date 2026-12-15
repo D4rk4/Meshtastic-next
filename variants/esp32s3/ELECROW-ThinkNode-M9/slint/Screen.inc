@@ -147,12 +147,31 @@ bool renderSlint()
     f.buttons[0] = "Esc Back";
     if (page == Page::Map) {
         f.mode = slint::Tiles;
-        f.heading = mesh.mapTitle();
-        const auto extra = format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan");
+        const auto *node = find(mapNode ? mapNode : s.own);
+        const bool moving = node && node->motion.moving(ticks(), node->id == s.own);
+        const bool stopped = node && node->motion.stopped && node->motion.fresh(ticks(), node->id == s.own);
+        auto heading = node && (mapNode || moving || stopped)
+                                 ? format("> %s  Z%d / %s", node->id == s.own ? "M9" : shortName(*node).c_str(),
+                                          s.zoom, zoom ? "Zoom" : "Pan")
+                                 : std::string(mesh.mapTitle());
+        if (moving && node->id == s.own && display.roadIndex() && mesh.mapView()) {
+            const auto &view = *mesh.mapView();
+            const auto p = view.pixel(geo::project(node->position.latitude, node->position.longitude));
+            if (const char *road = display.roadIndex()->nearest(p, node->motion.course, view.metersPerPixel())) {
+                static constexpr const char *directions[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+                heading = format("%s on %s", directions[((node->motion.course + 22) / 45) % 8], road);
+            }
+        }
+        f.heading = heading.c_str();
+        const auto extra = moving ? format("%s%03d°  %u km/h", node->motion.estimated ? "~" : "",
+                                          int(node->motion.course), unsigned(node->motion.speed))
+                           : stopped ? std::string("Stopped")
+                           : mapNode && node ? age(s.now, node->lastHeard)
+                                             : format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan");
         f.extra = extra.c_str();
-        f.buttons[1] = "C Center";
+        f.buttons[1] = "N Fleet";
         f.buttons[2] = "T Nodes";
-        f.buttons[3] = zoom ? "Enter Pan" : "Enter Zoom";
+        f.buttons[3] = zoom ? "Enter Pan" : "L Legend";
         return present(f, s);
     }
     f.mode = slint::Atlas;

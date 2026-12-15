@@ -3,7 +3,7 @@
 Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.com/meshtastic/firmware) built primarily for the **[Elecrow ThinkNode M9](https://meshtastic.org/docs/hardware/devices/elecrow/thinknode/)**. It pairs a keyboard-driven **FlipCTL UI** with **offline vector maps** in the classic Garmin IMG format. You can message a peer, check its signal and see its last reported position without a phone or an internet connection.
 
 <p align="center">
-  <img src="images/m9/thinknode-m9.png" width="760" alt="Two ThinkNode M9 mockups showing the FlipCTL home screen and an offline vector map of Podgorica near Millennium Bridge">
+  <img src="images/m9/thinknode-m9.png" width="760" alt="Two ThinkNode M9 mockups showing the FlipCTL home screen and an offline vector map of Virpazar near Lake Skadar">
 </p>
 
 *ThinkNode M9 mockups with 320 × 240 emulator captures. The map uses real OpenStreetMap data. Node positions and radio readings are simulated.*
@@ -20,22 +20,40 @@ From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a
 
 ## Offline maps
 
-| Node positions | Podgorica at city scale | Morača riverfront |
+| Node positions | Virpazar and Lake Skadar | Virpazar town center |
 | :---: | :---: | :---: |
-| ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Podgorica road network and rivers at zoom 12](images/m9/podgorica12.png) | ![Streets, parks and points of interest along the Morača at zoom 15](images/m9/podgorica15.png) |
+| ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Drinking water and lodging in Virpazar at zoom 16](images/m9/virpazar16.png) |
 
 - **Without a card**, press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
 - **With a microSD card**, place a compatible map at `/Garmin/gmapsupp.img` and press **Map**. Use the arrow keys to pan, **+** and **−** to zoom, and **C** to center on your position. Press **T** to switch between the two views.
 
-North stays at the top. The blue arrow marks your position and currently points north regardless of travel direction. Blue pins show other nodes. On the node map, magenta highlights the selected peer.
+Press **L** on either map to open the legend. It covers 20 types of points of interest and 10 terrain categories. Around Virpazar, look for reeds and blue strokes marking wetlands. In town, a bed marks lodging and a tent marks a campsite.
+
+On the vector map, street names follow the roads and route numbers appear in boxes. While you move, the header can show a nearby road that matches your course. The match is approximate and never moves your GPS position.
+
+| Map legend | Podgorica | Morača riverfront |
+| :---: | :---: | :---: |
+| ![Symbols for 20 point categories and ten types of terrain](images/m9/legend.png) | ![Podgorica road network and rivers](images/m9/podgorica12.png) | ![Streets and places along the Morača](images/m9/podgorica15.png) |
+
+### Moving nodes
+
+Both maps keep north at the top. The white **N** arrow stays fixed in the upper left. The black M9 arrow turns with your GPS course over ground. Green triangles show the direction of moving peers. A dot marks a stopped node or one without a reliable course.
+
+On the SD map, press **N** to cycle through visible peers. The selected peer turns magenta and its course and speed appear in the header when available. A **~** marks an estimate from two recent positions. Press **M** to return to your own readings without moving the map.
+
+| Virpazar · M-2 and R-15 | Podgorica · Morača crossings |
+| :---: | :---: |
+| ![M9 following M-2 past the wetlands as two peers move through Virpazar](images/m9/virpazar-fleet.gif) | ![M9 crossing Millennium Bridge while a selected peer stops and resumes moving](images/m9/podgorica-fleet.gif) |
+
+*Both emulator replays show three minutes of simulated GPS reports at 12.5× speed. On a real mesh, markers stay at the last reported position until a new fix arrives.*
 
 ### Garmin IMG compatibility
 
-The [Podgorica map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) shows how to turn an OpenStreetMap extract into a Garmin-compatible vector map with [mkgmap](https://www.mkgmap.org.uk/) and the included style. The M9 renders roads, waterways, land cover, place names and selected points of interest from the file.
+The [Virpazar and Podgorica map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) shows how to turn an OpenStreetMap extract into a Garmin-compatible vector map with [mkgmap](https://www.mkgmap.org.uk/) and the included style. The M9 renders roads, waterways, land cover, place names and selected points of interest from the file.
 
 The reader supports a **single classic, unencrypted IMG map** with contiguous TRE, RGN and LBL sections and 8-bit labels. It does not support NT/GMP maps, multi-map archives, custom TYP styles or turn-by-turn routing.
 
-Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The Podgorica example uses the [Geofabrik Montenegro extract](https://download.geofabrik.de/europe/montenegro/index.html).
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Both examples use the [Geofabrik Montenegro extract](https://download.geofabrik.de/europe/montenegro/index.html).
 
 ## Build for ThinkNode M9
 

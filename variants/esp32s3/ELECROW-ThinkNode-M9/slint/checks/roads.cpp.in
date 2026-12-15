@@ -63,11 +63,39 @@ int main()
     camera.focus({0.5, 0.5});
     camera.setZoom(16);
     MapPixels map{};
-    assert(carto::renderImg(file, map, camera));
+    assert(carto::renderImg(file, map, camera, nullptr));
     for (int x = 120; x <= 200; ++x) {
         assert(map.pixel(x, 90) == MapPixels::palette[MapPixels::Major]);
         assert(map.pixel(x, 87) == MapPixels::palette[MapPixels::Street]);
     }
+    // Route labels, the compass, and the current road are independent of
+    // motion refreshes. The course check rejects a perpendicular crossing.
+    using namespace carto;
+    assert(routePrefix("M-2") == 3 && routePrefix("R-15 Virpazar") == 4);
+    assert(routePrefix("M-1.1 Tunel") == 5 && routePrefix("E65") == 3);
+    assert(!routePrefix("13. jula") && !routePrefix("M-") && !routePrefix("Millennium Bridge"));
+    Roads roads;
+    auto read = [](char *text, size_t n) { snprintf(text,n,"M-2"); return true; };
+    roads.add({-50,90},{90,90},1,true,read);
+    roads.add({90,90},{360,90},1,true,read);
+    assert(!strcmp(roads.nearest({20,91},90,7), "M-2"));
+    assert(!strcmp(roads.nearest({300,90},270,7), "M-2"));
+    assert(!roads.nearest({80,90},0,7) && !roads.nearest({80,111},90,7));
+    assert(!roads.nearest({80,90},90,40));
+    roads.clear();
+    assert(!roads.nearest({80,90},90,7));
+    assert(symbol(0x3001) && symbol(0x3002) && symbol(0x3008));
+    assert(symbol(0x5000) != symbol(0x6511));
+    assert(symbol(0x2b01) && symbol(0x2b03) && !symbol(0xffff));
+    assert(surface(0x51,7,5) == C::Forest && surface(0x51,7,7) == C::Lake);
+    assert(surface(0x51,0,0) == C::Park);
+    memset(map.packed, 0x22, sizeof(map.packed));
+    north(map);
+    assert(map.pixel(16,4) == C::palette[C::Ink]);
+    assert(map.pixel(16,12) == C::palette[C::Paper]);
+    assert(map.pixel(16,28) == C::palette[C::Land]);
+    assert(map.pixel(307,15) == C::palette[C::Land]);
+    key(map);
     file.data.resize(1400);
-    assert(!carto::renderImg(file, map, camera));
+    assert(!carto::renderImg(file, map, camera, nullptr));
 }

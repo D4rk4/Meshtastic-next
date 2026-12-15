@@ -18,7 +18,8 @@ to the ST7789 on the shared SPI bus, releasing the bus between strips.
 
 These figures exclude display metadata, temporary renderer allocations, the
 firmware heap and task stacks. The IMG reader can use an additional 64 KiB of
-PSRAM to retain pages during one draw. It falls back to uncached reads when
+PSRAM to retain pages during one draw. An additional road index of at most
+4 KiB is retained while an SD map is open. It falls back to uncached reads when
 that allocation fails. Each animated selection updates just its mask. Closing
 the map releases its indexed buffer. Slint uses a single-threaded platform and
 aborts on fatal Rust errors, including heap exhaustion.
@@ -55,7 +56,10 @@ selection, radio configuration and options absent from the local settings menu.
 | D on MeshWork home | Toggle the local demo |
 | M on Home | Open the node map without SD or network access |
 | Map key or Map menu item | Open the SD map, preferring Garmin IMG |
+| L on either map | Open or close the map legend |
 | T on a map | Switch between the node map and SD map |
+| N on SD map | Select the next visible peer and display its motion data |
+| M on SD map | Restore your own readings without recentering |
 | N on node map | Center the next positioned peer in numeric node ID order |
 | D on node map | Open the focused peer's details. Enter there opens chat |
 | C | Center local position |
@@ -66,10 +70,23 @@ selection, radio configuration and options absent from the local settings menu.
 | Hold Enter on Home | Open the offline node map |
 
 The node view uses Web Mercator with wrapped longitude and zoom levels 1–19.
-A north-up blue arrow marks this device, blue pins mark peers and magenta marks
-a selected peer. The offline node map displays at most 32 markers, with priority
-for the selected and local positions. The SD view uses a separate camera.
-See [building a Podgorica IMG](../maps/README.md) for the map profile.
+Both maps keep north up and display up to 32 targets, reserving room for the
+local and selected positions. A black triangle with a white edge marks the M9.
+Green triangles mark moving peers and magenta highlights the selected peer.
+Dots mark positions without a reliable direction. A white pointer with an N
+in the upper left indicates north.
+On the SD map, the foreground is composed during scanline expansion. Moving
+a target leaves the map buffer intact and does not trigger a card read.
+
+The renderer uses GPS course over ground, clockwise from true north. It follows
+the firmware's GPS encoding of 100,000 units per degree and speed in km/h.
+When a sender omits optional fields, the controller can estimate motion from
+two sufficiently precise fixes. A tilde marks an estimate. Reports below 2 km/h
+are treated as stopped. Direction expires after 15 seconds for the M9 or
+180 seconds for a peer. Positions stay at the last reported fix between packets.
+The replay uses synthetic positions every second. Live update rates depend
+on the GNSS and mesh reporting intervals.
+See [building a Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
 
 ## Checks
 
@@ -80,12 +97,17 @@ sh checks/run.sh
 cargo test --lib
 sh checks/simulate.sh
 sh checks/simulate.sh /absolute/path/to/gmapsupp.img
+sh checks/fleet-gif.sh /absolute/path/to/gmapsupp.img
 ```
 
 The simulator needs host Cargo, C++20 with ASan and UBSan, and the Crypto
 and LovyanGFX sources installed by `pio pkg install -e thinknode_m9-slint`.
 Set `M9_DEPS` to override the default PlatformIO dependency directory. The
-optional IMG argument exercises the Podgorica fixture at zoom 12–17.
+optional IMG argument exercises the Virpazar or Podgorica fixture at zoom 12–17.
+
+The GIF script also requires FFmpeg. It generates 320 × 240 and 640 × 480
+loops in `target/simulator/`. The Virpazar replay follows M-2 and R-15. The Podgorica replay covers
+two bridges, two moving peers, a stop and target selection. It checks that 180 frames share one base map.
 
 The memory LCD replays the hardware strip updates and compares every frame
 to the full 320 × 240 output. It captures PPM files in `target/simulator/frames/`.

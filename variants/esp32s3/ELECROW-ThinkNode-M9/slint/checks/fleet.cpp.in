@@ -1,0 +1,108 @@
+#include "../Fleet.h"
+#include "fleet-demo.h"
+#include <cassert>
+
+using namespace flipctl;
+using namespace flipctl::geo;
+
+int main()
+{
+    Motion m;
+    demo::Fix p{424417000, 192595000, 0, 27};
+    m.observe(p, 0, true);
+    assert(m.course == 0 && m.moving(0, true));
+    assert(!m.moving(15000, true) && m.moving(15000, false));
+    p.ground_track = 35999000;
+    m.observe(p, UINT32_MAX-10, true);
+    assert(m.course == 0 && m.moving(25, true));
+    p.ground_speed = 0;
+    m.observe(p, 100, true);
+    assert(m.stopped && !m.moving(101, true));
+    p.ground_speed = 30;
+    p.ground_track = 36000000;
+    m.observe(p, 200, false);
+    assert(!m.moving(200, false));
+    p.has_ground_track = p.has_ground_speed = false;
+    p.longitude_i += 12;
+    m.observe(p, 1200, false);
+    assert(!m.moving(1200, false)); // jitter
+    p.longitude_i += 2500;
+    m.observe(p, 6200, false);
+    assert(m.moving(6200, false) && m.estimated && m.course == 90 && m.speed == 15);
+    assert(!m.moving(186200, false));
+    p.precision_bits = 12;
+    m.observe(p, 7500, false);
+    p.longitude_i -= 5000;
+    m.observe(p, 10000, false);
+    assert(!m.moving(10000, false));
+    p = {0, 1799999000, 0, 0, false, false};
+    m.observe(p, 11000, false);
+    p.longitude_i = -1799999000;
+    m.observe(p, 14000, false);
+    assert(m.estimated && m.course == 90);
+    p = {0, 0, 0, 0};
+    m.observe(p, 15500, true);
+    assert(!m.moving(15500, true));
+
+    View view;
+    p = {424417000, 192595000, 0, 32};
+    view.focus(project(p.latitude_i, p.longitude_i));
+    NodeStore::Records peers;
+    auto &local = peers[42];
+    local.id = 42;
+    local.position = {p.latitude_i, p.longitude_i, 8};
+    Raster frame{};
+    MapPixels map{};
+    memset(map.packed, 0x22, sizeof(map.packed));
+    frame.map = &map;
+    Fleet fleet;
+    auto pixel = [&](int x, int y) {
+        uint16_t color;
+        frame.expand(36+y, &color, x, 1);
+        return color;
+    };
+    constexpr Pixel offsets[] = {{0,-10}, {10,0}, {0,10}, {-10,0}};
+    for (unsigned i = 0; i < 4; ++i) {
+        p.ground_track = 9000000 * i;
+        local.motion.observe(p, 100, true);
+        frame.begin();
+        fleet.update(frame, view, peers, 42, 0, 100, false);
+        assert(frame.changed[126].end);
+        assert(pixel(160, 90) == 0);
+        auto [x,y] = offsets[i];
+        // Heading is represented by the hull alone, without a leader.
+        for (int step = 14; step <= 40; ++step)
+            assert(pixel(160 + x*step/10, 90 + y*step/10) == MapPixels::palette[MapPixels::Land]);
+        assert(pixel(160+x,90+y) != MapPixels::palette[MapPixels::Land]);
+        assert(pixel(160-x,90-y) == MapPixels::palette[MapPixels::Land]);
+        assert(map.pixel(160,90) == MapPixels::palette[MapPixels::Land]);
+    }
+    frame.begin();
+    fleet.update(frame, view, peers, 42, 0, 101, false);
+    frame.strips([](auto...) { assert(false); });
+    fleet.update(frame, view, peers, 42, 0, 15100, false);
+    assert(frame.changed[126].end && pixel(150,90) == MapPixels::palette[MapPixels::Land]);
+    auto &peer = peers[81];
+    peer.id = 81;
+    peer.position = {p.latitude_i, p.longitude_i + 10000, 0};
+    peer.motion.observe(p, 15500, false);
+    strcpy(peer.user.short_name, "TEST");
+    fleet.update(frame, view, peers, 42, 81, 15500, true);
+    assert(fleet.nextPeer(0) == 81);
+    uint16_t line[320];
+    for (int angle = 0; angle < 360; angle += 9) {
+        p.ground_track = angle * 100000;
+        local.motion.observe(p, 16000, true);
+        for (int x : {-159, 159})
+            for (int y : {-90, 69}) {
+                auto edge = view;
+                edge.pan(x,y);
+                fleet.update(frame, edge, peers, 42, 0, 16000, true);
+                for (unsigned row = 36; row < 217; ++row)
+                    frame.expand(row, line);
+            }
+    }
+    peers.clear();
+    fleet.update(frame, view, peers, 42, 0, 16500, true);
+    assert(!fleet.nextPeer(0));
+}

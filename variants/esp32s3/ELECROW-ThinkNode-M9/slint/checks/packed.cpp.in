@@ -25,11 +25,6 @@ int main()
         for (unsigned x = 0; x < 320; ++x)
             assert(line[x] == MapPixels::palette[(x + y) % 16]);
     }
-    for (int x : {0, 319})
-        for (int y : {0, 180}) {
-            map.mark(x, y, false, true);
-            map.mark(x, y, true, true);
-        }
     assert(decodeKey(0x82).code == HOME_KEY && decodeKey(0x85).code == MAP_KEY);
     assert(decodeKey(0xa3).code == Enter && decodeKey(0xa3).held && decodeKey(0xff).code == 0);
     Editor draft;

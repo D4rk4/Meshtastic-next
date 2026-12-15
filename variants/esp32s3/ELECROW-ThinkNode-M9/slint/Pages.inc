@@ -13,6 +13,13 @@ bool renderPage()
     const auto s = mesh.status();
     slint::Frame f{};
     f.buttons[0] = "Back";
+    if (page == Page::Legend) {
+        f.mode = slint::Tiles;
+        f.heading = "> Map legend";
+        f.extra = "POI / Terrain";
+        f.buttons[3] = "L Close";
+        return present(f, s);
+    }
     if (page == Page::Pin || page == Page::Info) {
         f.mode = slint::Reader;
         f.heading = page == Page::Pin ? "> Settings PIN" : tool == Action::Settings ? "> Device info" : "> Tools";

@@ -59,34 +59,17 @@ struct MapPixels {
         return r > 156 ? Rock : Street;
     }
 
-    void mark(int x, int y, bool own, bool active)
-    {
-        // North-up position arrow. Peers use a pushpin whose tip is the fix.
-        if (own) {
-            for (int j = 0; j < 15; ++j) {
-                int w = j / 2;
-                for (int i = -w; i <= w; ++i)
-                    if (j <= 10 + std::abs(i))
-                        put(x + i, y + j - 7, std::abs(i) == w || j == 14 ? Ink : Pointer);
-            }
-        } else {
-            for (int j = -7; j <= 0; ++j)
-                put(x, y + j, Ink);
-            for (int j = -4; j <= 4; ++j)
-                for (int i = -4; i <= 4; ++i) {
-                    const int r = i * i + j * j;
-                    if (r <= 17)
-                        put(x + i, y - 8 + j, r > 10 ? Ink : i == -1 && j == -1 ? Paper : active ? Route : Pin);
-                }
-        }
-        if (active)
-            for (int i = -3; i <= 3; ++i)
-                put(x + i, y + (own ? 9 : 2), Route);
-    }
 };
 static_assert(sizeof(MapPixels) == 28960);
 
+// Compose dynamic markers while expanding a scanline. The underlying map
+// stays intact, so moving a marker needs neither an IMG read nor a second map.
+struct MapOverlay {
+    virtual void paint(int y, int left, int right, uint16_t *row) const = 0;
+};
+
 struct Raster {
+    const MapOverlay *overlay = nullptr;
     uint8_t bits[240][40];
     MapPixels *map = nullptr;
     // Dirty byte ranges, exclusive right edge. No second framebuffer or hash collisions.
@@ -117,6 +100,18 @@ struct Raster {
             send(left * 8, start, (right - left) * 8, y - start);
         }
     }
+    void damage(int x0, int y0, int x1, int y1)
+    {
+        const int first = std::max(0, x0) / 8;
+        const int end = (std::min(320, x1) + 7) / 8;
+        if (first >= end)
+            return;
+        for (int y = std::max(0, y0); y < std::min(181, y1); ++y) {
+            auto &r = changed[36 + y];
+            r.first = std::min<int>(r.first, first);
+            r.end = std::max<int>(r.end, end);
+        }
+    }
     void store(unsigned column, unsigned y, uint8_t value)
     {
         if (bits[y][column] == value)
@@ -137,6 +132,8 @@ struct Raster {
         if (map && y >= 36 && y < 217) {
             for (unsigned x = start; x < start + length; ++x)
                 row[x - start] = map->pixel(x, y - 36);
+            if (overlay)
+                overlay->paint(y - 36, start, start + length, row);
         } else {
             for (unsigned x = start; x < start + length; ++x)
                 row[x - start] = bits[y][x >> 3] & (1u << (x & 7)) ? 0xfc00 : 0x0000;

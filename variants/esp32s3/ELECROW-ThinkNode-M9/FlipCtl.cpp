@@ -4,6 +4,8 @@
 #include "MeshWork.h"
 #include "slint/Atlas.h"
 #include "slint/Display.h"
+#include "slint/Fleet.h"
+#include "slint/Symbols.h"
 #include "slint/ListFrame.h"
 #include <cmath>
 #include <cstdio>
@@ -16,7 +18,7 @@ namespace
 constexpr uint32_t NO_ID = UINT32_MAX;
 constexpr unsigned CHANNELS = 8;
 constexpr unsigned VISIBLE = 5;
-enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas, Info, Pin, Roles };
+enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas, Info, Pin, Roles, Legend };
 enum class Filter { All, Online, Direct, Location, Key };
 
 const char *const ROLES[] = {"Client", "Client mute", "Tracker", "Lost and found"};
@@ -382,6 +384,8 @@ class Screen
         }
     }
 
+    Fleet fleet;
+    bool legendShown = false;
 #include "slint/Screen.inc"
 #include "slint/Pages.inc"
 
@@ -403,6 +407,16 @@ class Screen
             return;
         }
         switch (key.code) {
+        case 'm':
+        case 'M':
+            mapNode = 0;
+            break;
+        case 'n':
+        case 'N':
+            mapNode = fleet.nextPeer(mapNode);
+            if (!mapNode)
+                notify("No peers in view");
+            break;
         case Enter:
             zoom = !zoom;
             break;
@@ -427,6 +441,7 @@ class Screen
             break;
         case 'c':
         case 'C':
+            mapNode = 0;
             mesh.act(Action::Center);
             break;
         default:
@@ -530,6 +545,13 @@ class Screen
         const Page page = cursor.page;
         if (code == HOME_KEY)
             return home();
+        if (page == Page::Legend) {
+            if (code == Escape || code == Enter || code == 'l' || code == 'L')
+                back();
+            return;
+        }
+        if ((page == Page::Atlas || page == Page::Map) && (code == 'l' || code == 'L'))
+            return push(Page::Legend);
         if (page == Page::Pin) {
             if (code == Escape) {
                 pin.clear();
@@ -691,12 +713,33 @@ class Screen
             return display.data();
         }
         refresh();
-        const bool reset = !display.wasTiles();
+        bool mapChanged = false;
+        if (cursor.page == Page::Map) {
+            if (!display.prepare(slint::Tiles))
+                return nullptr;
+            mapChanged = mesh.tiles(*display.data()->map, legendShown || !display.wasTiles(), display.roadIndex());
+        }
         ready = renderPage();
         if (!ready)
             return nullptr;
-        if (cursor.page == Page::Map && mesh.tiles(*display.data()->map, reset))
-            display.data()->mapChanged();
+        if (cursor.page == Page::Legend) {
+            if (!legendShown || force) {
+                carto::key(*display.data()->map);
+                display.data()->mapChanged();
+            }
+            legendShown = true;
+            return display.data();
+        }
+        legendShown = false;
+        if (cursor.page == Page::Map || cursor.page == Page::Atlas) {
+            const bool offline = cursor.page == Page::Atlas;
+            if (mapChanged)
+                display.data()->mapChanged();
+            const auto *camera = offline ? &atlas.view : mesh.mapView();
+            if (camera)
+                fleet.update(*display.data(), *camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode,
+                             ticks(), offline);
+        }
 
         const bool dashboard = cursor.page == Page::Home;
         const int pitch = dashboard ? 24 : rowHeight;

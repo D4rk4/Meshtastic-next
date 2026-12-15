@@ -69,6 +69,23 @@ inline void line(C &out, P a, P b, uint8_t color, int radius = 0)
     }
 }
 
+// White, notched north pointer with an inset N. The chart stays north-up.
+inline void north(C &out)
+{
+    constexpr int x = 16, y = 4;
+    for (int j = 0; j <= 25; ++j) {
+        const int half = (j * 9 + 12) / 25;
+        for (int i = -half; i <= half; ++i) {
+            const int base = 20 + (std::abs(i) * 5 + 4) / 9;
+            if (j <= base)
+                out.put(x + i, y + j, std::abs(i) == half || j == base ? C::Ink : C::Paper);
+        }
+    }
+    line(out, {x-3, y+11}, {x-3, y+18}, C::Ink);
+    line(out, {x-3, y+11}, {x+3, y+18}, C::Ink);
+    line(out, {x+3, y+11}, {x+3, y+18}, C::Ink);
+}
+
 inline void legend(C &out, const geo::View &view)
 {
     const double mpp = view.metersPerPixel();
@@ -91,11 +108,6 @@ inline void legend(C &out, const geo::View &view)
     line(out, {7, 175}, {end, 175}, C::Ink);
     line(out, {7, 172}, {7, 175}, C::Ink);
     line(out, {end, 172}, {end, 175}, C::Ink);
-    for (int y = 3; y < 28; ++y)
-        line(out, {299, y}, {316, y}, C::Paper);
-    label(out, 304, 4, "N", C::Ink, C::Paper);
-    for (int i = 0; i < 10; ++i)
-        line(out, {307 - i/2, 15 + i}, {307 + i/2, 15 + i}, C::Highway);
-    line(out, {307, 15}, {307, 25}, C::Ink);
+    north(out);
 }
 } // namespace flipctl::carto

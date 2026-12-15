@@ -1,4 +1,5 @@
-name=* { name '${name}' }
+ref=* { name '${ref} ${name}' | '${ref}' }
+ref!=* & name=* { name '${name}' }
 feature=highway [0x01 resolution 18]
 feature=main [0x03 resolution 18]
 feature=arterial [0x04 resolution 20]

@@ -3,11 +3,13 @@
 #include "FlipCtlInput.h"
 #include "FlipCtlModel.h"
 #include "slint/Raster.h"
+#include "slint/GeoView.h"
 #include "meshtastic/channel.pb.h"
 #include <array>
 
 namespace flipctl
 {
+namespace carto { class Roads; }
 enum class ChannelKey { None, Default, Custom, Unknown };
 ChannelKey classifyChannel(const meshtastic_Channel *list, size_t count, uint32_t id);
 
@@ -72,7 +74,8 @@ struct Mesh {
     Editor editor;
     virtual bool send(uint32_t id, const std::string &text) = 0;
     virtual const char *mapTitle() const { return "> Map"; }
-    virtual bool tiles(MapPixels &pixels, bool reset) = 0;
+    virtual const geo::View *mapView() const = 0;
+    virtual bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) = 0;
     virtual bool unlock(const std::string &) { return false; }
     virtual bool pairing() const { return false; }
     virtual std::string pairingCode() const { return {}; }

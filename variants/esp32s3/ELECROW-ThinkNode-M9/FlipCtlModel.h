@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include "slint/Motion.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@ struct NodeRecord {
         unsigned satellites = 0;
         bool hasCoordinates() const { return latitude || longitude; }
     } position;
+    Motion motion;
     struct {
         char short_name[5]{}, long_name[41]{};
         unsigned publicKeySize = 0, publicKeyHash = 0;

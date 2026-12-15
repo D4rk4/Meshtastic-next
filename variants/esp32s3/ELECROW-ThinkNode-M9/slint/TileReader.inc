@@ -135,24 +135,16 @@ void TileMap::nextStyle()
     dirty = true;
 }
 
-bool TileMap::draw(MapPixels &image, const NodeStore::Records &nodes, uint32_t own, bool reset)
+bool TileMap::draw(MapPixels &image, bool reset, carto::Roads *roads)
 {
-    // GPS updates smaller than one pixel do not require another SD read.
-    uint32_t key = own;
-    for (const auto &[id, node] : nodes) {
-        if (!geo::Atlas::located(node))
-            continue;
-        const auto pos = view.pixel(geo::project(node.position.latitude, node.position.longitude));
-        if (unsigned(pos.x + 8) < 336 && unsigned(pos.y + 16) < 210)
-            key = ((key ^ id) * 16777619u) ^ uint32_t(pos.x + (pos.y + 16) * 512);
-    }
-    if (!dirty && !reset && key == positions)
+    if (!dirty && !reset)
         return false;
-    positions = key;
+    if (roads)
+        roads->clear();
     memset(image.packed, 0x22, sizeof(image.packed));
     if (vectorMap) {
         CardFile file;
-        if (!carto::renderImg(file, image, view))
+        if (!carto::renderImg(file, image, view, roads))
             carto::label(image, 54, 80, "IMG unavailable or unsupported", MapPixels::Ink, MapPixels::Paper);
     } else {
         const int n = 1 << view.zoom();
@@ -182,12 +174,6 @@ bool TileMap::draw(MapPixels &image, const NodeStore::Records &nodes, uint32_t o
         }
     }
     dirty = false;
-    for (const auto &[id, node] : nodes) {
-        if (geo::Atlas::located(node)) {
-            const auto p = view.pixel(geo::project(node.position.latitude, node.position.longitude));
-            image.mark(p.x, p.y, id == own, false);
-        }
-    }
     carto::legend(image, view);
     return true;
 }

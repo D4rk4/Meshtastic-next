@@ -1,7 +1,7 @@
 #pragma once
 #include "../FlipCtlIcons.h"
 #include "Frame.h"
-#include "Raster.h"
+#include "Roads.h"
 #include <esp_heap_caps.h>
 #include <new>
 
@@ -13,6 +13,7 @@ class Display
     Raster *pixels = nullptr;
     Mode previous = Dashboard;
     bool first = true;
+    carto::Roads *roads = nullptr;
 
     static void line(void *context, unsigned y, unsigned start, const uint16_t *src, unsigned len)
     {
@@ -59,11 +60,15 @@ class Display
         return handle != nullptr;
     }
 
-    bool render(const Frame &frame)
+    bool prepare(Mode mode)
     {
         if (!available())
             return false;
-        const bool map = frame.mode == Tiles || frame.mode == Atlas;
+        const bool map = mode == Tiles || mode == Atlas;
+        if (mode != Tiles && roads) {
+            heap_caps_free(roads);
+            roads = nullptr;
+        }
         if (!map && pixels->map) {
             heap_caps_free(pixels->map);
             pixels->map = nullptr;
@@ -74,16 +79,29 @@ class Display
                 return false;
             pixels->map = new (mem) MapPixels{};
         }
+        if (mode == Tiles && !roads) {
+            void *mem = heap_caps_malloc(sizeof(carto::Roads), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (mem)
+                roads = new (mem) carto::Roads{};
+        }
+        return true;
+    }
+
+    carto::Roads *roadIndex() const { return roads; }
+
+    bool render(const Frame &frame)
+    {
+        if (!prepare(frame.mode))
+            return false;
+        const bool map = frame.mode == Tiles || frame.mode == Atlas;
+        pixels->overlay = nullptr;
         pixels->begin(first);
         if (frame.mode == Atlas || (previous != frame.mode && (map || previous == Tiles || previous == Atlas)))
             pixels->mapChanged();
         if (!m9_render(handle, &frame, pixels, line))
             return false;
         if (frame.mode == Atlas)
-            for (uint32_t i = 0; i < frame.count; ++i) {
-                const auto &pin = frame.markers[i];
-                pixels->map->mark(pin.x, pin.y, pin.flags & 1, pin.flags & 2);
-            }
+            carto::north(*pixels->map);
         first = false;
         previous = frame.mode;
         return true;

@@ -80,6 +80,10 @@ class Native final : public Mesh, public concurrency::OSThread
             dst.position = {pos.latitude_i, pos.longitude_i, 0};
             if (dst.id == own && (localPosition.latitude_i || localPosition.longitude_i))
                 dst.position = {localPosition.latitude_i, localPosition.longitude_i, localPosition.sats_in_view};
+            if ((dst.id == own && (config.position.fixed_position ||
+                                  config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)) ||
+                elapsed(dst.motion.received) > Motion::peerLifetime)
+                dst.motion = {};
             meshtastic_DeviceMetrics metrics{};
             dst.hasDeviceMetrics = nodeDB->copyNodeTelemetry(dst.id, metrics) && metrics.has_battery_level;
             dst.deviceMetrics.battery_level = metrics.battery_level;
@@ -309,9 +313,21 @@ class Native final : public Mesh, public concurrency::OSThread
         return transmit(id, reinterpret_cast<const uint8_t *>(text.data()), text.size());
     }
     const char *mapTitle() const override { return map.title(); }
-    bool tiles(MapPixels &pixels, bool reset) override { return map.draw(pixels, peers, nodeDB->getNodeNum(), reset); }
+    const geo::View *mapView() const override { return &map.view; }
+    bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) override { return map.draw(pixels, reset, roads); }
     bool act(Action action, uint32_t id) override;
     std::string info(Action action) const override;
+    void position(uint32_t id, const meshtastic_Position &p)
+    {
+        if (redacted() || nodeInfoLiteIsIgnored(nodeDB->getMeshNode(id)))
+            return;
+        const bool self = id == nodeDB->getNodeNum();
+        if (self && config.position.fixed_position)
+            peers[id].motion = {};
+        else if (self || p.latitude_i || p.longitude_i)
+            peers[id].motion.observe(p, ticks(), self);
+        dirty = true;
+    }
     void receive(const meshtastic_MeshPacket &packet);
 };
 Native *native = nullptr;
@@ -456,6 +472,12 @@ void lateInitVariant()
 {
     static flipctl::Native display;
     flipctl::native = &display;
+}
+
+void m9Position(uint32_t id, const meshtastic_Position &position)
+{
+    if (flipctl::native)
+        flipctl::native->position(id, position);
 }
 
 void m9Receive(const meshtastic_MeshPacket &p)

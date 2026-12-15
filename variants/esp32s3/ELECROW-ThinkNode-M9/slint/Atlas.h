@@ -43,10 +43,10 @@ struct Atlas {
         return focus(&nodes.find(after ? after : first)->second);
     }
 
-    template <class Records, class Output> unsigned markers(const Records &nodes, uint32_t own, Output &out) const
+    template <class Records, class Emit>
+    unsigned visit(const Records &nodes, uint32_t own, unsigned capacity, int bottom, Emit emit) const
     {
-        unsigned visible = 0;
-        out.count = 0;
+        unsigned visible = 0, emitted = 0;
         // Reserve slots for the focused node and self in dense areas. Draw the focus last.
         auto visibleNode = [&](uint32_t id) {
             const auto it = nodes.find(id);
@@ -54,18 +54,20 @@ struct Atlas {
                 return false;
             const auto &p = it->second.position;
             auto at = view.pixel(project(p.latitude, p.longitude));
-            return at.x >= 0 && at.x < width && at.y >= 0 && at.y < 160;
+            return at.x >= 0 && at.x < width && at.y >= 0 && at.y < bottom;
         };
         const unsigned reserved = unsigned(visibleNode(own)) + unsigned(target != own && visibleNode(target));
         auto add = [&](const auto &node, bool priority) {
             if (!located(node))
                 return;
             const auto pos = view.pixel(project(node.position.latitude, node.position.longitude));
-            if (pos.x < 0 || pos.x >= width || pos.y < 0 || pos.y >= 160)
+            if (pos.x < 0 || pos.x >= width || pos.y < 0 || pos.y >= bottom)
                 return;
             ++visible;
-            if (out.count < std::size(out.markers) - (priority ? 0 : reserved))
-                out.markers[out.count++] = {pos.x, pos.y, (node.id == own ? 1U : 0U) | (node.id == target ? 2U : 0U)};
+            if (emitted + (priority ? 0 : reserved) < capacity) {
+                emit(node, pos);
+                ++emitted;
+            }
         };
         for (const auto &entry : nodes)
             if (entry.first != target && entry.first != own)
@@ -75,6 +77,14 @@ struct Atlas {
         if (auto it = nodes.find(target); target && it != nodes.end())
             add(it->second, true);
         return visible;
+    }
+
+    template <class Records, class Output> unsigned markers(const Records &nodes, uint32_t own, Output &out) const
+    {
+        out.count = 0;
+        return visit(nodes, own, std::size(out.markers), 160, [&](const auto &node, Pixel pos) {
+            out.markers[out.count++] = {pos.x, pos.y, (node.id == own ? 1U : 0U) | (node.id == target ? 2U : 0U)};
+        });
     }
 };
 } // namespace flipctl::geo

@@ -1,5 +1,6 @@
 #pragma once
-#include "Cartography.h"
+#include "Roads.h"
+#include "Symbols.h"
 #include <array>
 #ifdef ARCH_ESP32
 #include <esp_heap_caps.h>
@@ -17,15 +18,15 @@ struct Source {
     virtual bool read(uint32_t offset, uint8_t *dst, size_t count) = 0;
 };
 
-// Six drawing layers traverse the same visible subdivisions. Pin the first
-// 64 KiB of *visited* pages for one render, never the entire IMG. If the
-// optional PSRAM allocation fails the three small reader pages still work.
+// Six drawing layers revisit the same subdivisions. Keep 64 KiB of visited
+// pages per render. Rotate the last four slots on dense maps to retain hot
+// label pages. Allocation failure falls back to the reader's small pages.
 class PageCache final : public Source
 {
     static constexpr unsigned slots = 32, chunk = 2048;
     Source &source;
     uint32_t offsets[slots]{};
-    unsigned used = 0;
+    unsigned used = 0, replacement = 0;
     uint8_t *bytes;
 
   public:
@@ -59,11 +60,16 @@ class PageCache final : public Source
         while (i < used && offsets[i] != base)
             ++i;
         if (i == used) {
-            if (used == slots)
-                return source.read(pos, dst, count);
+            if (used == slots) {
+                // The IMG header and file directory are only scanned once.
+                // Recycle those pages before evicting any geometry or names.
+                i = offsets[0] == 0 ? 0 : offsets[1] == chunk ? 1 : slots - 4 + (replacement++ % 4);
+            }
             if (!source.read(base, bytes + i * chunk, std::min<uint32_t>(chunk, size() - base)))
                 return false;
-            offsets[used++] = base;
+            offsets[i] = base;
+            if (used < slots)
+                ++used;
         }
         memcpy(dst, bytes + i * chunk + (pos - base), count);
         return true;
@@ -87,12 +93,18 @@ class Garmin
     int cx = 0, cy = 0, unit = 1;
     double xScale = 1, yScale = 1, mapX = 0, mapY = 0;
     std::array<P, 512> points;
+    Roads *roads = nullptr;
+    int patternX = 0, patternY = 0;
+    enum class Style : uint8_t { Text, Street, Shield, Icon };
     struct Caption {
-        int x, y, w;
-        unsigned rank;
-        char text[34];
+        int16_t x, y, w, h; // centered bounding box in screen pixels
+        uint8_t rank;
+        Style style;
+        int16_t dx = 256, dy = 0;
+        const Symbol *poi = nullptr;
+        char text[44]{};
     };
-    Caption labels[32]{};
+    Caption labels[48]{};
     unsigned used = 0;
 
     uint32_t get(const Section &s, uint32_t offset, unsigned n)
@@ -183,50 +195,147 @@ class Garmin
         return {160 + int(std::round((x - mapX) * xScale)), 90 - int(std::round((y - mapY) * yScale))};
     }
 
-    void caption(P p, uint32_t id, unsigned rank)
+    bool readName(uint32_t id, char *text, size_t capacity)
     {
-        if (!id || id >= lbl.length / multiplier || p.x < 0 || p.x >= 320 || p.y < 8 || p.y >= 173)
-            return;
-        char text[34]{};
-        unsigned n = 0;
-        for (uint32_t i = id * multiplier; i < lbl.length && n < 33; ++i) {
-            auto ch = get(lbl, i, 1);
-            if (!ch)
+        if (!id || id >= lbl.length / multiplier)
+            return false;
+        size_t n = 0;
+        for (uint32_t i = id * multiplier; i < lbl.length && n+1 < capacity; ++i) {
+            const unsigned c = get(lbl, i, 1);
+            if (!c)
                 break;
-            if (ch >= 32 && ch < 127)
-                text[n++] = char(ch);
+            if (c >= 32 && c < 127)
+                text[n++] = char(c);
         }
-        if (n < 3)
-            return;
-        int w = width(text);
-        if (w > 146 || (rank < 4 && w > 104))
-            return;
-        const int x = std::clamp(p.x - w / 2, 4, 316 - w);
-        const int y = p.y - 6;
-        if ((x + w > 296 && y < 30) || (x < 74 && y > 141))
-            return;
+        text[n] = 0;
+        return n > 0;
+    }
+
+    bool place(const Caption &c)
+    {
+        const int x = c.x-c.w/2, y = c.y-c.h/2;
+        if (x < 2 || y < 2 || x+c.w > 318 || y+c.h > 179 ||
+            (x < 30 && y < 32) || (x < 75 && y+c.h > 156))
+            return false;
+        auto collision = [&](const Caption &l) {
+            return 2*std::abs(c.x-l.x) < c.w+l.w+5 && 2*std::abs(c.y-l.y) < c.h+l.h+5;
+        };
         for (unsigned i = 0; i < used; ++i) {
             const auto &l = labels[i];
-            if (!strcmp(text, l.text))
-                return;
-            if (x + w + 9 > l.x && x < l.x + l.w + 9 && std::abs(y - l.y) < 23 && rank <= l.rank)
-                return;
+            if (c.poi && l.poi) {
+                const int gap = c.poi == l.poi ? std::max(28, 84 - (view.zoom()-12)*12) :
+                                                std::max(15, 34 - (view.zoom()-12)*5);
+                if (std::abs(c.x-l.x) < gap && std::abs(c.y-l.y) < gap && c.rank <= l.rank)
+                    return false;
+            }
+            if (c.text[0] && l.style == c.style && !strcmp(l.text,c.text))
+                return false;
+            if (collision(l) && c.rank <= l.rank)
+                return false;
         }
-        for (unsigned i = 0; i < used;) {
-            const auto &l = labels[i];
-            if (x + w + 9 > l.x && x < l.x + l.w + 9 && std::abs(y - l.y) < 23)
+        for (unsigned i = 0; i < used;)
+            if (collision(labels[i]))
                 labels[i] = labels[--used];
             else
                 ++i;
-        }
         if (used == std::size(labels))
-            return;
-        auto &l = labels[used++];
-        l = {x, y, w, rank, {}};
-        memcpy(l.text, text, n);
+            return false;
+        labels[used++] = c;
+        return true;
     }
 
-    void polygon(int count, uint8_t color)
+    void caption(P p, uint32_t id, unsigned rank)
+    {
+        if (p.x < 0 || p.x >= 320 || p.y < 0 || p.y >= 181)
+            return;
+        Caption c{int16_t(p.x), int16_t(p.y), 0, 13, uint8_t(rank), Style::Text};
+        if (!readName(id, c.text, sizeof(c.text)))
+            return;
+        c.w = width(c.text);
+        if (c.w > 146 || !c.w)
+            return;
+        c.x = std::clamp(p.x, 3+c.w/2, 316-c.w/2);
+        if (rank == 10)
+            c.y += view.zoom() >= 16 ? 31 : -11;
+        if (!place(c) && rank >= 6) {
+            c.y += rank == 10 ? (view.zoom() >= 16 ? -56 : 46) : 24;
+            place(c);
+        }
+    }
+
+    void roadCaption(const Roads::Name &name, const Roads::Segment &s)
+    {
+        const int ref = routePrefix(name.text);
+        const int x = (s.x+s.u)/2, y = (s.y+s.v)/2;
+        if (ref) {
+            Caption c{int16_t(x),int16_t(y),0,15,8,Style::Shield};
+            memcpy(c.text, name.text, ref);
+            c.w = width(c.text) + 6;
+            for (int step : {0, 1, -1}) {
+                c.x = x + step*s.dx()/3;
+                c.y = y + step*s.dy()/3;
+                if (place(c))
+                    break;
+            }
+        }
+        if (view.zoom() < (name.major ? 13 : 15) || s.span() < 24*24)
+            return;
+        const char *text = name.text + ref;
+        while (*text == ' ')
+            ++text;
+        if (!strncmp(text,"Bulevar ",8))
+            text += 8;
+        if (!strncmp(text,"Ulica ",6))
+            text += 6;
+        if (!*text)
+            return;
+        Caption c{0,0,0,0,uint8_t(name.major ? 7 : 4),Style::Street};
+        for (size_t i = 0; text[i] && i+1 < sizeof(c.text); ++i)
+            c.text[i] = text[i] >= 'a' && text[i] <= 'z' ? text[i]-32 : text[i];
+        const float span = std::sqrt(float(s.span()));
+        int w = width(c.text);
+        // Keep the useful surname when the complete name will not fit the road.
+        while (w > 134 || w > span * 1.35f) {
+            const auto *space = strchr(c.text, ' ');
+            if (!space || !space[1])
+                return;
+            memmove(c.text, space + 1, strlen(space+1) + 1);
+            w = width(c.text);
+        }
+        if (w < 20)
+            return;
+        const float unit = (s.dx() < 0 || (!s.dx() && s.dy() > 0) ? -256.f : 256.f) / span;
+        c.dx = std::lround(s.dx()*unit);
+        c.dy = std::lround(s.dy()*unit);
+        c.w = (std::abs(c.dx)*w + std::abs(c.dy)*12)/256 + 3;
+        c.h = (std::abs(c.dy)*w + std::abs(c.dx)*12)/256 + 3;
+        for (int step : {0, 1, -1})
+            for (int offset : {-11,11}) {
+                c.x = x - c.dy*offset/256 + step*s.dx()/5;
+                c.y = y + c.dx*offset/256 + step*s.dy()/5;
+                if (place(c))
+                    return;
+            }
+    }
+
+    void drawLabels(C &out)
+    {
+        if (roads)
+            roads->forEach([&](const auto &name, const auto &s) { roadCaption(name,s); });
+        for (unsigned k = 0; k < used; ++k) {
+            const auto &l = labels[k];
+            switch (l.style) {
+            case Style::Shield: shield(out, l.x-l.w/2, l.y-7, l.text); break;
+            case Style::Street: roadText(out,l.x,l.y,l.dx,l.dy,l.text); break;
+            case Style::Icon: icon(out,{l.x,l.y},*l.poi); break;
+            case Style::Text:
+                label(out, l.x-l.w/2, l.y-6, l.text, l.rank == 5 ? C::Pointer : C::Ink, l.rank == 10 ? C::Paper : C::Land);
+                break;
+            }
+        }
+    }
+
+    void polygon(int count, unsigned type)
     {
         auto &out = *target;
         int ymin = 181, ymax = 0;
@@ -244,7 +353,7 @@ class Garmin
             std::sort(cuts, cuts + n);
             for (int i = 1; i < n; i += 2)
                 for (int x = std::max(0, cuts[i-1]); x < std::min(320, cuts[i]); ++x)
-                    out.put(x, y, color);
+                    out.put(x, y, surface(type, patternX+x, patternY+y));
         }
     }
 
@@ -335,8 +444,11 @@ class Garmin
                     bits.read(1);
             }
             if (layer == Layer::Areas) {
-                if (type == 0x3c || type == 0x50 || type == 0x17 || type == 0x0c)
-                    polygon(count, type == 0x3c ? C::Water : type == 0x50 ? C::Forest : type == 0x17 ? C::Park : C::Sand);
+                if (surface(type, 0, 0) != C::Land) {
+                    polygon(count, type);
+                    if (type == 0x3c && count && !(name & 0x800000))
+                        caption(points[count/2], name & 0x3fffff, 5);
+                }
                 continue;
             }
             const bool river = type == 0x1f || type == 0x18;
@@ -354,6 +466,10 @@ class Garmin
                     continue;
                 }
                 line(out, a, b, ink, radius);
+                if (roads && (road || (street && detail)) && !(name & 0x800000))
+                    roads->add(a,b,name & 0x3fffff,road,[&](char *dst, size_t length) {
+                        return readName(name & 0x3fffff, dst, length);
+                    });
                 const int span = std::abs(a.x - b.x) + std::abs(a.y - b.y);
                 const P mid{(a.x + b.x)/2, (a.y + b.y)/2};
                 if (span > longest && mid.x > 25 && mid.x < 295 && mid.y > 24 && mid.y < 169) {
@@ -361,17 +477,13 @@ class Garmin
                     longest = span;
                 }
             }
-            if ((name & 0x800000) == 0 && longest > (road || river ? 18 : 58) &&
-                (river || (road && view.zoom() >= 13) || (detail && type == 6))) {
-                anchor.y -= 9;
-                caption(anchor, name & 0x3fffff, river ? 5 : road ? 3 : 1);
-            }
+            if (river && !(name & 0x800000) && longest > 18)
+                caption({anchor.x,anchor.y-9}, name & 0x3fffff, 5);
         }
     }
 
     void places(unsigned pos, unsigned end)
     {
-        auto &out = *target;
         while (good && pos + 8 <= end) {
             const auto type = get(rgn, pos, 1), name = get(rgn, pos + 1, 3);
             const P pt = project(cx + int16_t(get(rgn, pos + 4, 2)) * unit, cy + int16_t(get(rgn, pos + 6, 2)) * unit);
@@ -382,12 +494,10 @@ class Garmin
             if (type <= 0x11 && !(name & 0x400000)) {
                 if (type == 3 || view.zoom() >= 12)
                     caption({pt.x, pt.y - 12}, name & 0x3fffff, type == 3 ? 10 : 4);
-            } else if (view.zoom() >= 15) {
-                const char *symbol = type == 0x30 ? "+" : type == 0x2e ? "H" : sub == 11 ? "P" : "F";
-                const auto bg = type == 0x30 ? C::Highway : type == 0x2e ? C::Forest : C::Pin;
-                for (int j = -6; j <= 6; ++j)
-                    line(out, {pt.x-6, pt.y+j}, {pt.x+6, pt.y+j}, bg);
-                label(out, pt.x - width(symbol)/2, pt.y - 5, symbol, C::Paper, bg);
+            } else if (const auto *poi = symbol((type << 8) | sub); poi && view.zoom() >= poi->zoom) {
+                Caption c{int16_t(pt.x), int16_t(pt.y), 13, 13, poi->priority, Style::Icon};
+                c.poi = poi;
+                place(c);
             }
         }
     }
@@ -453,9 +563,14 @@ class Garmin
         return true;
     }
 
-    bool render(C &out)
+    bool render(C &out, Roads *index)
     {
         target = &out;
+        roads = index;
+        if (roads)
+            roads->clear();
+        patternX = view.left();
+        patternY = view.top();
         if (!directory())
             return false;
         constexpr double units = 16777216.0;
@@ -479,10 +594,7 @@ class Garmin
                 memset(out.packed, 0x22, sizeof(out.packed));
                 for (auto layer : {Layer::Areas, Layer::Terrain, Layer::Casing, Layer::Streets, Layer::Arteries, Layer::Places})
                     paint(dir, stride, count, layer);
-                for (unsigned k = 0; k < used; ++k) {
-                    const auto &l = labels[k];
-                    label(out, l.x, l.y, l.text, l.rank == 5 ? C::Pointer : C::Ink, l.rank == 10 ? C::Paper : C::Land);
-                }
+                drawLabels(out);
                 return good;
             }
             dir += stride * count;
@@ -491,10 +603,10 @@ class Garmin
     }
 };
 
-inline bool renderImg(Source &file, C &out, const geo::View &view)
+inline bool renderImg(Source &file, C &out, const geo::View &view, Roads *roads)
 {
     PageCache cached(file);
     std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(cached, view));
-    return reader && reader->render(out);
+    return reader && reader->render(out, roads);
 }
 } // namespace flipctl::carto

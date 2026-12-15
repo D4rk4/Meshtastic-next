@@ -2558,6 +2558,16 @@ bool GPS::lookForLocation()
         p.sats_in_view = reader.satellites.value();
     }
 
+#ifdef M9_SLINT
+    // GGA and RMC may arrive in different reads. Zero degrees is valid north.
+    p.has_ground_track = reader.course.isValid() && reader.course.age() < GPS_SOL_EXPIRY_MS &&
+                         reader.course.value() < 36000;
+    p.has_ground_speed = reader.speed.isValid() && reader.speed.age() < GPS_SOL_EXPIRY_MS;
+    if (p.has_ground_track)
+        p.ground_track = reader.course.value() * 1000U;
+    if (p.has_ground_speed)
+        p.ground_speed = reader.speed.kmph();
+#else
     if (reader.course.isUpdated() && reader.course.isValid()) {
         if (reader.course.value() < 36000) { // sanity check
             p.ground_track =
@@ -2570,6 +2580,7 @@ bool GPS::lookForLocation()
     if (reader.speed.isUpdated() && reader.speed.isValid()) {
         p.ground_speed = reader.speed.kmph();
     }
+#endif
 
     return true;
 }
