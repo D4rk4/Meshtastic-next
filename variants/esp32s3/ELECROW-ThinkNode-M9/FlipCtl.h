@@ -18,13 +18,6 @@ enum class Action {
     Home,
     Chat,
     Map,
-    PanUp,
-    PanDown,
-    PanLeft,
-    PanRight,
-    ZoomIn,
-    ZoomOut,
-    Center,
     MapOptions,
     Brightness,
     Timeout,
@@ -58,6 +51,7 @@ struct Status {
     bool locked;
     bool restored;
     bool charging = false;
+    bool localFix = false;
 };
 
 struct Mesh {
@@ -74,7 +68,7 @@ struct Mesh {
     Editor editor;
     virtual bool send(uint32_t id, const std::string &text) = 0;
     virtual const char *mapTitle() const { return "> Map"; }
-    virtual const geo::View *mapView() const = 0;
+    virtual geo::View &mapView() = 0;
     virtual bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) = 0;
     virtual bool unlock(const std::string &) { return false; }
     virtual bool pairing() const { return false; }

@@ -38,6 +38,22 @@ struct CardFile : carto::Source {
 };
 }
 
+// Bind cached pages to the open file, never to its path. Release the
+// handle and PSRAM together on map exit, style change, sleep or I/O error.
+struct TileMap::Archive {
+    CardFile file;
+    carto::PageCache pages{file};
+};
+
+TileMap::TileMap() = default;
+TileMap::~TileMap() = default;
+
+void TileMap::release()
+{
+    archive.reset();
+    dirty = true;
+}
+
 bool TileMap::focus(const NodeStore::Records &nodes, uint32_t id)
 {
     if (!mapSelected)

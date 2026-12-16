@@ -1,7 +1,7 @@
 // Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
 #include "../../FlipCtl.cpp"
 #include "../Garmin.h"
-#include "fleet-demo.h"
+#include "zeta-route.h"
 #include <cassert>
 #include <fstream>
 #include <chrono>
@@ -26,10 +26,14 @@ struct FileSource final : carto::Source {
 
 struct TestMesh final : Mesh {
     FileSource *file = nullptr;
+    std::unique_ptr<carto::PageCache> cache;
+    unsigned totalReads = 0, totalBytes = 0;
     geo::View camera;
     bool mapDirty = true, virpazar = false;
     unsigned mapDraws = 0;
-    const geo::View *mapView() const override { return file ? &camera : nullptr; }
+    geo::View &mapView() override { return camera; }
+    bool localFix = true;
+    uint32_t clock = 1700000000;
     Panel current = Panel::Home;
     uint32_t peer = 0;
     bool locked = false;
@@ -60,8 +64,8 @@ struct TestMesh final : Mesh {
     }
     Status status() const override
     {
-        return {"EU_868", "LongFast", "CLIENT", "83%", "Podgorica M9", 10, 1700000000, 2, 70, 60, camera.zoom(),
-                true, true, true, false, true};
+        return {"EU_868", "LongFast", "CLIENT", "83%", "Podgorica M9", 10, clock, 2, 70, 60, camera.zoom(),
+                true, true, true, false, true, false, localFix};
     }
     Panel panel() const override { return current; }
     const NodeStore::Records &nodes() const override { return peers; }
@@ -85,8 +89,12 @@ struct TestMesh final : Mesh {
         ++mapDraws;
         file->reads = file->bytes = 0;
         const auto start = std::chrono::steady_clock::now();
-        assert(carto::renderImg(*file, pixels, camera, roads));
+        if (!cache)
+            cache = std::make_unique<carto::PageCache>(*file);
+        assert(carto::renderCached(*cache, pixels, camera, roads));
         assert(file->reads <= 40);
+        totalReads += file->reads;
+        totalBytes += file->bytes;
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         printf("IMG Z%d: %u reads, %u bytes, %lld us (host)\n", camera.zoom(), file->reads, file->bytes, (long long)us.count());
         carto::legend(pixels, camera);
@@ -96,19 +104,19 @@ struct TestMesh final : Mesh {
     bool redacted() const override { return locked; }
     bool act(Action action, uint32_t id) override
     {
-        if (action == Action::ZoomIn || action == Action::ZoomOut) {
-            mapDirty = true;
-            camera.setZoom(camera.zoom() + (action == Action::ZoomIn ? 1 : -1));
-            return true;
-        }
         if (action == Action::Chat) {
             current = Panel::Chat;
             peer = id;
-        } else if (action == Action::Map)
+        } else if (action == Action::Map) {
+            if (const auto it = peers.find(id ? id : status().own); it != peers.end() && geo::Atlas::located(it->second)) {
+                const auto &p = it->second.position;
+                camera.focus(geo::project(p.latitude, p.longitude));
+            }
             current = Panel::Map;
-        else if (action == Action::Home)
+        } else if (action == Action::Home) {
+            cache.reset();
             current = Panel::Home;
-        else
+        } else
             return false;
         return true;
     }
@@ -128,6 +136,12 @@ int main(int argc, char **argv)
                 frame.expand(j, pixels.data() + 320 * j + x, x, w);
             bytes += w * h * 2;
         });
+        // A simulated tile layer is solid blue under the dynamic markers.
+        if (!mesh.file && mesh.panel() == Panel::Map && frame.map) {
+            for (int y = 0; y < 181; ++y)
+                for (int x = 0; x < 320; ++x)
+                    assert(frame.map->pixel(x,y) == MapPixels::palette[MapPixels::Lake]);
+        }
         // The partial transfers must reproduce a full LCD refresh byte for byte.
         for (unsigned y = 0; y < 240; ++y) {
             uint16_t full[320];
@@ -259,8 +273,7 @@ int main(int argc, char **argv)
     step('t');
     assert(mesh.panel() == Panel::Map);
     for (int y = 0; y < 240; ++y)
-        for (int x = 0; x < 320; ++x)
-            assert((pixels[y * 320 + x] == MapPixels::palette[MapPixels::Lake]) == (y >= 36 && y < 217));
+        assert((pixels[y * 320] == MapPixels::palette[MapPixels::Lake]) == (y >= 36 && y < 217));
     step('t');
     assert(mesh.panel() == Panel::Home);
     step('d');
@@ -332,6 +345,8 @@ int main(int argc, char **argv)
             place(13, 424437700, 192499000);
             place(14, 424400500, 192694000);
         }
+        // The original fleet replay deliberately keeps a fixed overview.
+        assert(!mesh.camera.following());
         mesh.camera.setZoom(14);
         mesh.mapDirty = true;
         const char *names[] = {"M9", "ECHO", "NOVA"};
@@ -361,5 +376,77 @@ int main(int argc, char **argv)
         assert(mesh.mapDraws == draws + 1);
         printf("Fleet: 180 frames, 1 background, %llu average SPI pixel bytes after first frame\n",
                (unsigned long long)(bytes / 179));
+
+        // A pending follow request must not jump to the center of the IMG.
+        const auto manual = mesh.camera.origin();
+        mesh.localFix = false;
+        step('c');
+        assert(mesh.camera.following() && mesh.camera.origin().x == manual.x);
+        mesh.localFix = true;
+        step();
+        const auto &self = mesh.peers.at(10).position;
+        const auto position = geo::project(self.latitude, self.longitude);
+        assert(mesh.camera.pixel(position).x == 160 && mesh.camera.pixel(position).y == 90);
+        const auto stationary = mesh.mapDraws;
+        step();
+        assert(mesh.mapDraws == stationary);
+        step(Enter);
+        step(Up);
+        assert(mesh.camera.following() && mesh.camera.zoom() == 15);
+        step(Enter);
+        step(Down);
+        assert(!mesh.camera.following());
+        const auto panned = mesh.camera.origin();
+        step('t');
+        step('t');
+        assert(!mesh.camera.following() && mesh.camera.origin().y == panned.y);
+        step('C');
+        assert(mesh.camera.following() && mesh.camera.pixel(position).y == 90);
+
+        if (mesh.virpazar) {
+            step(HOME_KEY);
+            mesh.peers.clear();
+            mesh.camera.setZoom(14);
+            const demo::ZetaRoute route;
+            const auto renderStart = mesh.mapDraws;
+            mesh.totalReads = mesh.totalBytes = 0;
+            uint64_t pixelBytes = 0;
+            unsigned frozenDraws = 0;
+            geo::Point frozen{};
+            constexpr int pan = 108, resume = 134;
+            for (int i = 0; i < route.frames; ++i) {
+                const auto fix = route.fix(i);
+                mesh.clock = 1700000000 + 2*i;
+                now += 1950; // the regular key step below advances another 50 ms
+                place(10, fix.latitude_i, fix.longitude_i);
+                mesh.peers.at(10).motion.observe(fix, now, true);
+                const uint32_t key = i == 0 ? MAP_KEY : i == pan ? Right : i == resume ? 'C' : 0;
+                pixelBytes += step(key);
+                const auto at = mesh.camera.pixel(geo::project(fix.latitude_i, fix.longitude_i));
+                if (i == pan) {
+                    frozen = mesh.camera.origin();
+                    frozenDraws = mesh.mapDraws;
+                    assert(at.x < 160);
+                }
+                if (i >= pan && i < resume) {
+                    assert(!mesh.camera.following());
+                    assert(frozen.x == mesh.camera.origin().x && frozen.y == mesh.camera.origin().y);
+                    assert(frozenDraws == mesh.mapDraws);
+                } else {
+                    assert(mesh.camera.following());
+                    assert(at.x == 160 && at.y == 90);
+                    assert(pixels[126*320 + 160] == 0); // black M9 marker center
+                }
+                char name[32];
+                std::snprintf(name, sizeof(name), "follow-%03d", i);
+                save(name);
+            }
+            assert(mesh.totalBytes <= 65536 && mesh.mapDraws - renderStart <= route.frames - (resume - pan) + 1);
+            printf("Follow GPS: %.0f m, %d fixes, %u redraws, %u reads (%u bytes), %llu LCD bytes\n",
+                   route.distance.back(), route.frames, mesh.mapDraws - renderStart, mesh.totalReads, mesh.totalBytes,
+                   (unsigned long long)pixelBytes);
+        }
+        mesh.cache.reset();
+        mesh.file = nullptr;
     }
 }

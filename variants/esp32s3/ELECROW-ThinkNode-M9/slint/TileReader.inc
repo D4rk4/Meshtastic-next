@@ -114,6 +114,7 @@ struct Tile {
 
 void TileMap::nextStyle()
 {
+    release();
     concurrency::LockGuard guard(spiLock);
     std::string first, next;
     File folder = SD.open("/map");
@@ -143,14 +144,17 @@ bool TileMap::draw(MapPixels &image, bool reset, carto::Roads *roads)
         roads->clear();
     memset(image.packed, 0x22, sizeof(image.packed));
     if (vectorMap) {
-        CardFile file;
-        if (!carto::renderImg(file, image, view, roads))
+        if (!archive)
+            archive.reset(new (std::nothrow) Archive);
+        if (!archive || !carto::renderCached(archive->pages, image, view, roads)) {
+            archive.reset();
             carto::label(image, 54, 80, "IMG unavailable or unsupported", MapPixels::Ink, MapPixels::Paper);
+        }
     } else {
         const int n = 1 << view.zoom();
         const int top = view.top(), left = view.left();
         const std::string base = style.empty() ? "/map" : "/map/" + style;
-        const std::string archive = base + "/" + (style.empty() ? "map" : style) + ".pmtiles";
+        const std::string pmtiles = base + "/" + (style.empty() ? "map" : style) + ".pmtiles";
         Bytes data;
         for (int y = top / 256; y < n && y * 256 < top + 181; ++y) {
             for (int x = (left < 0 ? -1 : left / 256); x * 256 < left + 320; ++x) {
@@ -164,7 +168,7 @@ bool TileMap::draw(MapPixels &image, bool reset, carto::Roads *roads)
                         if (!readBlock(file, {0, file.size()}, data))
                             continue;
                     } else {
-                        file = SD.open(archive.c_str());
+                        file = SD.open(pmtiles.c_str());
                         if (!file || !archiveTile(file, tiles::tileId(view.zoom(), wrapped, y), data))
                             continue;
                     }

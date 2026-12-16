@@ -3,12 +3,58 @@ slint::Display display;
 geo::Atlas atlas;
 uint32_t mapNode = 0;
 
+bool trackSelf(geo::View &view, const Status &s)
+{
+    if (!view.following() || !s.gps || !s.localFix)
+        return false;
+    const auto *node = find(s.own);
+    if (!node || !geo::Atlas::located(*node))
+        return false;
+    view.fix(geo::project(node->position.latitude, node->position.longitude));
+    return true;
+}
+
+void resumeFollow(geo::View &view)
+{
+    view.follow();
+    notify(trackSelf(view, mesh.status()) ? "C  /  Follow GPS" : "Waiting for GPS fix");
+}
+
+void moveMap(geo::View &view, bool &zoomKeys, uint32_t code)
+{
+    const bool tracking = view.following();
+    switch (code) {
+    case Enter:
+        zoomKeys = !zoomKeys;
+        break;
+    case Left:
+    case Right:
+        view.pan(code == Left ? -32 : 32, 0);
+        break;
+    case Up:
+    case Down:
+        if (zoomKeys)
+            view.setZoom(view.zoom() + (code == Up ? 1 : -1));
+        else
+            view.pan(0, code == Up ? -32 : 32);
+        break;
+    case '+':
+    case '=':
+    case '-':
+        view.setZoom(view.zoom() + (code == '-' ? -1 : 1));
+        break;
+    }
+    if (tracking && !view.following())
+        notify("Manual pan  /  C to follow");
+}
+
 void enterAtlas(uint32_t id)
 {
     if (!display.available())
         return notify("Slint unavailable");
     const auto status = mesh.status();
-    if (cursor.page == Page::Map) {
+    const bool fromMap = cursor.page == Page::Map;
+    if (fromMap) {
         if (!mesh.act(Action::Home))
             return notify("Cannot leave tiles");
         cursor.page = Page::Atlas;
@@ -17,8 +63,16 @@ void enterAtlas(uint32_t id)
     }
     atlas = {};
     atlas.view.setZoom(status.zoom > 0 ? status.zoom : 13);
-    if (!(id && atlas.focus(find(id))) && !atlas.focus(find(status.own)))
+    if (id && id != status.own && atlas.focus(find(id)))
+        return;
+    if (fromMap && !mesh.mapView().following() && mesh.mapView().ready()) {
+        atlas.view.focus(mesh.mapView().origin());
+        atlas.target = status.own;
+        return;
+    }
+    if (!atlas.focus(find(status.own)))
         atlas.next(mesh.nodes(), status.own);
+    atlas.view.follow();
 }
 
 void atlasKey(Key key)
@@ -31,6 +85,14 @@ void atlasKey(Key key)
     case MAP_KEY:
         mapNode = atlas.target == own ? 0 : atlas.target;
         if (mesh.act(Action::Map, mapNode)) {
+            auto &camera = mesh.mapView();
+            camera.setZoom(view.zoom());
+            if (view.following()) {
+                camera.follow();
+                mapNode = 0;
+            } else if (view.ready()) {
+                camera.focus(view.origin());
+            }
             cursor.page = Page::Map;
             zoom = false;
         } else {
@@ -52,28 +114,11 @@ void atlasKey(Key key)
         break;
     case 'c':
     case 'C':
-        if (!atlas.focus(find(own)))
-            notify("No local position");
+        atlas.target = own;
+        resumeFollow(view);
         break;
-    case Enter:
-        atlas.zoomKeys = !atlas.zoomKeys;
-        break;
-    case Left:
-    case Right:
-        view.pan(key.code == Left ? -32 : 32, 0);
-        break;
-    case Up:
-    case Down:
-        if (atlas.zoomKeys)
-            view.setZoom(view.zoom() + (key.code == Up ? 1 : -1));
-        else
-            view.pan(0, key.code == Up ? -32 : 32);
-        break;
-    case '+':
-    case '=':
-    case '-':
-        view.setZoom(view.zoom() + (key.code == '-' ? -1 : 1));
-        break;
+    default:
+        moveMap(view, atlas.zoomKeys, key.code);
     }
 }
 
@@ -147,15 +192,19 @@ bool renderSlint()
     f.buttons[0] = "Esc Back";
     if (page == Page::Map) {
         f.mode = slint::Tiles;
+        const bool following = mesh.mapView().following();
         const auto *node = find(mapNode ? mapNode : s.own);
+        const auto *local = find(s.own);
+        const bool fixed = s.gps && s.localFix && local && geo::Atlas::located(*local);
+        f.buttons[0] = !following ? "C Follow" : fixed ? "Follow GPS" : "GPS wait";
         const bool moving = node && node->motion.moving(ticks(), node->id == s.own);
         const bool stopped = node && node->motion.stopped && node->motion.fresh(ticks(), node->id == s.own);
         auto heading = node && (mapNode || moving || stopped)
                                  ? format("> %s  Z%d / %s", node->id == s.own ? "M9" : shortName(*node).c_str(),
-                                          s.zoom, zoom ? "Zoom" : "Pan")
+                                          s.zoom, zoom ? "Zoom" : following ? "Follow" : "Pan")
                                  : std::string(mesh.mapTitle());
-        if (moving && node->id == s.own && display.roadIndex() && mesh.mapView()) {
-            const auto &view = *mesh.mapView();
+        if (moving && node->id == s.own && display.roadIndex()) {
+            const auto &view = mesh.mapView();
             const auto p = view.pixel(geo::project(node->position.latitude, node->position.longitude));
             if (const char *road = display.roadIndex()->nearest(p, node->motion.course, view.metersPerPixel())) {
                 static constexpr const char *directions[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
@@ -167,7 +216,7 @@ bool renderSlint()
                                           int(node->motion.course), unsigned(node->motion.speed))
                            : stopped ? std::string("Stopped")
                            : mapNode && node ? age(s.now, node->lastHeard)
-                                             : format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan");
+                                             : format("Z%d / %s", s.zoom, zoom ? "Zoom" : following ? "Follow" : "Pan");
         f.extra = extra.c_str();
         f.buttons[1] = "N Fleet";
         f.buttons[2] = "T Nodes";
@@ -176,8 +225,16 @@ bool renderSlint()
     }
     f.mode = slint::Atlas;
     f.heading = "> Map / Nodes";
-    if (!atlas.view.ready() && !atlas.focus(find(s.own)))
-        atlas.next(mesh.nodes(), s.own);
+    if (trackSelf(atlas.view, s)) {
+        atlas.target = s.own;
+        f.buttons[0] = "Follow GPS";
+    } else if (atlas.view.following()) {
+        if (!atlas.view.ready() && atlas.next(mesh.nodes(), s.own))
+            atlas.view.follow();
+        f.buttons[0] = "GPS wait";
+    } else {
+        f.buttons[0] = "C Follow";
+    }
     const auto *peer = find(atlas.target);
     if (!peer || !geo::Atlas::located(*peer)) {
         atlas.target = 0;
@@ -186,7 +243,7 @@ bool renderSlint()
     const unsigned visible = atlas.markers(mesh.nodes(), s.own, f);
     f.gridX = atlas.view.gridX();
     f.gridY = atlas.view.gridY();
-    const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? "Zoom" : "Pan", f.count, visible);
+    const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? "Zoom" : atlas.view.following() ? "Follow" : "Pan", f.count, visible);
     f.extra = extra.c_str();
     const double m = atlas.view.metersPerPixel() * 32;
     const auto scale = m >= 1000 ? format("%.1f km", m / 1000) : format("%.0f m", m);

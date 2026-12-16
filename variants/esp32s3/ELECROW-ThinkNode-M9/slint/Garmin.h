@@ -18,15 +18,16 @@ struct Source {
     virtual bool read(uint32_t offset, uint8_t *dst, size_t count) = 0;
 };
 
-// Six drawing layers revisit the same subdivisions. Keep 64 KiB of visited
-// pages per render. Rotate the last four slots on dense maps to retain hot
-// label pages. Allocation failure falls back to the reader's small pages.
+// Six drawing layers and successive GPS fixes revisit the same subdivisions.
+// Reuse up to 64 KiB while the file is open. If PSRAM is depleted, fall back
+// to the renderer’s small read buffers.
 class PageCache final : public Source
 {
     static constexpr unsigned slots = 32, chunk = 2048;
     Source &source;
     uint32_t offsets[slots]{};
-    unsigned used = 0, replacement = 0;
+    unsigned used = 0;
+    uint32_t accessed[slots]{}, clock = 0;
     uint8_t *bytes;
 
   public:
@@ -61,9 +62,8 @@ class PageCache final : public Source
             ++i;
         if (i == used) {
             if (used == slots) {
-                // The IMG header and file directory are only scanned once.
-                // Recycle those pages before evicting any geometry or names.
-                i = offsets[0] == 0 ? 0 : offsets[1] == chunk ? 1 : slots - 4 + (replacement++ % 4);
+                // Evict the least recently used page as the camera travels.
+                i = std::min_element(accessed, accessed + slots) - accessed;
             }
             if (!source.read(base, bytes + i * chunk, std::min<uint32_t>(chunk, size() - base)))
                 return false;
@@ -71,6 +71,7 @@ class PageCache final : public Source
             if (used < slots)
                 ++used;
         }
+        accessed[i] = ++clock;
         memcpy(dst, bytes + i * chunk + (pos - base), count);
         return true;
     }
@@ -82,7 +83,7 @@ class Garmin
     C *target = nullptr;
     const geo::View &view;
     struct Section { uint32_t start = 0, length = 0; };
-    Section tre, rgn, lbl;
+    Section tre, rgn, lbl, poiNames;
     unsigned multiplier = 1;
     struct Cache {
         uint8_t bytes[1024];
@@ -183,6 +184,12 @@ class Garmin
             s.length = size;
             return true;
         };
+        // The classic mkgmap LBL header points to POI properties at 0x57.
+        if (lbl.length >= 96 && get(lbl, 0, 2) >= 96 && !get(lbl, 95, 1)) {
+            const auto offset = get(lbl, 87, 4), length = get(lbl, 91, 4);
+            if (offset <= lbl.length && length <= lbl.length - offset)
+                poiNames = {lbl.start + offset, length};
+        }
         const auto shift = get(lbl, 29, 1);
         if (shift > 8)
             return false;
@@ -216,6 +223,9 @@ class Garmin
         const int x = c.x-c.w/2, y = c.y-c.h/2;
         if (x < 2 || y < 2 || x+c.w > 318 || y+c.h > 179 ||
             (x < 30 && y < 32) || (x < 75 && y+c.h > 156))
+            return false;
+        // Leave the tracked position visible. Labels can try a different anchor.
+        if (view.following() && c.style != Style::Icon && x < 173 && x+c.w > 147 && y < 103 && y+c.h > 77)
             return false;
         auto collision = [&](const Caption &l) {
             return 2*std::abs(c.x-l.x) < c.w+l.w+5 && 2*std::abs(c.y-l.y) < c.h+l.h+5;
@@ -498,6 +508,17 @@ class Garmin
                 Caption c{int16_t(pt.x), int16_t(pt.y), 13, 13, poi->priority, Style::Icon};
                 c.poi = poi;
                 place(c);
+                if (poi->code == 0x2f08) {
+                    // A nearby icon (e.g. drinking water) may win the icon slot.
+                    // Keep the station name independently above the tracks.
+                    uint32_t id = name & 0x3fffff;
+                    if (name & 0x400000) {
+                        if (id + 3 > poiNames.length)
+                            continue;
+                        id = get(poiNames, id, 3) & 0x3fffff;
+                    }
+                    caption({pt.x, pt.y - 23}, id, 9);
+                }
             }
         }
     }
@@ -603,10 +624,15 @@ class Garmin
     }
 };
 
+inline bool renderCached(PageCache &pages, C &out, const geo::View &view, Roads *roads)
+{
+    std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(pages, view));
+    return reader && reader->render(out, roads);
+}
+
 inline bool renderImg(Source &file, C &out, const geo::View &view, Roads *roads)
 {
-    PageCache cached(file);
-    std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(cached, view));
-    return reader && reader->render(out, roads);
+    PageCache pages(file);
+    return renderCached(pages, out, view, roads);
 }
 } // namespace flipctl::carto

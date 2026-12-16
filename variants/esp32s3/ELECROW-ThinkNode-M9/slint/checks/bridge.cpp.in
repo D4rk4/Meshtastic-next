@@ -33,13 +33,14 @@ struct Status {
     int zoom = 13;
     const char *region = "EU_868", *battery = "83%";
     bool tx = true, charging = false;
-    bool gps = true, restored = true, locked = false;
+    bool gps = true, restored = true, locked = false, localFix = true;
     const char *role = "Client", *name = "M9", *preset = "LongFast";
 };
 struct Mesh {
     std::map<uint32_t, NodeRecord> data;
     Status state;
-    const geo::View *mapView() const { return nullptr; }
+    geo::View camera;
+    geo::View &mapView() { return camera; }
     const char *mapTitle() const { return "> Map"; }
     bool allow = true;
     auto &nodes() { return data; }
@@ -127,7 +128,20 @@ int main()
     assert(s.atlas.target == 1);
     s.atlasKey({Enter});
     s.atlasKey({Up});
-    assert(s.atlas.view.zoom() == 14);
+    assert(s.atlas.view.zoom() == 14 && s.atlas.view.following());
+    auto &fix = s.mesh.data.at(1).position;
+    fix.longitude += 200000;
+    assert(s.renderSlint() && s.atlas.view.pixel(geo::project(0, fix.longitude)).x == 160);
+    s.atlasKey({Left});
+    assert(!s.atlas.view.following());
+    const auto manual = s.atlas.view.origin();
+    fix.longitude += 200000;
+    assert(s.renderSlint() && s.atlas.view.origin().x == manual.x);
+    s.mesh.state.localFix = false;
+    s.atlasKey({'c'});
+    assert(s.renderSlint() && s.atlas.view.following() && s.atlas.view.origin().x == manual.x);
+    s.mesh.state.localFix = true;
+    assert(s.renderSlint() && s.atlas.view.pixel(geo::project(0, fix.longitude)).x == 160);
     s.atlasKey({'-'});
     assert(s.atlas.view.zoom() == 13);
     // Losing storage must not eject the user from the offline position map.
@@ -136,8 +150,8 @@ int main()
     assert(s.cursor.page == Page::Atlas);
     s.mesh.allow = true;
     s.atlasKey({'T'});
-    assert(s.renderSlint() && mode == slint::Tiles && !s.mapNode);
+    assert(s.renderSlint() && mode == slint::Tiles && !s.mapNode && s.mesh.camera.following());
     assert(s.display.data()->bits[239][39] == 128);
     s.enterAtlas(4);
-    assert(s.renderSlint() && s.atlas.target == 4);
+    assert(s.renderSlint() && s.atlas.target == 4 && !s.atlas.view.following());
 }

@@ -33,4 +33,29 @@ int main()
     assert(v.metersPerPixel() > 0 && v.gridX() >= 0 && v.gridY() < 32);
     v.setZoom(-1);
     assert(v.zoom() == 1);
+
+    // Ignore subpixel noise while accumulating movement from the last drawn fix.
+    View follow;
+    const auto start = project(422462724, 190906057);
+    follow.follow();
+    follow.fix(start);
+    assert(follow.following() && follow.takeChange());
+    follow.fix(start);
+    assert(!follow.takeChange());
+    const double px = 1.0 / (256U << follow.zoom());
+    follow.fix({start.x + .4 * px, start.y});
+    assert(!follow.takeChange());
+    follow.fix({start.x + .8 * px, start.y});
+    assert(follow.takeChange());
+    follow.setZoom(15);
+    assert(follow.following() && follow.takeChange());
+    follow.pan(32, 0);
+    assert(!follow.following() && follow.takeChange());
+    follow.fix(start);
+    assert(!follow.takeChange());
+    follow.follow();
+    follow.fix(start);
+    assert(follow.pixel(start).x == 160 && follow.pixel(start).y == 90);
+    follow.focus(peer);
+    assert(!follow.following());
 }

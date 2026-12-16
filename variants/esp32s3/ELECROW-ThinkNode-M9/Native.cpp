@@ -5,6 +5,7 @@
 #include "DisplayFormatters.h"
 #include "MessageStore.h"
 #include "PowerStatus.h"
+#include "GPSStatus.h"
 #include "BluetoothStatus.h"
 #include "PowerFSM.h"
 #include "main.h"
@@ -197,6 +198,7 @@ class Native final : public Mesh, public concurrency::OSThread
         digitalWrite(KB_LED, !sleeping && (uiconfig.keyboard_backlight == 1 ||
                                          (uiconfig.keyboard_backlight == 2 && elapsed(lastKey) < 3000)));
         if (sleeping && lit) {
+            map.release();
             lcd.brightness(0);
             lit = authenticated = false;
             meshtastic_security::lockScreen();
@@ -261,7 +263,8 @@ class Native final : public Mesh, public concurrency::OSThread
                 uiconfig.screen_timeout, map.view.zoom(), config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED,
                 uiconfig.alert_enabled, config.lora.tx_enabled,
                 uiconfig.settings_lock && (!authenticated || elapsed(unlockedAt) > 120000), true,
-                powerStatus && powerStatus->getIsCharging()};
+                powerStatus && powerStatus->getIsCharging(),
+                !config.position.fixed_position && gpsStatus && gpsStatus->getHasLock()};
     }
 
     bool pairing() const override
@@ -313,7 +316,7 @@ class Native final : public Mesh, public concurrency::OSThread
         return transmit(id, reinterpret_cast<const uint8_t *>(text.data()), text.size());
     }
     const char *mapTitle() const override { return map.title(); }
-    const geo::View *mapView() const override { return &map.view; }
+    geo::View &mapView() override { return map.view; }
     bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) override { return map.draw(pixels, reset, roads); }
     bool act(Action action, uint32_t id) override;
     std::string info(Action action) const override;
@@ -338,6 +341,7 @@ bool Native::act(Action action, uint32_t id)
         return false;
     switch (action) {
     case Action::Home:
+        map.release();
         current = Panel::Home;
         return true;
     case Action::Chat:
@@ -352,13 +356,6 @@ bool Native::act(Action action, uint32_t id)
             return false;
         current = Panel::Map;
         return true;
-    case Action::PanUp: map.pan(0, -32); return true;
-    case Action::PanDown: map.pan(0, 32); return true;
-    case Action::PanLeft: map.pan(-32, 0); return true;
-    case Action::PanRight: map.pan(32, 0); return true;
-    case Action::ZoomIn: map.zoom(1); return true;
-    case Action::ZoomOut: map.zoom(-1); return true;
-    case Action::Center: return map.focus(peers, nodeDB->getNodeNum());
     case Action::MapOptions: map.nextStyle(); return true;
     default: break;
     }

@@ -33,6 +33,8 @@ class View
     Point center{0.5, 0.5};
     int level = 13;
     bool centered = false;
+    bool tracking = false;
+    bool changed = true;
 
     double world() const { return double(256U << level); }
 
@@ -41,15 +43,49 @@ class View
     int zoom() const { return level; }
     int left() const { return int(std::lround(center.x * world())) - width / 2; }
     int top() const { return int(std::lround(center.y * world())) - height / 2; }
-    void setZoom(int z) { level = std::clamp(z, 1, 19); }
+    void setZoom(int z)
+    {
+        const int next = std::clamp(z, 1, 19);
+        changed |= next != level;
+        level = next;
+    }
+    bool takeChange()
+    {
+        const bool redraw = changed;
+        changed = false;
+        return redraw;
+    }
+    bool following() const { return tracking; }
+    void follow()
+    {
+        changed |= !tracking;
+        tracking = true;
+    }
+    void fix(Point p)
+    {
+        if (!tracking)
+            return;
+        // Keep subpixel movement relative to the last rendered center. A long
+        // sequence of tiny fixes must eventually move the map by a full pixel.
+        const Pixel at = pixel(p);
+        if (centered && at.x == width / 2 && at.y == height / 2)
+            return;
+        center = p;
+        centered = changed = true;
+    }
     bool ready() const { return centered; }
     void focus(Point p)
     {
         center = p;
-        centered = true;
+        centered = changed = true;
+        tracking = false;
     }
     void pan(int dx, int dy)
     {
+        if (!dx && !dy)
+            return;
+        tracking = false;
+        centered = changed = true;
         center.x += dx / world();
         center.x -= std::floor(center.x);
         center.y = std::clamp(center.y + dy / world(), 0.0, 1.0);

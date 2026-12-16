@@ -392,9 +392,11 @@ class Screen
     void openMap(uint32_t id = 0)
     {
         mapNode = id;
-        if (mesh.act(Action::Map, id))
+        if (mesh.act(Action::Map, id)) {
+            if (!id || id == mesh.status().own)
+                mesh.mapView().follow();
             push(Page::Map);
-        else
+        } else
             notify("Position unavailable");
     }
 
@@ -417,35 +419,13 @@ class Screen
             if (!mapNode)
                 notify("No peers in view");
             break;
-        case Enter:
-            zoom = !zoom;
-            break;
-        case Up:
-            mesh.act(zoom ? Action::ZoomIn : Action::PanUp);
-            break;
-        case Down:
-            mesh.act(zoom ? Action::ZoomOut : Action::PanDown);
-            break;
-        case Left:
-            mesh.act(Action::PanLeft);
-            break;
-        case Right:
-            mesh.act(Action::PanRight);
-            break;
-        case '+':
-        case '=':
-            mesh.act(Action::ZoomIn);
-            break;
-        case '-':
-            mesh.act(Action::ZoomOut);
-            break;
         case 'c':
         case 'C':
             mapNode = 0;
-            mesh.act(Action::Center);
+            resumeFollow(mesh.mapView());
             break;
         default:
-            break;
+            moveMap(mesh.mapView(), zoom, key.code);
         }
     }
 
@@ -717,7 +697,10 @@ class Screen
         if (cursor.page == Page::Map) {
             if (!display.prepare(slint::Tiles))
                 return nullptr;
-            mapChanged = mesh.tiles(*display.data()->map, legendShown || !display.wasTiles(), display.roadIndex());
+            auto &view = mesh.mapView();
+            trackSelf(view, mesh.status());
+            const bool moved = view.takeChange();
+            mapChanged = mesh.tiles(*display.data()->map, moved || legendShown || !display.wasTiles(), display.roadIndex());
         }
         ready = renderPage();
         if (!ready)
@@ -735,10 +718,9 @@ class Screen
             const bool offline = cursor.page == Page::Atlas;
             if (mapChanged)
                 display.data()->mapChanged();
-            const auto *camera = offline ? &atlas.view : mesh.mapView();
-            if (camera)
-                fleet.update(*display.data(), *camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode,
-                             ticks(), offline);
+            const auto &camera = offline ? atlas.view : mesh.mapView();
+            fleet.update(*display.data(), camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode,
+                         ticks(), offline);
         }
 
         const bool dashboard = cursor.page == Page::Home;
