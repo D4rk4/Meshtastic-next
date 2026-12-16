@@ -1,5 +1,7 @@
-# Virpazar and Podgorica vector maps
+# Montenegro and the built-in world map
 
+The **Montenegro** profile covers the country in one classic Garmin IMG.
+It uses the Geofabrik extract, with the OSM coastline and islands for sea fill.
 The **Virpazar** profile covers Lake Skadar’s western shore, including wetlands,
 woodland and campsites. The **Podgorica** profile shows a denser street network,
 river crossings and city services.
@@ -13,14 +15,17 @@ river crossings and city services.
 ## Load a map
 
 **Only vector maps are supported.** The M9 no longer loads PNG tiles or raster PMTiles archives.
-Place the generated file at `/Garmin/gmapsupp.img` on microSD. Open Map to use
-the current position or the IMG bounds center before acquiring a fix. Use the
-arrow keys to pan and + or - to zoom. Press **T** or the map key to switch between the SD map and the node map.
+Open **Map** to use the [Natural Earth](https://www.naturalearthdata.com/) world map in LittleFS.
+For regional detail, place the generated file at `/Garmin/gmapsupp.img` on microSD.
+The M9 uses the current position or the center of the regional IMG before acquiring a fix.
+Regional detail appears automatically when the scale bar reaches **20 km**.
+The world map remains visible outside regional coverage. Zoom out to return to the
+world map alone. Use the arrow keys to pan and + or - to zoom. Press **T** or the map key to switch between the vector map and the node map.
 Press **L** to open or close the legend. Follow GPS keeps the local fix centered.
 Panning suspends tracking. Press **C** to resume it without changing the zoom.
 
-Use **one IMG at a time**. Each build creates a file named `gmapsupp.img`.
-Keep the two outputs in separate folders and back up any existing file on the card.
+Use **one regional IMG at a time**. Each build creates a file named `gmapsupp.img`.
+Keep regional outputs in separate folders and back up any existing file on the card.
 
 ## Build
 
@@ -30,16 +35,22 @@ Use Java 11 or later and Python 3 with osmium and shapely. From an empty
 output directory run
 
 ```sh
-sh /path/to/ELECROW-ThinkNode-M9/maps/build.sh montenegro.osm.pbf /path/to/mkgmap.jar virpazar
+sh /path/to/ELECROW-ThinkNode-M9/maps/build.sh montenegro.osm.pbf /path/to/mkgmap.jar montenegro
 ```
 
-Replace `virpazar` with `podgorica` for the city profile. Podgorica remains
-the default if the third argument is omitted. Both examples used mkgmap r4924.
+Choose `virpazar` or `podgorica` for a smaller file. Podgorica remains
+the default if the third argument is omitted. The country profile uses a 2 GiB
+Java heap limit. These profiles were tested with mkgmap r4924.
 The extractor clips the Montenegro PBF, splits polygons at interior rings,
 transliterates names to ASCII, and exports points from both individual nodes
 and tagged areas. It keeps one road reference per way, preferring `ref` over
 `int_ref`. The style writes it before the road name in the IMG label.
 Retain the derived database and attribution with distributed maps.
+
+The firmware build uses the checked-in world IMG. To regenerate it, use Java 11+
+and Python with Shapely 2.1.2. Run `python3 world/generate.py` from this directory.
+The generator verifies the pinned Natural Earth datasets and mkgmap download.
+The overview omits streets and is intended for small-scale orientation.
 
 ## Reading the map
 
@@ -65,9 +76,7 @@ The reader targets a single classic unencrypted mkgmap family with contiguous
 TRE, RGN and LBL sections, 8-bit labels, standard objects, no routing index and
 the feature codes in `style/`. It draws roads, paths, rail, water, parks, forest,
 industrial land, selected place names and points of interest. The screen
-projection approximates Mercator around the viewport center. The sample
-profiles cover Virpazar and the western shore of Lake Skadar, or Podgorica
-and surrounding settlements. They omit building footprints.
+projection approximates Mercator around the viewport center. The profiles omit building footprints.
 
 The layers draw terrain, road outlines, street fills and major road fills in
 separate passes across all intersecting subdivisions. This prevents a road end
@@ -75,12 +84,13 @@ cap from covering adjacent segments. The palette and north-up convention are
 inspired by the [Garmin Quest 2 map page](https://static.garmin.com/pumac/FJCruiserQuest_ownersmanual.pdf#page=33).
 
 Multi-map archives, NT/GMP, arbitrary TYP styles, routing and turn instructions
-are outside this profile. The M9 reads only `/Garmin/gmapsupp.img` from microSD.
-The node map remains available without a card.
+are outside this profile. The optional regional file is `/Garmin/gmapsupp.img` on microSD.
+The built-in map at `/Garmin/gmapbmap.img` comes from the M9 LittleFS image.
+The factory installer writes this image. App-only updates preserve the existing filesystem.
 
 ## Attribution
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
 under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
-Both filtered databases are provided under the same license. The simulated
+The filtered OSM databases are provided under the same license. The simulated
 node markers are test fixtures and are not part of the OpenStreetMap data.

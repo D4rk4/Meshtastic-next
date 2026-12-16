@@ -7,17 +7,21 @@ from xml.sax.saxutils import quoteattr
 
 import osmium
 from shapely import from_wkb
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, Polygon, box
+from shapely.ops import linemerge, unary_union
 
 regions = {
     "podgorica": (19.165, 42.355, 19.355, 42.505),
     "virpazar": (19.015, 42.17, 19.18, 42.32),
+    "montenegro": (18.16, 41.60, 20.37, 43.58),
 }
+country = sys.argv[2] == "montenegro"
 west, south, east, north = regions[sys.argv[2]]
 bounds = box(west, south, east, north)
 nodes = {}
 pois = []
 ways = []
+coastlines = []
 factory = osmium.geom.WKBFactory()
 
 
@@ -30,23 +34,44 @@ def node(x, y):
     return nodes.setdefault((round(x, 7), round(y, 7)), len(nodes) + 1)
 
 
-def add(shape, kind, title, ref=""):
+def polygon_windows(shape):
+    if shape.interiors and not country:
+        ring = shape.interiors[0]
+        cut = (ring.bounds[0] + ring.bounds[2]) / 2
+        return (box(west, south, cut, north), box(cut, south, east, north))
+    if not country or (not shape.interiors and len(shape.exterior.coords) <= 240):
+        return None
+    x1, y1, x2, y2 = shape.bounds
+    vertical = x2 - x1 >= y2 - y1
+    if shape.interiors:
+        cuts = sorted((ring.bounds[0] + ring.bounds[2]) / 2 if vertical else
+                      (ring.bounds[1] + ring.bounds[3]) / 2 for ring in shape.interiors)
+        cut = cuts[len(cuts) // 2]
+    else:
+        cut = (x1 + x2) / 2 if vertical else (y1 + y2) / 2
+    return (box(x1, y1, cut, y2), box(cut, y1, x2, y2)) if vertical else (
+        box(x1, y1, x2, cut), box(x1, cut, x2, y2)
+    )
+
+
+def add(shape, kind, title, ref="", depth=0):
     if shape.is_empty:
         return
+    if depth > 256:
+        raise ValueError(f"Cannot split {kind} geometry at {shape.bounds}")
     if hasattr(shape, "geoms"):
         for geo in shape.geoms:
-            add(geo, kind, title, ref)
+            add(geo, kind, title, ref, depth + 1)
         return
     if shape.geom_type == "Polygon":
         if shape.area < 1e-8:
             return
         # Classic IMG rings are independent. Split around islands instead of
         # filling the holes of lake and marsh polygons.
-        if shape.interiors:
-            ring = shape.interiors[0]
-            cut = (ring.bounds[0] + ring.bounds[2]) / 2
-            for window in (box(west, south, cut, north), box(cut, south, east, north)):
-                add(shape.intersection(window), kind, title, ref)
+        windows = polygon_windows(shape)
+        if windows:
+            for window in windows:
+                add(shape.intersection(window), kind, title, ref, depth + 1)
             return
         coords = shape.exterior.coords
     elif shape.geom_type == "LineString":
@@ -54,6 +79,22 @@ def add(shape, kind, title, ref=""):
     else:
         return
     ways.append(([node(x, y) for x, y in coords], kind, title, ref))
+
+
+def sea_polygon(lines):
+    merged = linemerge(unary_union(lines))
+    parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+    mainland = [line for line in parts if not line.is_ring]
+    if len(mainland) != 1:
+        raise ValueError(f"Expected one connected mainland coastline, got {len(mainland)}")
+    coords = list(mainland[0].coords)
+    if coords[0][0] > coords[-1][0]:
+        coords.reverse()
+    sea = Polygon([(west, coords[0][1]), *coords, (coords[-1][0], south), (west, south)])
+    if not sea.is_valid:
+        raise ValueError("Invalid Montenegro coastal sea polygon")
+    islands = [Polygon(line) for line in parts if line.is_ring and Polygon(line).area >= 1e-8]
+    return sea.difference(unary_union(islands))
 
 
 def poi(t):
@@ -127,9 +168,15 @@ for item in fp:
         if kind:
             pois.append((item.lon, item.lat, kind, name(t)))
     elif item.is_way():
+        if country and t.get("natural") == "coastline":
+            if len(item.nodes) >= 2:
+                coastlines.append(LineString([(n.lon, n.lat) for n in item.nodes]).intersection(bounds))
+            continue
         h = t.get("highway")
         if h in ("trunk", "motorway", "trunk_link", "motorway_link"):
             kind = "highway"
+        elif country and h in ("secondary", "secondary_link"):
+            kind = "secondary"
         elif h in ("primary", "secondary", "primary_link", "secondary_link"):
             kind = "main"
         elif h in ("tertiary", "tertiary_link"):
@@ -150,7 +197,7 @@ for item in fp:
             continue
         line = LineString([(n.lon, n.lat) for n in item.nodes])
         ref = ""
-        if kind in ("highway", "main", "arterial"):
+        if kind in ("highway", "main", "secondary", "arterial"):
             for value in (t.get("ref", ""), t.get("int_ref", "")):
                 route = value.split(";")[0].replace(" ", "").upper()
                 if re.fullmatch(r"[A-Z]{1,2}-?[0-9]{1,4}(?:[.][0-9]|[A-Z])?", route):
@@ -172,7 +219,12 @@ for item in fp:
             clipped = poly.buffer(0).intersection(bounds).simplify(.000015, preserve_topology=True)
             if kind == "water" and clipped.area > .0001:
                 print("Water area", name(t), clipped.area, file=sys.stderr)
+            if country and kind == "water" and clipped.area >= .0005:
+                kind = "water_major"
             add(clipped, kind, name(t))
+
+if country:
+    add(sea_polygon(coastlines).simplify(.000015, preserve_topology=True), "water_major", "")
 
 
 def tags(kind, title, ref=""):

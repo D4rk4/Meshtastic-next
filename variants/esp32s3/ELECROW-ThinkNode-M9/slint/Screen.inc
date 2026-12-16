@@ -96,7 +96,7 @@ void atlasKey(Key key)
             cursor.page = Page::Map;
             zoom = false;
         } else {
-            notify("Check /Garmin/gmapsupp.img");
+            notify("No map / check LittleFS or SD");
         }
         break;
     case 'd':

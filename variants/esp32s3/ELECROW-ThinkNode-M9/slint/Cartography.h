@@ -86,7 +86,7 @@ inline void north(C &out)
     line(out, {x+3, y+11}, {x+3, y+18}, C::Ink);
 }
 
-inline void legend(C &out, const geo::View &view)
+inline int scaleMeters(const geo::View &view)
 {
     const double mpp = view.metersPerPixel();
     int meters = 1;
@@ -96,7 +96,13 @@ inline void legend(C &out, const geo::View &view)
         meters *= 5;
     else if (meters * 2 < mpp * 64)
         meters *= 2;
-    const int end = 7 + int(std::round(meters / mpp));
+    return meters;
+}
+
+inline void legend(C &out, const geo::View &view)
+{
+    const int meters = scaleMeters(view);
+    const int end = 7 + int(std::round(meters / view.metersPerPixel()));
     char text[24];
     if (meters >= 1000)
         snprintf(text, sizeof(text), "%d km", meters / 1000);

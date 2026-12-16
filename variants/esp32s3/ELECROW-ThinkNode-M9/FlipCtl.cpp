@@ -397,7 +397,7 @@ class Screen
                 mesh.mapView().follow();
             push(Page::Map);
         } else
-            notify("Check /Garmin/gmapsupp.img");
+            notify("No map / check LittleFS or SD");
     }
 
     void mapKey(Key key)

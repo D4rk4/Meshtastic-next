@@ -1,4 +1,4 @@
-#include "../Garmin.h"
+#include "../MapSet.h"
 #include <cassert>
 #include <vector>
 
@@ -96,6 +96,58 @@ int main()
     assert(map.pixel(16,28) == C::palette[C::Land]);
     assert(map.pixel(307,15) == C::palette[C::Land]);
     key(map);
+    // A zoom change, a GPS fix outside coverage and a failed SD read must
+    // switch sources without reusing stale cached pages or changing follow.
+    Fixture world;
+    // The basemap has no roads. A road in the composite must come from SD.
+    world.put(5 * 512 + 82 + 3, 0, 1);
+    world.put(5 * 512 + 68 + 3, 0, 1);
+    file.put(5 * 512 + 21, 20000, 3);
+    file.put(5 * 512 + 24, 20000, 3);
+    file.put(5 * 512 + 27, -20000, 3);
+    file.put(5 * 512 + 30, -20000, 3);
+    MapSet maps(world, file);
+    assert(maps.open(camera));
+    camera.follow();
+    camera.setZoom(7);
+    assert(maps.render(map, camera, &roads) && !maps.detailed());
+    assert(map.pixel(0, 0) == C::palette[C::Water]);
+    camera.setZoom(8);
+    assert(carto::scaleMeters(camera) == 20000);
+    assert(maps.render(map, camera, &roads) && maps.detailed());
+    assert(map.pixel(0, 0) == C::palette[C::Water]);
+    assert(map.pixel(160, 90) == C::palette[C::Major]);
+    camera.pan(100, 0);
+    assert(maps.render(map, camera, &roads) && maps.detailed());
+    assert(map.pixel(60, 90) == C::palette[C::Major]);
+    assert(map.pixel(300, 90) == C::palette[C::Water]);
+    camera.pan(160, 0);
+    assert(maps.render(map, camera, &roads) && !maps.detailed());
+    camera.follow();
+    camera.fix(geo::project(0, 0));
+    camera.setZoom(12);
+    assert(maps.render(map, camera, &roads) && maps.detailed());
+    assert(map.pixel(0, 0) == C::palette[C::Land]);
+    camera.fix(geo::project(50000000, 0));
+    assert(maps.render(map, camera, &roads) && !maps.detailed());
+    camera.fix(geo::project(0, 0));
+    assert(maps.render(map, camera, &roads) && maps.detailed());
+    Fixture corrupt;
+    corrupt.data[16] = 0;
+    MapSet sdOnly(corrupt, file);
+    camera.setZoom(7);
+    assert(sdOnly.open(camera) && sdOnly.render(map, camera, nullptr) && sdOnly.detailed());
+    assert(maps.render(map, camera, &roads) && !maps.detailed());
     file.data.resize(1400);
+    camera.setZoom(13);
+    assert(maps.render(map, camera, &roads) && !maps.detailed());
+    assert(camera.following() && camera.zoom() == 13);
+    MapSet invalid(world, file);
+    assert(invalid.open(camera) && invalid.render(map, camera, nullptr) && !invalid.detailed());
+    file.data.clear();
+    MapSet internal(world, file);
+    assert(internal.open(camera) && internal.render(map, camera, nullptr) && !internal.detailed());
+    MapSet empty(file, file);
+    assert(!empty.open(camera));
     assert(!carto::renderImg(file, map, camera, nullptr));
 }

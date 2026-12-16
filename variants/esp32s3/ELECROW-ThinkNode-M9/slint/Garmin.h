@@ -24,14 +24,15 @@ struct Source {
 class PageCache final : public Source
 {
     static constexpr unsigned slots = 32, chunk = 2048;
-    Source &source;
+    Source *source;
+    const Source *owners[slots]{};
     uint32_t offsets[slots]{};
     unsigned used = 0;
     uint32_t accessed[slots]{}, clock = 0;
     uint8_t *bytes;
 
   public:
-    explicit PageCache(Source &s) : source(s)
+    explicit PageCache(Source &s) : source(&s)
     {
 #ifdef ARCH_ESP32
         bytes = static_cast<uint8_t *>(heap_caps_malloc(slots * chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -49,24 +50,27 @@ class PageCache final : public Source
     }
     PageCache(const PageCache &) = delete;
     PageCache &operator=(const PageCache &) = delete;
-    uint32_t size() const override { return source.size(); }
+    void bind(Source &next) { source = &next; }
+    uint32_t size() const override { return source->size(); }
     bool read(uint32_t pos, uint8_t *dst, size_t count) override
     {
         if (pos > size() || count > size() - pos)
             return false;
         const uint32_t base = pos & ~(chunk - 1);
         if (!bytes || pos - base + count > chunk)
-            return source.read(pos, dst, count);
+            return source->read(pos, dst, count);
         unsigned i = 0;
-        while (i < used && offsets[i] != base)
+        while (i < used && (offsets[i] != base || owners[i] != source))
             ++i;
         if (i == used) {
             if (used == slots) {
                 // Evict the least recently used page as the camera travels.
                 i = std::min_element(accessed, accessed + slots) - accessed;
             }
-            if (!source.read(base, bytes + i * chunk, std::min<uint32_t>(chunk, size() - base)))
+            owners[i] = nullptr;
+            if (!source->read(base, bytes + i * chunk, std::min<uint32_t>(chunk, size() - base)))
                 return false;
+            owners[i] = source;
             offsets[i] = base;
             if (used < slots)
                 ++used;
@@ -77,22 +81,36 @@ class PageCache final : public Source
     }
 };
 
-class Garmin
+enum class Background { Land, Ocean, Overlay };
+
+// Parsed once per open file. The section offsets are independent of zoom.
+struct ImgIndex {
+    struct Section { uint32_t start = 0, length = 0; };
+    Section tre, rgn, lbl, poiNames;
+    unsigned multiplier = 1;
+    struct Window {
+        std::array<uint16_t, 128> ids{};
+        unsigned count = 0;
+        int zoom = 0;
+        double x = 0, bottom = 0, top = 0;
+    } window;
+};
+
+class Garmin : private ImgIndex
 {
     Source &file;
     C *target = nullptr;
     const geo::View &view;
-    struct Section { uint32_t start = 0, length = 0; };
-    Section tre, rgn, lbl, poiNames;
-    unsigned multiplier = 1;
+    ImgIndex *index;
     struct Cache {
         uint8_t bytes[1024];
         uint32_t base = UINT32_MAX;
     } cache[3];
     bool good = true;
     unsigned budget = 2000000;
-    int cx = 0, cy = 0, unit = 1;
-    double xScale = 1, yScale = 1, mapX = 0, mapY = 0;
+    bool world = false, overview = false;
+    int cx = 0, cy = 0, unit = 1, wrap = 0;
+    double xScale = 1, yScale = 1, mapX = 0, mapY = 0, south = 0, north = 0;
     std::array<P, 512> points;
     Roads *roads = nullptr;
     int patternX = 0, patternY = 0;
@@ -134,6 +152,10 @@ class Garmin
 
     bool directory()
     {
+        if (index && index->tre.length) {
+            static_cast<ImgIndex &>(*this) = *index;
+            return true;
+        }
         uint8_t b[512];
         if (file.size() < 1024 || !file.read(0, b, sizeof(b)) || b[0] || memcmp(b + 16, "DSKIMG", 6))
             return false;
@@ -194,12 +216,25 @@ class Garmin
         if (shift > 8)
             return false;
         multiplier = 1u << shift;
-        return skip(lbl) && skip(rgn) && good;
+        if (!skip(lbl) || !skip(rgn) || !good)
+            return false;
+        if (index)
+            *index = *this;
+        return true;
     }
 
     P project(int x, int y) const
     {
-        return {160 + int(std::round((x - mapX) * xScale)), 90 - int(std::round((y - mapY) * yScale))};
+        const int px = 160 + int(std::round((x + wrap - mapX) * xScale));
+        if (world && view.zoom() < 9) {
+            constexpr float limit = 1.4844222f;
+            const float rad = std::clamp(y * float(2 * geo::pi / 16777216), -limit, limit);
+            const double northing = 0.5 - std::asinh(std::tan(rad)) / (2 * geo::pi);
+            // The final scanline of a filled polygon is exclusive.
+            const int py = 90 + int(std::round((northing - view.origin().y) * (256U << view.zoom())));
+            return {px, py + (rad == -limit)};
+        }
+        return {px, 90 - int(std::round((y - mapY) * yScale))};
     }
 
     bool readName(uint32_t id, char *text, size_t capacity)
@@ -408,15 +443,16 @@ class Garmin
 
     // Complete each layer across all visible subdivisions. A later road
     // segment must never draw a casing over an already filled junction.
-    enum class Layer { Areas, Terrain, Casing, Streets, Arteries, Places };
+    enum class Layer { Land, Areas, Terrain, Casing, Streets, Arteries, Places };
 
     // Standard RGN objects have a start point followed by bit-packed deltas
     // in the coordinates of the selected TRE level.
     void shapes(uint32_t pos, uint32_t end, Layer layer)
     {
         auto &out = *target;
+        const bool polygonLayer = layer == Layer::Areas || layer == Layer::Land;
         while (good && pos + 10 <= end) {
-            const unsigned header = get(rgn, pos, 1), type = header & (layer == Layer::Areas ? 127 : 63);
+            const unsigned header = get(rgn, pos, 1), type = header & (polygonLayer ? 127 : 63);
             const auto name = get(rgn, pos + 1, 3);
             int64_t x = cx + int16_t(get(rgn, pos + 4, 2)) * unit;
             int64_t y = cy + int16_t(get(rgn, pos + 6, 2)) * unit;
@@ -432,7 +468,8 @@ class Garmin
             const bool road = type >= 1 && type <= 4;
             const bool street = type == 6;
             const bool detail = view.zoom() >= 15;
-            if ((layer == Layer::Terrain && (road || street)) ||
+            if ((polygonLayer && (layer == Layer::Land) != (type == 0x4b)) ||
+                (layer == Layer::Terrain && (road || street)) ||
                 (layer == Layer::Casing && !road && !(street && detail)) ||
                 (layer == Layer::Streets && !street) ||
                 (layer == Layer::Arteries && !road))
@@ -453,8 +490,8 @@ class Garmin
                 if (extra)
                     bits.read(1);
             }
-            if (layer == Layer::Areas) {
-                if (surface(type, 0, 0) != C::Land) {
+            if (polygonLayer) {
+                if (layer == Layer::Land || surface(type, 0, 0) != C::Land) {
                     polygon(count, type);
                     if (type == 0x3c && count && !(name & 0x800000))
                         caption(points[count/2], name & 0x3fffff, 5);
@@ -462,7 +499,7 @@ class Garmin
                 continue;
             }
             const bool river = type == 0x1f || type == 0x18;
-            const int radius = road ? (detail && type < 4 ? 2 : 1) : (river && type == 0x1f ? 1 : 0);
+            const int radius = overview ? 0 : road ? (detail && type < 4 ? 2 : 1) : (river && type == 0x1f ? 1 : 0);
             const uint8_t ink = river ? C::Lake : type == 0x14 ? C::Rock : road ? (type < 3 ? C::Highway : C::Major) :
                                 type == 0x16 ? C::Grid : C::Paper;
             int longest = 0;
@@ -476,7 +513,7 @@ class Garmin
                     continue;
                 }
                 line(out, a, b, ink, radius);
-                if (roads && (road || (street && detail)) && !(name & 0x800000))
+                if (!overview && roads && (road || (street && detail)) && !(name & 0x800000))
                     roads->add(a,b,name & 0x3fffff,road,[&](char *dst, size_t length) {
                         return readName(name & 0x3fffff, dst, length);
                     });
@@ -523,17 +560,49 @@ class Garmin
         }
     }
 
-    void paint(uint32_t dir, unsigned stride, unsigned count, Layer layer)
+    // Keep a compact shortlist for the remaining layers. A crowded view
+    // falls back to scanning all entries, never dropping geometry.
+    bool intersects(uint32_t dir, double pad = 0)
     {
+        auto signed24 = [](uint32_t v) { return int(v ^ 0x800000) - 0x800000; };
+        cx = signed24(get(tre, dir + 4, 3));
+        cy = signed24(get(tre, dir + 7, 3));
+        const int w = (get(tre, dir + 10, 2) & 32767) * unit, h = get(tre, dir + 12, 2) * unit;
+        wrap = cx - mapX > 8388608 ? -16777216 : cx - mapX < -8388608 ? 16777216 : 0;
+        return std::abs(cx + wrap - mapX) <= w + (164 + pad) / xScale &&
+               cy + h >= south - pad / yScale && cy - h <= north + pad / yScale;
+    }
+
+    void selectVisible(uint32_t dir, unsigned stride, unsigned count)
+    {
+        constexpr double margin = 64;
+        if (window.zoom == view.zoom() && std::abs(mapX - window.x) <= margin / xScale &&
+            south >= window.bottom && north <= window.top)
+            return;
+        window.count = 0;
+        window.x = mapX;
+        window.bottom = south - margin / yScale;
+        window.top = north + margin / yScale;
         for (unsigned i = 0; good && i < count; ++i, dir += stride) {
-            unsigned mask = get(tre, dir + 3, 1) >> 4;
-            if (!mask)
+            if (!intersects(dir, margin))
                 continue;
-            auto signed24 = [](uint32_t v) { return int(v ^ 0x800000) - 0x800000; };
-            cx = signed24(get(tre, dir + 4, 3));
-            cy = signed24(get(tre, dir + 7, 3));
-            const int w = (get(tre, dir + 10, 2) & 32767) * unit, h = get(tre, dir + 12, 2) * unit;
-            if (std::abs(cx - mapX) > w + 164 / xScale || std::abs(cy - mapY) > h + 94 / yScale)
+            if (window.count == window.ids.size()) {
+                window.count = count;
+                break;
+            }
+            window.ids[window.count++] = i;
+        }
+        window.zoom = view.zoom();
+        if (index && good)
+            index->window = window;
+    }
+
+    void paint(uint32_t firstDir, unsigned stride, Layer layer)
+    {
+        for (unsigned i = 0; good && i < window.count; ++i) {
+            const uint32_t dir = firstDir + stride * (window.count > window.ids.size() ? i : window.ids[i]);
+            unsigned mask = get(tre, dir + 3, 1) >> 4;
+            if (!mask || !intersects(dir))
                 continue;
             const auto start = get(tre, dir, 3), end = get(tre, dir + stride, 3);
             if (end > rgn.length || end <= start)
@@ -561,7 +630,7 @@ class Garmin
             }
             if (layer == Layer::Places)
                 places(head, section[2]);
-            else if (layer == Layer::Areas)
+            else if (layer == Layer::Areas || layer == Layer::Land)
                 shapes(section[3], section[4], layer);
             else
                 shapes(section[2], section[3], layer);
@@ -569,23 +638,47 @@ class Garmin
     }
 
   public:
-    Garmin(Source &source, const geo::View &camera) : file(source), view(camera) {}
-    bool center(geo::View &camera)
+    Garmin(Source &source, const geo::View &camera, ImgIndex *cached = nullptr)
+        : file(source), view(camera), index(cached) {}
+    struct Bounds {
+        geo::Point nw, se;
+        bool contains(geo::Point p) const { return p.x >= nw.x && p.x <= se.x && p.y >= nw.y && p.y <= se.y; }
+        enum class Coverage { None, Partial, Full };
+        Coverage coverage(const geo::View &camera) const
+        {
+            const auto center = camera.origin();
+            const double dx = std::abs(std::remainder(center.x - midpoint().x, 1.0)) - (se.x - nw.x) / 2;
+            const double dy = std::abs(center.y - midpoint().y) - (se.y - nw.y) / 2;
+            const double span = double(256U << camera.zoom());
+            if (dx * span >= geo::width / 2.0 || dy * span >= geo::height / 2.0)
+                return Coverage::None;
+            if (dx * span <= -geo::width / 2.0 && dy * span <= -geo::height / 2.0)
+                return Coverage::Full;
+            return Coverage::Partial;
+        }
+
+        geo::Point midpoint() const { return {(nw.x + se.x) / 2, (nw.y + se.y) / 2}; }
+    };
+
+    bool bounds(Bounds &area)
     {
         if (!directory())
             return false;
-        auto coord = [&](unsigned i) { return int(get(tre, i, 3) ^ 0x800000) - 0x800000; };
-        const double step = 1800000000.0 / 16777216;
-        const double lat = (coord(21) + coord(27)) * step;
-        const double lon = (coord(24) + coord(30)) * step;
-        if (!good || lat < -900000000 || lat > 900000000)
+        auto coord = [&](unsigned i) {
+            const int v = int(get(tre, i, 3) ^ 0x800000) - 0x800000;
+            return int32_t(std::lround(v * (3600000000.0 / 16777216)));
+        };
+        const auto n = coord(21), e = coord(24), s = coord(27), w = coord(30);
+        if (!good || n <= s || e <= w || !geo::valid(n, e) || !geo::valid(s, w))
             return false;
-        camera.focus(geo::project(int32_t(lat), int32_t(lon)));
+        area = {geo::project(n, w), geo::project(s, e)};
         return true;
     }
 
-    bool render(C &out, Roads *index)
+    bool render(C &out, Roads *index, Background background = Background::Land)
     {
+        world = background == Background::Ocean;
+        overview = view.zoom() < 12;
         target = &out;
         roads = index;
         if (roads)
@@ -601,6 +694,15 @@ class Garmin
         mapY = lat * units / (2 * geo::pi);
         xScale = std::ldexp(1.0, view.zoom() - 16);
         yScale = xScale / std::cos(lat);
+        south = mapY - 94 / yScale;
+        north = mapY + 94 / yScale;
+        if (world && view.zoom() < 9) {
+            const auto latitude = [](double y) {
+                return std::atan(std::sinh((0.5 - y) * 2 * geo::pi)) * units / (2 * geo::pi);
+            };
+            south = latitude(center.y + 94.0 / (256U << view.zoom()));
+            north = latitude(center.y - 94.0 / (256U << view.zoom()));
+        }
         const auto levels = get(tre, 33, 4), size = get(tre, 37, 4);
         auto dir = get(tre, 41, 4);
         if (size > 64 || size % 4)
@@ -612,9 +714,21 @@ class Garmin
                 return false;
             if (!(get(tre, levels + i, 1) & 128) && (bits >= unsigned(view.zoom() + 8) || stride == 14)) {
                 unit = 1 << (24 - bits);
-                memset(out.packed, 0x22, sizeof(out.packed));
-                for (auto layer : {Layer::Areas, Layer::Terrain, Layer::Casing, Layer::Streets, Layer::Arteries, Layer::Places})
-                    paint(dir, stride, count, layer);
+                selectVisible(dir, stride, count);
+                if (background != Background::Overlay)
+                    memset(out.packed, (world ? C::Water : C::Land) * 0x11, sizeof(out.packed));
+                if (world)
+                    paint(dir, stride, Layer::Land);
+                paint(dir, stride, Layer::Areas);
+                paint(dir, stride, Layer::Terrain);
+                if (!world) {
+                    if (!overview) {
+                        paint(dir, stride, Layer::Casing);
+                        paint(dir, stride, Layer::Streets);
+                    }
+                    paint(dir, stride, Layer::Arteries);
+                }
+                paint(dir, stride, Layer::Places);
                 drawLabels(out);
                 return good;
             }
@@ -624,10 +738,11 @@ class Garmin
     }
 };
 
-inline bool renderCached(PageCache &pages, C &out, const geo::View &view, Roads *roads)
+inline bool renderCached(PageCache &pages, C &out, const geo::View &view, Roads *roads,
+                         Background background = Background::Land, ImgIndex *index = nullptr)
 {
-    std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(pages, view));
-    return reader && reader->render(out, roads);
+    std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(pages, view, index));
+    return reader && reader->render(out, roads, background);
 }
 
 inline bool renderImg(Source &file, C &out, const geo::View &view, Roads *roads)

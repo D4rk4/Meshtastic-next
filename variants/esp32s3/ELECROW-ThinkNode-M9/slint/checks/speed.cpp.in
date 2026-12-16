@@ -1,0 +1,84 @@
+// Measure the production IMG reader, page cache and background renderer with
+// a full country file. Host times exclude Slint, LCD transfer and real SPI.
+#include "file-source.h"
+#include "zeta-route.h"
+#include <chrono>
+#include <vector>
+#include <tuple>
+
+using namespace flipctl;
+using Clock = std::chrono::steady_clock;
+
+struct Test {
+    FileSource &base, &sd;
+    geo::View camera;
+    carto::MapSet maps{base, sd};
+    MapPixels image{};
+    carto::Roads roads{};
+    std::vector<double> samples;
+    unsigned coldReads = 0, coldBase = 0;
+
+    Test(FileSource &world, FileSource &detail, int zoom) : base(world), sd(detail)
+    {
+        camera.setZoom(zoom);
+        camera.follow();
+        sd.reads = sd.bytes = base.reads = base.bytes = 0;
+    }
+
+    void fix(geo::Point pos)
+    {
+        camera.fix(pos);
+        if (!camera.takeChange())
+            return;
+        const auto start = Clock::now();
+        if (samples.empty())
+            assert(maps.open(camera));
+        assert(maps.render(image, camera, &roads));
+        carto::legend(image, camera);
+        const auto end = Clock::now();
+        assert(maps.detailed() == (carto::scaleMeters(camera) <= 20000));
+        if (samples.empty()) {
+            coldReads = sd.reads;
+            coldBase = base.reads;
+        }
+        samples.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+    }
+
+    void report(const char *label)
+    {
+        assert(samples.size() > 1);
+        std::sort(samples.begin() + 1, samples.end());
+        const auto n = samples.size() - 1;
+        printf("%-12s Z%2d %3zu draws  cold %.3f ms (%u SD + %u FS reads)  subsequent p50 %.3f p95 %.3f max %.3f ms  "
+               "total %u SD + %u FS reads (%u + %u bytes)\n",
+               label, camera.zoom(), samples.size(), samples.front(), coldReads, coldBase, samples[1 + n/2],
+               samples[1 + (n-1)*95/100], samples.back(), sd.reads, base.reads, sd.bytes, base.bytes);
+    }
+};
+
+int main(int argc, char **argv)
+{
+    assert(argc == 3);
+    FileSource world(argv[1]), card(argv[2]);
+    printf("World %u bytes, country %u bytes\n", world.size(), card.size());
+    const demo::ZetaRoute route;
+    for (int zoom : {7, 8, 10, 12, 14, 16}) {
+        Test test(world, card, zoom);
+        for (int i = 0; i < route.frames; ++i) {
+            const auto fix = route.fix(i);
+            test.fix(geo::project(fix.latitude_i, fix.longitude_i));
+        }
+        test.report("Zeta");
+    }
+    for (const auto &[name, lat, lon] : {std::tuple{"Podgorica", 424417000, 192595000},
+                                       {"Kotor", 424345000, 187667000}, {"Zabljak", 431548000, 191215000},
+                                       {"Ulcinj", 419280000, 192040000}}) {
+        for (int zoom : {8, 12, 15}) {
+            Test test(world, card, zoom);
+            const auto p = geo::project(lat, lon);
+            for (int i = 0; i < 80; ++i)
+                test.fix({p.x + std::abs((i % 16) - 8) / double(256U << zoom), p.y});
+            test.report(name);
+        }
+    }
+}

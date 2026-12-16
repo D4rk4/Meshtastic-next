@@ -1,7 +1,8 @@
 #ifdef M9_SLINT
 #include "VectorMap.h"
 #include "Atlas.h"
-#include "Garmin.h"
+#include "MapSet.h"
+#include <LittleFS.h>
 #include <memory>
 #include "SPILock.h"
 #include <SD.h>
@@ -10,17 +11,16 @@ namespace flipctl
 {
 namespace
 {
-constexpr auto imgPath = "/Garmin/gmapsupp.img";
-struct CardFile : carto::Source {
+struct MapFile : carto::Source {
     File file;
     uint32_t length;
-    CardFile()
+    MapFile(fs::FS &store, const char *path)
     {
         concurrency::LockGuard guard(spiLock);
-        file = SD.open(imgPath);
+        file = store.open(path);
         length = file ? file.size() : 0;
     }
-    ~CardFile()
+    ~MapFile()
     {
         concurrency::LockGuard guard(spiLock);
         file.close();
@@ -37,8 +37,9 @@ struct CardFile : carto::Source {
 // Bind cached pages to the open file, never to its path. Release the
 // handle and PSRAM together on map exit, sleep or I/O error.
 struct VectorMap::Archive {
-    CardFile file;
-    carto::PageCache pages{file};
+    MapFile world{LittleFS, "/Garmin/gmapbmap.img"};
+    MapFile detail{SD, "/Garmin/gmapsupp.img"};
+    carto::MapSet maps{world, detail};
 };
 
 VectorMap::VectorMap() = default;
@@ -50,23 +51,33 @@ void VectorMap::release()
     dirty = true;
 }
 
-bool VectorMap::focus(const NodeStore::Records &nodes, uint32_t id)
+const char *VectorMap::title() const
 {
-    if (!archive)
-        archive.reset(new (std::nothrow) Archive);
-    if (!archive || !archive->file.size()) {
+    return archive ? archive->maps.title() : "> Map";
+}
+
+bool VectorMap::open()
+{
+    if (archive)
+        return true;
+    archive.reset(new (std::nothrow) Archive);
+    if (!archive || !archive->maps.open(view)) {
         release();
         return false;
     }
+    return true;
+}
+
+bool VectorMap::focus(const NodeStore::Records &nodes, uint32_t id)
+{
+    if (!open())
+        return false;
     const auto it = nodes.find(id);
     if (it != nodes.end() && geo::Atlas::located(it->second)) {
-        view.focus(geo::project(it->second.position.latitude, it->second.position.longitude));
+        const auto point = geo::project(it->second.position.latitude, it->second.position.longitude);
+        archive->maps.focus(view, &point);
     } else {
-        std::unique_ptr<carto::Garmin> img(new (std::nothrow) carto::Garmin(archive->pages, view));
-        if (!img || !img->center(view)) {
-            release();
-            return false;
-        }
+        archive->maps.focus(view, nullptr);
     }
     dirty = true;
     return true;
@@ -76,9 +87,7 @@ bool VectorMap::draw(MapPixels &image, bool reset, carto::Roads *roads)
 {
     if (!dirty && !reset)
         return false;
-    if (!archive)
-        archive.reset(new (std::nothrow) Archive);
-    if (!archive || !archive->file.size() || !carto::renderCached(archive->pages, image, view, roads)) {
+    if (!open() || !archive->maps.render(image, view, roads)) {
         archive.reset();
         if (roads)
             roads->clear();

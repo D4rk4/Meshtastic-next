@@ -18,8 +18,8 @@ to the ST7789 on the shared SPI bus, releasing the bus between strips.
 
 These figures exclude display metadata, temporary renderer allocations, the
 firmware heap and task stacks. The IMG reader can use an additional 64 KiB of
-PSRAM to cache pages while the IMG file is open. An additional road index of at most
-4 KiB is retained while an SD map is open. It falls back to uncached reads when
+PSRAM shared between the world and regional maps. An additional road index of at most
+4 KiB is retained while a vector map is open. It falls back to uncached reads when
 that allocation fails. Each animated selection updates just its mask. Closing
 the map releases its indexed buffer. Slint uses a single-threaded platform and
 aborts on fatal Rust errors, including heap exhaustion.
@@ -55,11 +55,11 @@ selection, radio configuration and options absent from the local settings menu.
 | Enter in chat | Send the draft |
 | D on MeshWork home | Toggle the local demo |
 | M on Home | Open the node map without SD or network access |
-| Map key or Map menu item | Open `/Garmin/gmapsupp.img` on microSD |
+| Map key or Map menu item | Open the built-in world map with automatic microSD detail at 20 km and closer |
 | L on either map | Open or close the map legend |
-| T or Map on a map | Switch between the node map and SD map |
-| N on SD map | Select the next visible peer and display its motion data |
-| M on SD map | Restore your own readings without recentering |
+| T or Map on a map | Switch between the node map and vector map |
+| N on vector map | Select the next visible peer and display its motion data |
+| M on vector map | Restore your own readings without recentering |
 | N on node map | Center the next positioned peer in numeric node ID order |
 | D on node map | Open the focused peer's details. Enter there opens chat |
 | C | Recenter and resume Follow GPS |
@@ -78,7 +78,7 @@ local and selected positions. A black triangle with a white edge marks the M9.
 Green triangles mark moving peers and magenta highlights the selected peer.
 Dots mark positions without a reliable direction. A white pointer with an N
 in the upper left indicates north.
-On the SD map, the foreground is composed during scanline expansion. Moving
+On the vector map, the foreground is composed during scanline expansion. Moving
 a target leaves the map buffer intact and does not trigger a card read.
 
 The renderer uses GPS course over ground, clockwise from true north. It follows
@@ -89,7 +89,7 @@ are treated as stopped. Direction expires after 15 seconds for the M9 or
 180 seconds for a peer. Positions stay at the last reported fix between packets.
 The replay uses synthetic positions every second. Live update rates depend
 on the GNSS and mesh reporting intervals.
-See [building a Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
+See [building a Montenegro, Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
 
 ## Checks
 
@@ -106,13 +106,20 @@ sh checks/fleet-gif.sh /absolute/path/to/gmapsupp.img
 The simulator needs host Cargo, C++20 with ASan and UBSan, and the Crypto
 and LovyanGFX sources installed by `pio pkg install -e thinknode_m9-slint`.
 Set `M9_DEPS` to override the default PlatformIO dependency directory. The
-optional IMG argument exercises the Virpazar or Podgorica fixture at zoom 12–17.
+optional IMG argument exercises the automatic switch between the built-in map
+and a Montenegro, Virpazar or Podgorica IMG. It checks zoom, pan and return to coverage.
+Set `M9_BASEMAP` to an absolute path to test a world IMG extracted from LittleFS.
+
+Run `sh checks/speed.sh /absolute/path/to/montenegro/gmapsupp.img` with the
+country profile to measure background rendering and reads on the host. The first
+draw includes opening the reader with an empty page cache. Subsequent timings
+exclude that draw. Host timings exclude the real SD bus and LCD transfer.
 
 The GIF script also requires FFmpeg. It generates 320 × 240 and 640 × 480
 loops in `target/simulator/`. The Virpazar replay follows M-2 and R-15. The Podgorica replay covers
 two bridges, two moving peers, a stop and target selection. It checks that 180 frames share one base map.
 
-Run `sh checks/follow-gif.sh /absolute/path/to/virpazar/gmapsupp.img` to
+With a Virpazar or Montenegro IMG, run `sh checks/follow-gif.sh /absolute/path/to/gmapsupp.img` to
 replay the simulated journey from Virpazar to Zeta station, including pan
 and recenter events.
 

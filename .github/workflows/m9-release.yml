@@ -32,7 +32,7 @@ jobs:
 
       - name: Install PlatformIO and Espressif Rust
         run: |
-          python -m pip install platformio==6.2.0
+          python -m pip install platformio==6.2.0 littlefs-python==0.19.2
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o espup https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu
           echo "f31411c64dffff4da0f0e23c432b9a5fda48942ff8695b8b21009ceb7007bcc0  espup" | sha256sum -c -
@@ -91,5 +91,5 @@ jobs:
           test "$tag_sha" = "$GITHUB_SHA"
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ThinkNode M9 · $GITHUB_REF_NAME" \
-            --notes "FlipCTL-Slint for the Elecrow ThinkNode M9 (ESP32-S3), built from $GITHUB_SHA. The ZIP contains the update and factory images, LittleFS, OTA, manifest and installers. Use /Garmin/gmapsupp.img on microSD for offline vector maps." \
+            --notes "FlipCTL-Slint for the Elecrow ThinkNode M9 (ESP32-S3), built from $GITHUB_SHA. The ZIP contains the update and factory images, LittleFS, OTA, manifest and installers. The LittleFS image includes an overview map. Factory installation writes it, while app-only updates preserve the existing filesystem. Add /Garmin/gmapsupp.img on microSD for detailed maps." \
             -- "$GITHUB_REF_NAME" firmware-*.zip firmware-*.bin littlefs-*.bin mt-esp32s3-ota.bin firmware-*.mt.json SHA256SUMS

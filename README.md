@@ -20,14 +20,16 @@ From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a
 
 ## Offline maps
 
-**The M9 reads only Garmin IMG vector maps from microSD.** Copy one compatible file to `/Garmin/gmapsupp.img` at the root of the card. Legacy PNG tiles and raster PMTiles archives are no longer supported.
+**Press Map to open the built-in world map without a microSD card.** The M9 LittleFS image includes `/Garmin/gmapbmap.img` with land, seas, lakes, rivers, country borders and cities from [Natural Earth](https://www.naturalearthdata.com/).
+
+For street detail, [build a Montenegro IMG](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) or use another compatible Garmin IMG. Copy the file to `/Garmin/gmapsupp.img` at the root of the microSD card. When the scale bar reads **20 km** or less, the M9 automatically draws regional detail wherever it overlaps the screen. The world map remains visible beyond the regional file’s bounds. Both maps are vector-only. Legacy PNG tiles and raster PMTiles archives are no longer supported.
 
 | Node positions | Virpazar and Lake Skadar | Virpazar town center |
 | :---: | :---: | :---: |
 | ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Drinking water and lodging in Virpazar at zoom 16](images/m9/virpazar16.png) |
 
-- **Without a card**, press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
-- **With a microSD card**, press **Map** to open the vector map. Follow GPS keeps your position centered. Pan with the arrow keys to pause tracking, then press **C** to resume. **+** and **−** change zoom without changing the tracking mode. Press **T** or **Map** to switch views.
+- Press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
+- **Follow GPS** keeps your position centered. Pan with the arrow keys to pause tracking, then press **C** to resume. **+** and **−** change zoom without changing the tracking mode. Press **T** or **Map** to switch views.
 
 Press **L** on either map to open the legend. It covers 20 types of points of interest and 10 terrain categories. Around Virpazar, look for reeds and blue strokes marking wetlands. In town, a bed marks lodging and a tent marks a campsite.
 
@@ -41,7 +43,7 @@ On the vector map, street names follow the roads and route numbers appear in box
 
 Both maps keep north at the top. The white **N** arrow stays fixed in the upper left. The black M9 arrow turns with your GPS course over ground. Green triangles show the direction of moving peers. A dot marks a stopped node or one without a reliable course.
 
-On the SD map, press **N** to cycle through visible peers. The selected peer turns magenta and its course and speed appear in the header when available. A **~** marks an estimate from two recent positions. Press **M** to return to your own readings without moving the map.
+On the vector map, press **N** to cycle through visible peers. The selected peer turns magenta and its course and speed appear in the header when available. A **~** marks an estimate from two recent positions. Press **M** to return to your own readings without moving the map.
 
 | Virpazar · M-2 and R-15 | Podgorica · Morača crossings |
 | :---: | :---: |
@@ -51,9 +53,9 @@ On the SD map, press **N** to cycle through visible peers. The selected peer tur
 
 ### Garmin IMG compatibility
 
-The [Virpazar and Podgorica map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) shows how to turn an OpenStreetMap extract into a Garmin-compatible vector map with [mkgmap](https://www.mkgmap.org.uk/) and the included style. The M9 renders roads, waterways, land cover, place names and selected points of interest from the file.
+The [Montenegro map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) shows how to turn an OpenStreetMap extract into a Garmin-compatible vector map with [mkgmap](https://www.mkgmap.org.uk/) and the included style. The M9 renders roads, waterways, land cover, place names and selected points of interest from the file.
 
-The reader supports a **single classic, unencrypted IMG map** with contiguous TRE, RGN and LBL sections and 8-bit labels. It does not support NT/GMP maps, multi-map archives, custom TYP styles or turn-by-turn routing.
+Each source must contain a **single classic, unencrypted IMG map** with contiguous TRE, RGN and LBL sections and 8-bit labels. The M9 does not support NT/GMP maps, multi-map archives, custom TYP styles or turn-by-turn routing.
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Both examples use the [Geofabrik Montenegro extract](https://download.geofabrik.de/europe/montenegro/index.html).
 
@@ -61,7 +63,7 @@ Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright
 
 The [firmware workflow](https://github.com/D4rk4/Meshtastic-next/actions/workflows/m9-release.yml) builds only `thinknode_m9-slint`. Pushing a new tag publishes the firmware to [GitHub Releases](https://github.com/D4rk4/Meshtastic-next/releases). A manual run produces a downloadable build artifact without creating a release.
 
-The ZIP includes the update and factory images, LittleFS, OTA, the device manifest and installation scripts. Download the map separately or build one using the [map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md).
+The ZIP includes the update and factory images, LittleFS, OTA, the device manifest and installation scripts. The factory installer writes the world map to LittleFS. An app-only update preserves the existing filesystem, so it cannot add the map to older installations. For optional regional detail, use the [map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md).
 
 Install [PlatformIO](https://platformio.org/) and the [Espressif Rust toolchain](https://github.com/esp-rs/espup). Load the environment generated by `espup`, then run the following commands.
 

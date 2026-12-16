@@ -315,6 +315,7 @@ class Native final : public Mesh, public concurrency::OSThread
     {
         return transmit(id, reinterpret_cast<const uint8_t *>(text.data()), text.size());
     }
+    const char *mapTitle() const override { return map.title(); }
     geo::View &mapView() override { return map.view; }
     bool drawMap(MapPixels &pixels, bool reset, carto::Roads *roads) override { return map.draw(pixels, reset, roads); }
     bool act(Action action, uint32_t id) override;

@@ -1,6 +1,6 @@
 // Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
 #include "../../FlipCtl.cpp"
-#include "../Garmin.h"
+#include "file-source.h"
 #include "zeta-route.h"
 #include <cassert>
 #include <fstream>
@@ -10,26 +10,13 @@
 using namespace flipctl;
 static uint32_t now;
 uint32_t flipctl::ticks() { return now; }
-struct FileSource final : carto::Source {
-    std::ifstream input;
-    uint32_t length;
-    unsigned reads = 0, bytes = 0;
-    explicit FileSource(const char *path) : input(path, std::ios::binary | std::ios::ate), length(input.tellg()) { assert(input); }
-    uint32_t size() const override { return length; }
-    bool read(uint32_t pos, uint8_t *dst, size_t count) override
-    {
-        ++reads;
-        bytes += count;
-        return bool(input.seekg(pos).read(reinterpret_cast<char *>(dst), count));
-    }
-};
-
 struct TestMesh final : Mesh {
     FileSource *file = nullptr;
-    std::unique_ptr<carto::PageCache> cache;
+    FileSource world{std::getenv("M9_BASEMAP") ? std::getenv("M9_BASEMAP") : "../maps/world/gmapbmap.img"};
+    std::unique_ptr<carto::MapSet> maps;
     unsigned totalReads = 0, totalBytes = 0;
     geo::View camera;
-    bool mapDirty = true, virpazar = false;
+    bool mapDirty = true, virpazar = false, country = false;
     unsigned mapDraws = 0;
     geo::View &mapView() override { return camera; }
     bool localFix = true;
@@ -87,20 +74,23 @@ struct TestMesh final : Mesh {
             return true;
         }
         ++mapDraws;
-        file->reads = file->bytes = 0;
+        world.reads = world.bytes = file->reads = file->bytes = 0;
         const auto start = std::chrono::steady_clock::now();
-        if (!cache)
-            cache = std::make_unique<carto::PageCache>(*file);
-        assert(carto::renderCached(*cache, pixels, camera, roads));
-        assert(file->reads <= 40);
-        totalReads += file->reads;
-        totalBytes += file->bytes;
+        if (!maps) {
+            maps = std::make_unique<carto::MapSet>(world, *file);
+            assert(maps->open(camera));
+        }
+        assert(maps->render(pixels, camera, roads));
+        assert(file->reads <= (country ? 80u : 40u));
+        totalReads += file->reads + world.reads;
+        totalBytes += file->bytes + world.bytes;
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-        printf("IMG Z%d: %u reads, %u bytes, %lld us (host)\n", camera.zoom(), file->reads, file->bytes, (long long)us.count());
+        printf("%s Z%d: %u reads, %u bytes, %lld us (host)\n", maps->title(), camera.zoom(),
+               file->reads + world.reads, file->bytes + world.bytes, (long long)us.count());
         carto::legend(pixels, camera);
         return true;
     }
-    const char *mapTitle() const override { return virpazar ? "> Virpazar / OSM" : file ? "> Podgorica / OSM" : "> Map"; }
+    const char *mapTitle() const override { return maps ? maps->title() : "> Map"; }
     bool redacted() const override { return locked; }
     bool act(Action action, uint32_t id) override
     {
@@ -114,7 +104,7 @@ struct TestMesh final : Mesh {
             }
             current = Panel::Map;
         } else if (action == Action::Home) {
-            cache.reset();
+            maps.reset();
             current = Panel::Home;
         } else
             return false;
@@ -290,33 +280,83 @@ int main(int argc, char **argv)
     step(Down);
     step(Enter);
     save("empty");
+    // No microSD. Sample both sides of the Adriatic coast and check
+    // that land and sea survive even when no detail source is present.
+    FileSource noCard;
+    mesh.file = &noCard;
+    step(HOME_KEY);
+    mesh.camera.focus({0.5, 0.5});
+    mesh.camera.setZoom(1);
+    step(MAP_KEY);
+    save("world-global");
+    mesh.camera.focus(geo::project(423000000, 186000000));
+    mesh.camera.setZoom(6);
+    step();
+    assert(mesh.maps && !mesh.maps->detailed());
+    save("world-adriatic");
+    const auto sampleColor = [&](int32_t lat, int32_t lon) {
+        const auto p = mesh.camera.pixel(geo::project(lat, lon));
+        assert(p.x >= 0 && p.x < 320 && p.y >= 0 && p.y < 181);
+        return pixels[(p.y + 36) * 320 + p.x];
+    };
+    assert(sampleColor(421000000, 170000000) == MapPixels::palette[MapPixels::Water]);
+    assert(sampleColor(430000000, 200000000) == MapPixels::palette[MapPixels::Land]);
+    step(HOME_KEY);
     if (argc == 3) {
         FileSource source(argv[2]);
         mesh.file = &source;
         auto map = std::make_unique<carto::Garmin>(source, mesh.camera);
-        assert(map->center(mesh.camera));
+        carto::Garmin::Bounds coverage;
+        assert(map->bounds(coverage));
+        mesh.camera.focus(coverage.midpoint());
         const auto center = mesh.camera.origin();
-        mesh.virpazar = center.x < geo::project(422450000, 191700000).x;
-        std::ofstream(argv[1] + std::string("/region.txt")) << (mesh.virpazar ? "Virpazar" : "Podgorica");
+        mesh.country = coverage.contains(geo::project(431550000, 191210000)) &&
+                       coverage.contains(geo::project(419290000, 192080000));
+        mesh.virpazar = mesh.country || center.x < geo::project(422450000, 191700000).x;
+        std::ofstream(argv[1] + std::string("/region.txt")) << (mesh.country ? "Montenegro" : mesh.virpazar ? "Virpazar" : "Podgorica");
         const auto city = mesh.virpazar ? geo::project(422450000, 190975000) : geo::project(424350000, 192600000);
-        assert(std::abs(center.x - city.x) < 0.0005 && std::abs(center.y - city.y) < 0.0005);
+        if (!mesh.country)
+            assert(std::abs(center.x - city.x) < 0.0005 && std::abs(center.y - city.y) < 0.0005);
         auto place = [&](unsigned id, int lat, int lon) {
             auto &n = mesh.peers[id];
             n.id = id;
             n.position = {lat, lon, 9};
         };
         if (mesh.virpazar) {
-            mesh.camera.focus(geo::project(422462724, 190906057));
+            place(10, 422462724, 190906057);
         } else {
             place(10, 424416000, 192601000);
             place(11, 424435000, 192564000);
             place(12, 424387000, 192643000);
             place(13, 424491000, 192701000);
-            mesh.camera.focus(geo::project(424417000, 192595000));
         }
-        mesh.camera.setZoom(12);
+        mesh.camera.setZoom(3);
         step(HOME_KEY);
         step(MAP_KEY);
+        const auto fixedCenter = mesh.camera.origin();
+        for (int z = 3; z <= 15; ++z) {
+            if (z > 3)
+                step('+');
+            assert(mesh.maps->detailed() == (z >= 8));
+            assert(mesh.camera.following() && mesh.camera.origin().x == fixedCenter.x && mesh.camera.origin().y == fixedCenter.y);
+            char name[32];
+            std::snprintf(name, sizeof(name), "switch-%02d", z);
+            save(name);
+        }
+        for (int z = 14; z >= 7; --z) {
+            step('-');
+            assert(mesh.maps->detailed() == (z >= 8));
+        }
+        for (int z = 8; z <= 12; ++z)
+            step('+');
+        assert(mesh.maps->detailed());
+        mesh.camera.focus(geo::project(450000000, 210000000));
+        step();
+        assert(!mesh.maps->detailed());
+        mesh.camera.focus(fixedCenter);
+        mesh.camera.follow();
+        step();
+        assert(mesh.maps->detailed());
         save(mesh.virpazar ? "virpazar12" : "podgorica12");
         first = pixels;
         step('l');
@@ -335,6 +375,16 @@ int main(int argc, char **argv)
             step();
             save(name);
         };
+        if (mesh.country) {
+            sample("montenegro", 427000000, 193000000, 8);
+            sample("kotor", 424345000, 187667000, 12);
+            sample("bar", 420950000, 190910000, 13);
+            assert(mesh.maps->detailed());
+            assert(sampleColor(420950000, 190860000) == MapPixels::palette[MapPixels::Water]);
+            sample("podgorica", 424417000, 192595000, 14);
+            sample("zabljak", 431548000, 191215000, 13);
+            sample("ulcinj", 419280000, 192040000, 13);
+        }
         if (mesh.virpazar) {
             sample("skadar", 422699000, 191305000, 13);
             sample("camp", 422360000, 190945000, 15);
@@ -441,12 +491,13 @@ int main(int argc, char **argv)
                 std::snprintf(name, sizeof(name), "follow-%03d", i);
                 save(name);
             }
-            assert(mesh.totalBytes <= 65536 && mesh.mapDraws - renderStart <= route.frames - (resume - pan) + 1);
+            assert(mesh.totalBytes <= (mesh.country ? 131072u : 65536u));
+            assert(mesh.mapDraws - renderStart <= route.frames - (resume - pan) + 1);
             printf("Follow GPS: %.0f m, %d fixes, %u redraws, %u reads (%u bytes), %llu LCD bytes\n",
                    route.distance.back(), route.frames, mesh.mapDraws - renderStart, mesh.totalReads, mesh.totalBytes,
                    (unsigned long long)pixelBytes);
         }
-        mesh.cache.reset();
+        mesh.maps.reset();
         mesh.file = nullptr;
     }
 }

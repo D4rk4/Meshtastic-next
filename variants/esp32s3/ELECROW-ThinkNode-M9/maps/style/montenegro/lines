@@ -1,0 +1,7 @@
+ref=* { name '${ref} ${name}' | '${ref}' }
+ref!=* & name=* { name '${name}' }
+feature=highway [0x01 resolution 16]
+feature=main [0x03 resolution 16]
+feature=secondary [0x03 resolution 18]
+feature=river [0x1f resolution 16]
+include "../lines";

@@ -1,0 +1,34 @@
+// Verify the shipped LittleFS map through the same file adapter and reader
+// as the emulator. A spurious mkgmap 0x4b background would fill the ocean.
+#include "file-source.h"
+using namespace flipctl;
+
+int main()
+{
+    FileSource world("../../maps/world/gmapbmap.img"), empty;
+    carto::MapSet maps(world, empty);
+    MapPixels map{};
+    geo::View camera;
+    assert(maps.open(camera));
+    maps.focus(camera, nullptr);
+    assert(camera.ready() && camera.zoom() == 1);
+    assert(maps.render(map, camera, nullptr) && !maps.detailed());
+    for (int zoom : {1, 4, 8}) {
+        camera.setZoom(zoom);
+        camera.focus(geo::project(-850511288, 0));
+        assert(maps.render(map, camera, nullptr));
+        assert(map.pixel(160, 90) == MapPixels::palette[MapPixels::Land]);
+    }
+    const auto adriatic = geo::project(421000000, 170000000);
+    maps.focus(camera, &adriatic);
+    for (int zoom : {6, 8, 12, 15}) {
+        camera.setZoom(zoom);
+        for (const auto &[p, color] : {std::pair{adriatic, MapPixels::Water},
+                                      {geo::project(430000000, 200000000), MapPixels::Land},
+                                      {geo::project(0, 1799999000), MapPixels::Water}}) {
+            camera.focus(p);
+            assert(maps.render(map, camera, nullptr) && !maps.detailed());
+            assert(map.pixel(160, 90) == MapPixels::palette[color]);
+        }
+    }
+}

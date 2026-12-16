@@ -1,0 +1,2 @@
+feature=water_major [0x3c resolution 16]
+include "../polygons";
