@@ -12,6 +12,7 @@ river crossings and city services.
 
 ## Load a map
 
+**Only vector maps are supported.** The M9 no longer loads PNG tiles or raster PMTiles archives.
 Place the generated file at `/Garmin/gmapsupp.img` on microSD. Open Map to use
 the current position or the IMG bounds center before acquiring a fix. Use the
 arrow keys to pan and + or - to zoom. Press **T** or the map key to switch between the SD map and the node map.
