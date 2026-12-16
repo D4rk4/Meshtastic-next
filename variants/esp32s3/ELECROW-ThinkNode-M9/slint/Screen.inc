@@ -56,7 +56,7 @@ void enterAtlas(uint32_t id)
     const bool fromMap = cursor.page == Page::Map;
     if (fromMap) {
         if (!mesh.act(Action::Home))
-            return notify("Cannot leave tiles");
+            return notify("Cannot leave map");
         cursor.page = Page::Atlas;
     } else {
         push(Page::Atlas);
@@ -96,7 +96,7 @@ void atlasKey(Key key)
             cursor.page = Page::Map;
             zoom = false;
         } else {
-            notify("Tiles unavailable");
+            notify("Check /Garmin/gmapsupp.img");
         }
         break;
     case 'd':
@@ -191,7 +191,7 @@ bool renderSlint()
     }
     f.buttons[0] = "Esc Back";
     if (page == Page::Map) {
-        f.mode = slint::Tiles;
+        f.mode = slint::Chart;
         const bool following = mesh.mapView().following();
         const auto *node = find(mapNode ? mapNode : s.own);
         const auto *local = find(s.own);

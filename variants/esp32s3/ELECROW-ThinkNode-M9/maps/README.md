@@ -14,8 +14,9 @@ river crossings and city services.
 
 Place the generated file at `/Garmin/gmapsupp.img` on microSD. Open Map to use
 the current position or the IMG bounds center before acquiring a fix. Use the
-arrow keys to pan and + or - to zoom. T switches to the node map. Pressing the
-map key while viewing the SD map cycles through the available styles. Press **L** to open or close the map legend.
+arrow keys to pan and + or - to zoom. Press **T** or the map key to switch between the SD map and the node map.
+Press **L** to open or close the legend. Follow GPS keeps the local fix centered.
+Panning suspends tracking. Press **C** to resume it without changing the zoom.
 
 Use **one IMG at a time**. Each build creates a file named `gmapsupp.img`.
 Keep the two outputs in separate folders and back up any existing file on the card.
@@ -73,10 +74,8 @@ cap from covering adjacent segments. The palette and north-up convention are
 inspired by the [Garmin Quest 2 map page](https://static.garmin.com/pumac/FJCruiserQuest_ownersmanual.pdf#page=33).
 
 Multi-map archives, NT/GMP, arbitrary TYP styles, routing and turn instructions
-are outside this profile. PNG tiles at `/map/<style>/<z>/<x>/<y>.png` and
-raster PMTiles v3 at `/map/<style>/<style>.pmtiles` are separate options.
-Raster tiles must be 256 pixels square. The PMTiles reader accepts uncompressed
-PNG payloads with raw or gzip directories up to 512 KiB.
+are outside this profile. The M9 reads only `/Garmin/gmapsupp.img` from microSD.
+The node map remains available without a card.
 
 ## Attribution
 

@@ -23,7 +23,7 @@
 #include "security/LockdownDisplay.h"
 #include "slint/Panel.h"
 #include "slint/Atlas.h"
-#include "slint/Tiles.h"
+#include "slint/VectorMap.h"
 #include <Wire.h>
 
 namespace flipctl
@@ -35,7 +35,7 @@ namespace
 class Native final : public Mesh, public concurrency::OSThread
 {
     LCD lcd;
-    TileMap map;
+    VectorMap map;
     NodeStore::Records peers;
     std::map<uint32_t, ChatHistory> chats;
     std::vector<uint32_t> recent;
@@ -315,9 +315,8 @@ class Native final : public Mesh, public concurrency::OSThread
     {
         return transmit(id, reinterpret_cast<const uint8_t *>(text.data()), text.size());
     }
-    const char *mapTitle() const override { return map.title(); }
     geo::View &mapView() override { return map.view; }
-    bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) override { return map.draw(pixels, reset, roads); }
+    bool drawMap(MapPixels &pixels, bool reset, carto::Roads *roads) override { return map.draw(pixels, reset, roads); }
     bool act(Action action, uint32_t id) override;
     std::string info(Action action) const override;
     void position(uint32_t id, const meshtastic_Position &p)
@@ -356,7 +355,6 @@ bool Native::act(Action action, uint32_t id)
             return false;
         current = Panel::Map;
         return true;
-    case Action::MapOptions: map.nextStyle(); return true;
     default: break;
     }
     if (status().locked)

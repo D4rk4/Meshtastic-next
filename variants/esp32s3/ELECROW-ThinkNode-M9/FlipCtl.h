@@ -18,7 +18,6 @@ enum class Action {
     Home,
     Chat,
     Map,
-    MapOptions,
     Brightness,
     Timeout,
     Alert,
@@ -67,9 +66,9 @@ struct Mesh {
     virtual const char *reply(unsigned index) const = 0;
     Editor editor;
     virtual bool send(uint32_t id, const std::string &text) = 0;
-    virtual const char *mapTitle() const { return "> Map"; }
+    virtual const char *mapTitle() const { return "> Garmin / OSM"; }
     virtual geo::View &mapView() = 0;
-    virtual bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) = 0;
+    virtual bool drawMap(MapPixels &pixels, bool reset, carto::Roads *roads) = 0;
     virtual bool unlock(const std::string &) { return false; }
     virtual bool pairing() const { return false; }
     virtual std::string pairingCode() const { return {}; }

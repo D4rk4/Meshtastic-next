@@ -133,12 +133,12 @@ type Writer = unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, *const Rgb5
 struct Scanlines {
     target: *mut core::ffi::c_void,
     write: Writer,
-    tiles: bool,
+    external_map: bool,
 }
 impl LineBufferProvider for Scanlines {
     type TargetPixel = Rgb565Pixel;
     fn process_line(&mut self, y: usize, range: core::ops::Range<usize>, draw: impl FnOnce(&mut [Rgb565Pixel])) {
-        if self.tiles && (36..217).contains(&y) { return; }
+        if self.external_map && (36..217).contains(&y) { return; }
         let mut line = [Rgb565Pixel::default(); 320];
         draw(&mut line[..range.len()]);
         unsafe { (self.write)(self.target, y as u32, range.start as u32, line.as_ptr(), range.len() as u32); }
@@ -210,7 +210,7 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, t
     ui.set_items(Rc::new(VecModel::from(rows)).into());
     display.window.request_redraw();
     display.window.draw_if_needed(|renderer| {
-        renderer.render_by_line(Scanlines { target, write, tiles: f.mode == 1 });
+        renderer.render_by_line(Scanlines { target, write, external_map: f.mode == 1 });
     })
 }
 

@@ -64,8 +64,8 @@ class Display
     {
         if (!available())
             return false;
-        const bool map = mode == Tiles || mode == Atlas;
-        if (mode != Tiles && roads) {
+        const bool map = mode == Chart || mode == Atlas;
+        if (mode != Chart && roads) {
             heap_caps_free(roads);
             roads = nullptr;
         }
@@ -79,7 +79,7 @@ class Display
                 return false;
             pixels->map = new (mem) MapPixels{};
         }
-        if (mode == Tiles && !roads) {
+        if (mode == Chart && !roads) {
             void *mem = heap_caps_malloc(sizeof(carto::Roads), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (mem)
                 roads = new (mem) carto::Roads{};
@@ -93,10 +93,10 @@ class Display
     {
         if (!prepare(frame.mode))
             return false;
-        const bool map = frame.mode == Tiles || frame.mode == Atlas;
+        const bool map = frame.mode == Chart || frame.mode == Atlas;
         pixels->overlay = nullptr;
         pixels->begin(first);
-        if (frame.mode == Atlas || (previous != frame.mode && (map || previous == Tiles || previous == Atlas)))
+        if (frame.mode == Atlas || (previous != frame.mode && (map || previous == Chart || previous == Atlas)))
             pixels->mapChanged();
         if (!m9_render(handle, &frame, pixels, line))
             return false;
@@ -107,7 +107,7 @@ class Display
         return true;
     }
 
-    bool wasTiles() const { return previous == Tiles; }
+    bool wasChart() const { return previous == Chart; }
     Raster *data() const { return pixels; }
     void icon(const Mask &mask, int x, int y, bool selected, bool replace = false)
     {

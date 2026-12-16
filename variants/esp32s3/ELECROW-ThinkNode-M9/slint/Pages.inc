@@ -14,7 +14,7 @@ bool renderPage()
     slint::Frame f{};
     f.buttons[0] = "Back";
     if (page == Page::Legend) {
-        f.mode = slint::Tiles;
+        f.mode = slint::Chart;
         f.heading = "> Map legend";
         f.extra = "POI / Terrain";
         f.buttons[3] = "L Close";

@@ -25,7 +25,7 @@ From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a
 | ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Drinking water and lodging in Virpazar at zoom 16](images/m9/virpazar16.png) |
 
 - **Without a card**, press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
-- **With a microSD card**, place a compatible map at `/Garmin/gmapsupp.img` and press **Map**. Use the arrow keys to pan, **+** and **−** to zoom, and **C** to center on your position. Press **T** to switch between the two views.
+- **With a microSD card**, place a compatible map at `/Garmin/gmapsupp.img` and press **Map**. Follow GPS keeps your position centered. Pan with the arrow keys to pause tracking, then press **C** to resume. **+** and **−** change zoom without changing the tracking mode. Press **T** or **Map** to switch views.
 
 Press **L** on either map to open the legend. It covers 20 types of points of interest and 10 terrain categories. Around Virpazar, look for reeds and blue strokes marking wetlands. In town, a bed marks lodging and a tent marks a campsite.
 

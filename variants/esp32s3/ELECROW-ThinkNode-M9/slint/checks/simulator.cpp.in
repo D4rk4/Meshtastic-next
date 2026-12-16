@@ -77,7 +77,7 @@ struct TestMesh final : Mesh {
     const ChatHistory *history(uint32_t) const override { return &chat; }
     const char *reply(unsigned i) const override { return i == 0 ? "OK" : i == 1 ? "Спасибо!" : nullptr; }
     bool send(uint32_t, const std::string &) override { return false; }
-    bool tiles(MapPixels &pixels, bool reset, carto::Roads *roads) override
+    bool drawMap(MapPixels &pixels, bool reset, carto::Roads *roads) override
     {
         if (!reset && !mapDirty)
             return false;
@@ -136,7 +136,7 @@ int main(int argc, char **argv)
                 frame.expand(j, pixels.data() + 320 * j + x, x, w);
             bytes += w * h * 2;
         });
-        // A simulated tile layer is solid blue under the dynamic markers.
+        // A simulated map background is solid blue under the dynamic markers.
         if (!mesh.file && mesh.panel() == Panel::Map && frame.map) {
             for (int y = 0; y < 181; ++y)
                 for (int x = 0; x < 320; ++x)

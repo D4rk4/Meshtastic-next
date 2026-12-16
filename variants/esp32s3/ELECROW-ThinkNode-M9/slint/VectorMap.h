@@ -7,23 +7,18 @@
 namespace flipctl
 {
 namespace carto { class Roads; }
-class TileMap
+class VectorMap
 {
     struct Archive;
     std::unique_ptr<Archive> archive;
-    std::string style;
-    bool vectorMap = false;
-    bool mapSelected = false;
     bool dirty = true;
 
   public:
-    TileMap();
-    ~TileMap();
+    VectorMap();
+    ~VectorMap();
     void release();
     geo::View view;
-    const char *title() const { return vectorMap ? "> Garmin / OSM" : "> Map / Tiles"; }
     bool focus(const NodeStore::Records &nodes, uint32_t id);
-    void nextStyle();
     bool draw(MapPixels &pixels, bool reset, carto::Roads *roads);
 };
 } // namespace flipctl

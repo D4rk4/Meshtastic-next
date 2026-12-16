@@ -4,7 +4,7 @@
 
 namespace flipctl::slint
 {
-enum Mode : int32_t { Dashboard, Tiles, Atlas, List, Work, Detail, Chat, Reader };
+enum Mode : int32_t { Dashboard, Chart, Atlas, List, Work, Detail, Chat, Reader };
 struct Marker {
     int32_t x, y;
     uint32_t flags;

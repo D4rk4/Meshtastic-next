@@ -35,30 +35,6 @@ struct MapPixels {
     {
         return palette[(packed[y][x / 2] >> ((x & 1) * 4)) & 15];
     }
-
-    // Raster tiles have no feature tags. Preserve hue for roads, water and
-    // vegetation, and give near-white land the Quest-style yellow background.
-    static uint8_t tileColor(int r, int g, int b)
-    {
-        if (std::max({r, g, b}) < 75)
-            return Ink;
-        if (b > r + 18 && b >= g)
-            return b - r > 115 ? Lake : Water;
-        if (g > r + 6 && g > b + 8)
-            return g < 166 ? Forest : Park;
-        if (r > g + 40 && b > g + 35)
-            return Route;
-        if (r > g + 27)
-            return g < 129 ? Highway : Major;
-        if (b + 28 < g)
-            return Sand;
-        if (r > 241 && g > 241 && b > 241)
-            return Paper;
-        if (r > 205)
-            return Land;
-        return r > 156 ? Rock : Street;
-    }
-
 };
 static_assert(sizeof(MapPixels) == 28960);
 

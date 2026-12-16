@@ -397,17 +397,13 @@ class Screen
                 mesh.mapView().follow();
             push(Page::Map);
         } else
-            notify("Position unavailable");
+            notify("Check /Garmin/gmapsupp.img");
     }
 
     void mapKey(Key key)
     {
-        if (key.code == 't' || key.code == 'T')
+        if (key.code == 't' || key.code == 'T' || key.code == MAP_KEY)
             return enterAtlas(mapNode);
-        if (key.code == MAP_KEY || (key.code == Enter && key.held)) {
-            mesh.act(Action::MapOptions);
-            return;
-        }
         switch (key.code) {
         case 'm':
         case 'M':
@@ -695,12 +691,12 @@ class Screen
         refresh();
         bool mapChanged = false;
         if (cursor.page == Page::Map) {
-            if (!display.prepare(slint::Tiles))
+            if (!display.prepare(slint::Chart))
                 return nullptr;
             auto &view = mesh.mapView();
             trackSelf(view, mesh.status());
             const bool moved = view.takeChange();
-            mapChanged = mesh.tiles(*display.data()->map, moved || legendShown || !display.wasTiles(), display.roadIndex());
+            mapChanged = mesh.drawMap(*display.data()->map, moved || legendShown || !display.wasChart(), display.roadIndex());
         }
         ready = renderPage();
         if (!ready)

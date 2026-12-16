@@ -5,7 +5,7 @@ using namespace flipctl::geo;
 
 int main()
 {
-    // At a tile seam a nearby peer across the date line must stay in the viewport.
+    // A nearby peer across the date line must stay in the viewport.
     View v;
     assert(!v.ready());
     v.focus(project(0, 1799990000));

@@ -150,7 +150,7 @@ int main()
     assert(s.cursor.page == Page::Atlas);
     s.mesh.allow = true;
     s.atlasKey({'T'});
-    assert(s.renderSlint() && mode == slint::Tiles && !s.mapNode && s.mesh.camera.following());
+    assert(s.renderSlint() && mode == slint::Chart && !s.mapNode && s.mesh.camera.following());
     assert(s.display.data()->bits[239][39] == 128);
     s.enterAtlas(4);
     assert(s.renderSlint() && s.atlas.target == 4 && !s.atlas.view.following());

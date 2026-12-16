@@ -1,5 +1,4 @@
 #include "../Raster.h"
-#include "../TileArchive.h"
 #include "../../FlipCtlPaint.h"
 #include <cassert>
 #include <cstdio>
@@ -40,13 +39,5 @@ int main()
     assert(draft.text.size() == 220 && draft.cursor == 220);
     assert(wrappedPrefix("abc\ndef", 296, 17) == 4);
     assert(wrappedPrefix("ЖЖЖ", 12, 17) == 2);
-    using namespace flipctl::tiles;
-    assert(tileId(0, 0, 0) == 0 && tileId(1, 0, 1) == 2 && tileId(1, 1, 0) == 4);
-    const uint8_t directory[] = {2, 1, 3, 1, 2, 9, 8, 1, 0};
-    Span entry{};
-    bool leaf = false;
-    assert(locate(directory, sizeof(directory), 5, entry, leaf) && !leaf && entry.offset == 9 && entry.length == 8);
-    assert(!locate(directory, sizeof(directory), 3, entry, leaf));
-    assert(!locate(directory, sizeof(directory) - 1, 5, entry, leaf));
     printf("1-bit UI %zu B, map %zu B, RGB565 row %zu B\n", sizeof(display.bits), sizeof(map), sizeof(line));
 }

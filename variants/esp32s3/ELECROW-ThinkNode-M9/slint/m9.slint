@@ -123,7 +123,7 @@ export component M9Window inherits Window {
                       text: item.detail; color: parent.current ? FlipperTheme.white : FlipperTheme.black; }
         }
     }
-    // Mode 1 leaves the middle band to the SD/PMTiles renderer.
+    // The IMG renderer or map legend owns the middle band in mode 1.
     if root.mode == 2: MeshMap {
         x: 0; y: 36px; width: 320px; height: 181px;
         grid-x: root.grid-x; grid-y: root.grid-y;

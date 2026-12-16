@@ -18,7 +18,7 @@ to the ST7789 on the shared SPI bus, releasing the bus between strips.
 
 These figures exclude display metadata, temporary renderer allocations, the
 firmware heap and task stacks. The IMG reader can use an additional 64 KiB of
-PSRAM to retain pages during one draw. An additional road index of at most
+PSRAM to cache pages while the IMG file is open. An additional road index of at most
 4 KiB is retained while an SD map is open. It falls back to uncached reads when
 that allocation fails. Each animated selection updates just its mask. Closing
 the map releases its indexed buffer. Slint uses a single-threaded platform and
@@ -55,19 +55,22 @@ selection, radio configuration and options absent from the local settings menu.
 | Enter in chat | Send the draft |
 | D on MeshWork home | Toggle the local demo |
 | M on Home | Open the node map without SD or network access |
-| Map key or Map menu item | Open the SD map, preferring Garmin IMG |
+| Map key or Map menu item | Open `/Garmin/gmapsupp.img` on microSD |
 | L on either map | Open or close the map legend |
-| T on a map | Switch between the node map and SD map |
+| T or Map on a map | Switch between the node map and SD map |
 | N on SD map | Select the next visible peer and display its motion data |
 | M on SD map | Restore your own readings without recentering |
 | N on node map | Center the next positioned peer in numeric node ID order |
 | D on node map | Open the focused peer's details. Enter there opens chat |
-| C | Center local position |
+| C | Recenter and resume Follow GPS |
 | Arrows, + and - | Pan and change zoom |
 | Enter on map | Toggle up/down between panning and zoom |
-| Map key on SD map | Cycle available map styles |
 | Esc | Return |
 | Hold Enter on Home | Open the offline node map |
+
+Opening a map for your own location starts Follow GPS. A manual pan pauses
+tracking. Zooming preserves the current mode. If GPS loses its fix, the map
+holds the last center until a valid fix arrives.
 
 The node view uses Web Mercator with wrapped longitude and zoom levels 1–19.
 Both maps keep north up and display up to 32 targets, reserving room for the
@@ -108,6 +111,10 @@ optional IMG argument exercises the Virpazar or Podgorica fixture at zoom 12–1
 The GIF script also requires FFmpeg. It generates 320 × 240 and 640 × 480
 loops in `target/simulator/`. The Virpazar replay follows M-2 and R-15. The Podgorica replay covers
 two bridges, two moving peers, a stop and target selection. It checks that 180 frames share one base map.
+
+Run `sh checks/follow-gif.sh /absolute/path/to/virpazar/gmapsupp.img` to
+replay the simulated journey from Virpazar to Zeta station, including pan
+and recenter events.
 
 The memory LCD replays the hardware strip updates and compares every frame
 to the full 320 × 240 output. It captures PPM files in `target/simulator/frames/`.
