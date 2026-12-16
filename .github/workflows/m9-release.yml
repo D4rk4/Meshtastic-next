@@ -1,0 +1,95 @@
+name: ThinkNode M9 firmware
+
+on:
+  push:
+    tags: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m9-firmware-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SLINT_DIR: variants/esp32s3/ELECROW-ThinkNode-M9/slint
+      TARGET: thinknode_m9-slint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO and Espressif Rust
+        run: |
+          python -m pip install platformio==6.2.0
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o espup https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu
+          echo "f31411c64dffff4da0f0e23c432b9a5fda48942ff8695b8b21009ceb7007bcc0  espup" | sha256sum -c -
+          chmod +x espup
+          ./espup install --targets esp32s3 --toolchain-version 1.100.0.0 --export-file "$RUNNER_TEMP/esp.sh"
+
+      - name: Test map geometry, keyboard, fleet and Slint
+        env:
+          CXX: clang++
+        run: |
+          sh "$SLINT_DIR/checks/run.sh"
+          cargo test --locked --lib --manifest-path "$SLINT_DIR/Cargo.toml"
+
+      - name: Build and verify M9 firmware
+        run: |
+          source "$RUNNER_TEMP/esp.sh"
+          pio run -e "$TARGET"
+          sh "$SLINT_DIR/checks/firmware.sh" "$TARGET" "$(python bin/buildinfo.py long)"
+
+      - name: Package images and installers
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ota.bin" https://github.com/meshtastic/esp32-unified-ota/releases/download/v1.0.1/mt-esp32s3-ota.bin
+          python bin/package-m9.py "$(python bin/buildinfo.py long)" "$RUNNER_TEMP/ota.bin" "$RUNNER_TEMP/m9"
+          cd "$RUNNER_TEMP/m9"
+          sha256sum -c SHA256SUMS
+          unzip -t firmware-*.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thinknode-m9-${{ github.sha }}
+          path: ${{ runner.temp }}/m9/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: thinknode-m9-${{ github.sha }}
+          path: m9
+
+      - name: Verify the tag and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd m9
+          sha256sum -c SHA256SUMS
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$(jq -rn --arg tag "$GITHUB_REF_NAME" '$tag|@uri')" --jq .sha)
+          test "$tag_sha" = "$GITHUB_SHA"
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ThinkNode M9 · $GITHUB_REF_NAME" \
+            --notes "FlipCTL-Slint for the Elecrow ThinkNode M9 (ESP32-S3), built from $GITHUB_SHA. The ZIP contains the update and factory images, LittleFS, OTA, manifest and installers. Use /Garmin/gmapsupp.img on microSD for offline vector maps." \
+            -- "$GITHUB_REF_NAME" firmware-*.zip firmware-*.bin littlefs-*.bin mt-esp32s3-ota.bin firmware-*.mt.json SHA256SUMS

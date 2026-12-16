@@ -15,7 +15,7 @@ if not env.IsCleanTarget() and not env.IsIntegrationDump():
     if not cargo:
         raise RuntimeError("M9 Slint needs cargo and the esp toolchain. See slint/README.md")
     subprocess.run(
-        [cargo, "+esp", "build", "--release", "--target", target, "-Zbuild-std=core,alloc",
+        [cargo, "+esp", "build", "--locked", "--release", "--target", target, "-Zbuild-std=core,alloc",
          "--target-dir", str(out)],
         cwd=crate, env={**os.environ, "CARGO_PROFILE_RELEASE_PANIC": "abort"}, check=True,
     )
