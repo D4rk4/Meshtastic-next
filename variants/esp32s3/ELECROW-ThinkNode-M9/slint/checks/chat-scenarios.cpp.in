@@ -1,0 +1,92 @@
+// Chat input and notification regressions, including a persisted bell
+// preference.
+#include "../../FlipCtlInput.h"
+#include "../Behavior.h"
+#include <cassert>
+#include <map>
+#include <random>
+using namespace flipctl;
+
+struct UI {
+    bool alert_enabled = true;
+};
+struct External {
+    bool enabled = true, alert_message_buzzer = true, alert_bell_buzzer = true, use_pwm = true, use_i2s_as_buzzer = false;
+    uint32_t output_buzzer = 9, output_ms = 1000;
+};
+struct Modules {
+    bool has_external_notification = true;
+    External external_notification;
+};
+
+int main()
+{
+    static_assert(textCapacity(233, 245, 255 - 16 - 12) == 215);
+    static_assert(textCapacity(233, 245, 255 - 16) == 227);
+    static_assert(textCapacity(233, 0, 255) == 0);
+    UI ui;
+    Modules modules;
+    assert(configureSound(ui, modules, 9, false, [] { return true; }, [] { return true; }));
+    assert(!modules.external_notification.alert_message_buzzer && !modules.external_notification.alert_bell_buzzer);
+    assert(configureSound(ui, modules, 9, true, [] { return true; }, [] { return true; }));
+    assert(modules.external_notification.alert_bell_buzzer);
+    assert(configureSound(ui, modules, 9, false, [] { return true; }, [] { return true; }, false));
+    assert(configureSound(ui, modules, 9, true, [] { return true; }, [] { return true; }, false));
+    assert(!modules.external_notification.alert_bell_buzzer);
+    assert(!configureSound(ui, modules, 9, false, [] { return true; }, [] { return false; }, false));
+    assert(modules.external_notification.alert_message_buzzer && !modules.external_notification.alert_bell_buzzer);
+
+    Editor editor;
+    assert(editor.insert("AяB"));
+    editor.left();
+    editor.erase();
+    assert(editor.text == "AB" && editor.cursor == 1);
+    assert(typedKey('q', true) == "й" && typedKey('Q', true) == "Й" && typedKey('q', false) == "q");
+    assert(editor.insert(typedKey('q', true)) && editor.text == "AйB");
+    editor.left();
+    editor.right();
+    editor.erase();
+    assert(editor.text == "AB");
+
+    // Deleting one sender must leave the previous channel packet readable, even
+    // across repeated senders.
+    Unread group;
+    group.receive(3, 10, 111);
+    group.receive(3, 11, 222);
+    group.receive(3, 12, 111);
+    group.receive(111, 13, 111);
+    assert(group.count(3) == 3 && group.lastPacket(3) == 12);
+    group.forgetSender(111);
+    assert(group.total() == 1 && group.count(3) == 1 && group.lastPacket(3) == 11 && group.lastSender(3) == 222);
+    Unread unread;
+    unread.receive(11, 100);
+    unread.receive(12, 101);
+    unread.receive(11, 102);
+    unread.clear(11);
+    assert(unread.total() == 1 && unread.count(12) == 1 && unread.lastPacket(12) == 101);
+    std::map<uint32_t, uint32_t> reference{{12, 1}};
+    std::mt19937 rng(19769);
+    for (unsigned i = 0; i < 10000; ++i) {
+        const uint32_t id = rng() % 80;
+        if (rng() % 4) {
+            unread.receive(id, i + 1);
+            ++reference[id];
+            assert(unread.lastPacket(id) == i + 1);
+        } else {
+            unread.clear(id);
+            reference.erase(id);
+        }
+        uint32_t total = 0;
+        for (auto [key, count] : reference) {
+            total += count;
+            assert(unread.count(key) == count);
+        }
+        assert(unread.total() == total);
+    }
+    Banner banner;
+    banner.receive(11, 100, true, true, 12, Banner::Kind::Alert, "alarm");
+    assert(!banner.visible(100));
+    banner.receive(11, 100, true, false, 12, Banner::Kind::Detection, "door\nopen");
+    assert(banner.visible(100) && banner.kind == Banner::Kind::Detection && banner.sender == 12 && banner.text == "door open");
+    assert(!banner.visible(100 + Banner::life));
+}

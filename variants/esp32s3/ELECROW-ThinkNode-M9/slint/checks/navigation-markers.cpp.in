@@ -1,0 +1,28 @@
+// A waypoint focus must draw a marker without turning it into a selectable
+// peer.
+#include "../Fleet.h"
+#include <cassert>
+using namespace flipctl;
+int main()
+{
+    geo::View view;
+    const auto point = geo::project(424000000, 192000000);
+    view.focus(point);
+    NodeStore::Records peers;
+    Raster raster{};
+    MapPixels map{};
+    std::memset(map.packed, 0x22, sizeof(map.packed));
+    raster.map = &map;
+    Fleet fleet;
+    raster.begin();
+    fleet.update(raster, view, peers, 10, 0, 0, false, geo::AllNodes{}, &point);
+    assert(!fleet.nextPeer(0));
+    uint16_t pixel = 0;
+    raster.expand(126, &pixel, 160, 1);
+    assert(pixel != MapPixels::palette[MapPixels::Land]);
+    raster.begin();
+    fleet.update(raster, view, peers, 10, 0, 0, false);
+    assert(raster.changed[126]);
+    raster.expand(126, &pixel, 160, 1);
+    assert(pixel == MapPixels::palette[MapPixels::Land]);
+}

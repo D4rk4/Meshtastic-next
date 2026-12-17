@@ -1,3 +1,5 @@
+#include "../Invite.h"
+#include "../Standalone.h"
 #include "../Atlas.h"
 #include "../Display.h"
 #include "../Motion.h"
@@ -19,6 +21,7 @@ struct Position {
     int32_t latitude = 0, longitude = 0;
     unsigned satellites = 0;
     bool valid = true;
+    uint32_t timestamp = 0;
     bool hasCoordinates() const { return valid; }
 };
 struct NodeRecord {
@@ -39,6 +42,9 @@ struct Status {
     const char *role = "Client", *name = "M9", *preset = "LongFast";
 };
 struct Mesh {
+    invite::View inviteStatus() const { return {}; }
+    RadioHealth radioHealth() const { return {}; }
+    JournalHealth journalHealth() const { return JournalHealth::Saved; }
     bool imperial() const { return false; }
     struct {uint32_t at=0; int rssi=-90; float snr=8;bool valid=true;} lastRadio;
     std::map<uint32_t, NodeRecord> data;
@@ -90,6 +96,8 @@ struct Screen {
     bool fresh(const NodeRecord &node) const {return node.rssi!=0;}
     bool mapVisible(const NodeRecord &) const {return true;}
     std::string bannerText() const {return {};}
+    std::string waypointBanner() const { return {}; }
+    std::string waypointRange(const Status &) const { return {}; }
     unsigned language() const { return 0; }
     static const char *tr(const char *text) { return text; }
     Mesh mesh;

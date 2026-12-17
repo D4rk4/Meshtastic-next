@@ -1,0 +1,49 @@
+// Position timestamps, bounded request tracking and exact coordinate input must
+// remain correct across missing clocks, unrelated replies and uptime
+// wraparound.
+#include "../Navigation.h"
+#include <cassert>
+#include <climits>
+#include <cstdio>
+using namespace flipctl;
+int main()
+{
+    int32_t value = 0;
+    assert(parseCoordinate("-42.1234567", 90, value) && value == -421234567);
+    assert(parseCoordinate("180.0000000", 180, value) && value == 1800000000);
+    assert(!parseCoordinate("90.0000001", 90, value));
+    assert(!parseCoordinate("1.23456789", 90, value));
+    assert(!parseCoordinate("NaN", 90, value));
+    assert(!parseCoordinate("", 90, value));
+    assert(!parseCoordinate("--1", 90, value));
+    assert(!parseCoordinate("1.2.3", 90, value));
+    assert(!parseCoordinate("9999999999999999999999999", 90, value));
+    assert(parseCoordinate("-0.0000001", 90, value) && value == -1);
+    assert(parseAltitude("-123", value) && value == -123);
+    assert(!parseAltitude("1.2", value));
+    assert(!parseAltitude("2147483648", value));
+    NodeRequest r;
+    assert(r.start(11, 42, RequestKind::Position, UINT32_MAX - 100));
+    assert(!r.observe(12, 10, 10, 42, RequestKind::Position, true));
+    assert(!r.observe(11, 10, 10, 41, RequestKind::Position, true));
+    assert(!r.observe(11, 10, 10, 42, RequestKind::Sensors, true));
+    assert(!r.observe(11, 10, 10, 42, RequestKind::Position, false));
+    assert(r.state(100) == RequestState::Waiting);
+    assert(r.observe(11, 10, 10, 42, RequestKind::Position, true));
+    assert(r.state(100) == RequestState::Received);
+    assert(r.start(12, 43, RequestKind::Sensors, UINT32_MAX - 100));
+    assert(r.state(45000) == RequestState::TimedOut);
+    assert(!r.observe(12, 10, 10, 43, RequestKind::Sensors, true));
+    uint32_t random = 0x4d39;
+    for (unsigned i = 0; i < 10000; ++i) {
+        random = random * 1664525u + 1013904223u;
+        const auto magnitude = random % 900000001u;
+        char text[32];
+        std::snprintf(text, sizeof(text), "%s%u.%07u", i & 1 ? "-" : "", magnitude / 10000000, magnitude % 10000000);
+        assert(parseCoordinate(text, 90, value));
+        assert(value == (i & 1 ? -int32_t(magnitude) : int32_t(magnitude)));
+        assert(r.start(11, 42, RequestKind::Position, random));
+        assert(r.state(random + NodeRequest::timeout - 1) == RequestState::Waiting);
+        assert(r.state(random + NodeRequest::timeout) == RequestState::TimedOut);
+    }
+}

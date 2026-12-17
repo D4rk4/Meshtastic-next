@@ -1,0 +1,24 @@
+// The M9 adapter remains callable when waypoint support is compiled out.
+#include <cassert>
+#include <cstdint>
+#define MESHTASTIC_EXCLUDE_WAYPOINT 1
+enum class WaypointAction { Save, Channel, Direct, Delete };
+struct Waypoint {
+};
+struct Mesh {
+    virtual unsigned waypointCount() const = 0;
+    virtual Waypoint waypointAt(unsigned) const = 0;
+    virtual Waypoint waypointById(uint32_t) const = 0;
+    virtual uint64_t waypointDestinationRevision(WaypointAction, uint32_t) const = 0;
+    virtual const char *waypointAction(WaypointAction, const Waypoint &, uint32_t, uint32_t, uint64_t) = 0;
+};
+struct Native : Mesh {
+#include "../WaypointNative.inc"
+};
+int main()
+{
+    Native native;
+    assert(!native.waypointCount());
+    assert(!native.waypointDestinationRevision(WaypointAction::Direct, 42));
+    assert(native.waypointAction(WaypointAction::Save, {}, 0, 0, 0));
+}

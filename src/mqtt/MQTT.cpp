@@ -8,6 +8,7 @@
 #include "main.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#include "mesh/M9PrivateInvite.h"
 #include "mesh/Router.h"
 #include "mesh/generated/meshtastic/mqtt.pb.h"
 #include "mesh/generated/meshtastic/telemetry.pb.h"
@@ -743,6 +744,10 @@ void MQTT::publishQueuedMessages()
 
 void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex)
 {
+#ifdef M9_SLINT
+    if (isM9PrivateInvite(mp_decoded))
+        return;
+#endif
     if (mp_encrypted.via_mqtt)
         return; // Don't send messages that came from MQTT back into MQTT
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL

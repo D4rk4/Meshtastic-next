@@ -255,7 +255,7 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
         step(Up);
         step(Up);
         step(Enter);
-        for (unsigned j = 0; j < i; ++j)
+        for (unsigned j = 0; j < i + (i >= 5 ? 3 : 0); ++j)
             step(Down);
         const auto n = mesh.operations;
         step(Enter);

@@ -642,11 +642,61 @@ mod tests {
         }
     }
 
+    // A row change must invalidate the LCD once. Reusing the same row must not resubmit it.
+    unsafe fn check_panel_transitions(display: &Display) {
+        assert_eq!(display.writer, 0);
+        let mut frame: Frame = core::mem::zeroed();
+        frame.mode = 3;
+        frame.grid_x = 1;
+        frame.titles[0] = c"BASE".as_ptr();
+        frame.titles[1] = c"BRDG".as_ptr();
+        frame.sent_mask = 2;
+        frame.signal[0] = -90;
+        frame.signal[1] = -85;
+        frame.samples = 1;
+        let mut block: Block = core::mem::zeroed();
+        block.wrap = 1;
+        frame.block_count = 1;
+        frame.blocks = &block;
+        assert!(update_models(display, &frame));
+        assert!(!update_models(display, &frame));
+        let base = display.items.row_data(0).unwrap();
+        let bridge = display.items.row_data(1).unwrap();
+        assert!(!base.sent && bridge.sent);
+        assert_eq!((base.strength, bridge.strength), (9, 0));
+        assert!(display.blocks.row_data(0).unwrap().multiline);
+        block.wrap = 0;
+        frame.blocks = &block;
+        assert!(update_models(display, &frame));
+        assert!(!display.blocks.row_data(0).unwrap().multiline);
+        frame.grid_x = 0;
+        assert!(update_models(display, &frame));
+        assert_eq!(display.items.row_data(0).unwrap().strength, 0);
+        frame.titles[1] = core::ptr::null();
+        assert!(update_models(display, &frame));
+        assert_eq!(display.items.row_count(), 1);
+        assert!(!update_models(display, &frame));
+        frame.language = 1;
+        assert!(update_properties(&display.ui, &frame));
+        assert!(display.ui.get_international());
+        assert!(!update_properties(&display.ui, &frame));
+        frame.battery = c"USB".as_ptr();
+        assert!(update_properties(&display.ui, &frame));
+        frame.battery_level = 25;
+        assert!(update_properties(&display.ui, &frame));
+        assert!(!display.ui.get_charging());
+        frame.charging = 1;
+        assert!(update_properties(&display.ui, &frame));
+        assert!(display.ui.get_charging());
+        assert!(!update_properties(&display.ui, &frame));
+    }
+
     #[test]
     fn repaint_pages_without_display_server() {
         // A reused home frame used to mask transitions that forgot to request a repaint.
         let display = m9_create();
         assert!(!display.is_null());
+        unsafe { check_panel_transitions(&*display); }
         let mut frame: Frame = unsafe { core::mem::zeroed() };
         let mut pixels = vec![Rgb565Pixel::default(); 320 * 240];
         unsafe {

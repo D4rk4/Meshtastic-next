@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -59,8 +60,20 @@ inline size_t nextChar(std::string_view text, size_t at)
     return at;
 }
 
+inline std::string typedKey(uint32_t code, bool russian)
+{
+    if (russian && code >= 32 && code < 127) {
+        constexpr char en[] = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~";
+        constexpr char ru[] = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ";
+        static_assert(sizeof(ru) == 2 * sizeof(en) - 1);
+        if (const auto *pos = std::strchr(en, int(code)))
+            return std::string(ru + (pos - en) * 2, 2);
+    }
+    return std::string(1, char(code));
+}
+
 struct Editor {
-    static constexpr size_t limit = 220;
+    static constexpr size_t limit = 233;
     std::string text;
     size_t cursor = 0; // byte offset at a UTF-8 boundary
 

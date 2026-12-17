@@ -10,6 +10,7 @@
 #include "slint/Setup.h"
 #include "slint/Symbols.h"
 #include "slint/Tools.h"
+#include "slint/WaypointGuide.h"
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -31,6 +32,7 @@ enum class Page {
     Chats,
     Chat,
     Quick,
+    QuickEdit,
     Map,
     Work,
     Settings,
@@ -45,12 +47,19 @@ enum class Page {
     Delete,
     Sensors,
     MapHome,
-    Legend
+    Legend,
+    NodeActions,
+    NodeConfirm,
+    NodeRequest,
+    Ignored,
+    Waypoints,
+    WaypointPanel,
+    PositionEdit
 };
 #ifdef M9_SIM_TEST
 Page lastScreen{};
 unsigned lastIndex = 0, lastItems = 0;
-unsigned visits[unsigned(Page::Legend) + 1]{};
+unsigned visits[unsigned(Page::PositionEdit) + 1]{};
 #endif
 enum class Filter { All, Online, Direct, Location, Key };
 
@@ -178,6 +187,10 @@ class Screen
     uint32_t deleteId = NO_ID;
     unsigned sensorPage = 0;
     bool fixedConfirm = false;
+    DeviceOp confirmNodeOp = DeviceOp::Ignore;
+    Editor positionEditor;
+    std::array<std::string, 3> positionFields;
+    bool positionConfirm = false;
     Editor search;
     bool enabled(Filter f) const { return filter & (1u << unsigned(f)); }
     uint32_t mapTime = 0;
@@ -200,7 +213,9 @@ class Screen
             return {};
         const auto &b = mesh.banner;
         const auto sender = b.sender && b.sender != b.chat ? " / " + name(b.sender) : std::string{};
-        return "CHAT  >  " + name(b.chat) + sender + "   " + tr("New message");
+        const char *kind = b.kind == Banner::Kind::Alert ? "ALERT" : b.kind == Banner::Kind::Detection ? "DETECTION" : "CHAT";
+        return std::string(kind) + "  >  " + name(b.chat) + sender + "   " +
+               (b.kind == Banner::Kind::Chat || b.text.empty() ? tr("New message") : b.text);
     }
     void applyFilters()
     {
@@ -214,6 +229,11 @@ class Screen
     uint32_t recipient = NO_ID;
     uint32_t draftOwner = NO_ID;
     size_t messageOffset = 0;
+    uint32_t historyTail = 0, lastUnread = 0, chatPulseAt = 0;
+    size_t historySize = 0;
+    bool russian = false, chatPulse = false;
+    Editor replyEditor;
+    unsigned replyIndex = 0;
     uint32_t lastUpdate = 0;
     uint32_t noticeStart = 0;
     const char *notice = nullptr;
@@ -309,7 +329,15 @@ class Screen
         case Page::Find:
             return 6;
         case Page::MapHome:
-            return 3;
+            return 5;
+        case Page::NodeActions:
+            return 6;
+        case Page::Ignored:
+            return mesh.ignoredCount();
+        case Page::Waypoints:
+            return mesh.waypointCount();
+        case Page::PositionEdit:
+            return 4;
         case Page::Home:
             return std::size(MENU);
         case Page::Nodes:
@@ -325,7 +353,7 @@ class Screen
         case Page::Quick:
             while (mesh.reply(n))
                 ++n;
-            return n;
+            return n + 1;
         case Page::Roles:
             return std::size(ROLES);
         case Page::Settings:
@@ -371,6 +399,8 @@ class Screen
 
     void home()
     {
+        waypointForm.reset();
+        waypointSelected = guiding = false;
         setup.reset();
         if (auto *active = mesh.activeTools())
             active->stop();
@@ -387,6 +417,8 @@ class Screen
 
     void back()
     {
+        if (cursor.page == Page::WaypointPanel)
+            waypointForm.reset();
         if (cursor.page == Page::Setup)
             setup.reset();
         if (auto *active = mesh.activeTools())
@@ -423,6 +455,8 @@ class Screen
         }
         recipient = id;
         messageOffset = 0;
+        historyTail = 0;
+        historySize = 0;
         push(Page::Chat);
         if (insertAfterOpen) {
             insertAfterOpen = false;
@@ -434,7 +468,7 @@ class Screen
     {
         if (mesh.editor.text.empty())
             return notify("Type a message first");
-        if (mesh.editor.text.size() > Editor::limit)
+        if (mesh.editor.text.size() > mesh.messageLimit(recipient))
             return notify("Message too long");
         if (!mesh.status().tx)
             return notify("Radio TX disabled");
@@ -442,7 +476,7 @@ class Screen
             (recipient < CHANNELS ? !mesh.channelName(recipient) : !find(recipient) || find(recipient)->unmessagable))
             return notify("Recipient unavailable");
         if (!mesh.send(recipient, mesh.editor.text))
-            return notify("Send failed");
+            return notify(mesh.sendError());
         mesh.editor.set("");
         messageOffset = 0;
     }
@@ -486,9 +520,10 @@ class Screen
         else if (code == Right)
             mesh.editor.right();
         else if (code == Diacritic)
-            mesh.editor.rotate();
+            russian = !russian;
         else if (code >= 32 && code < 127) {
-            if (!mesh.editor.insert(std::string(1, char(code))))
+            const auto glyph = typedKey(code, russian);
+            if (mesh.editor.text.size() + glyph.size() > mesh.messageLimit(recipient) || !mesh.editor.insert(glyph))
                 return notify("Message too long");
         }
     }
@@ -497,12 +532,23 @@ class Screen
 
     Fleet fleet;
     bool legendShown = false;
+#include "slint/NavigationScreen.inc"
 #include "slint/Navigator.inc"
 #include "slint/Pages.inc"
 #include "slint/Screen.inc"
+#include "slint/WaypointScreen.inc"
 
     void openMap(uint32_t id = 0)
     {
+        if (id && (!find(id) || !find(id)->position.hasCoordinates())) {
+            selectedNode = id;
+            if (cursor.page != Page::Detail && cursor.page != Page::Sensors) {
+                sensorPage = 0;
+                push(Page::Sensors);
+            }
+            return notify("No coordinates / U update");
+        }
+        waypointSelected = guiding = false;
         mapNode = id;
         if (mesh.act(Action::Map, id)) {
             if (!id || id == mesh.status().own)
@@ -519,16 +565,19 @@ class Screen
         switch (key.code) {
         case 'm':
         case 'M':
+            waypointSelected = false;
             mapNode = 0;
             break;
         case 'n':
         case 'N':
+            waypointSelected = false;
             mapNode = fleet.nextPeer(mapNode);
             if (!mapNode)
                 notify("No peers in view");
             break;
         case 'c':
         case 'C':
+            waypointSelected = waypointSelected && guiding;
             mapNode = 0;
             resumeFollow(mesh.mapView());
             break;
@@ -579,7 +628,12 @@ class Screen
             break;
         case Page::Quick: {
             const auto *reply = mesh.reply(i);
-            if (!reply || !mesh.editor.insert(reply))
+            if (!reply) {
+                replyIndex = i;
+                replyEditor.set("");
+                return push(Page::QuickEdit);
+            }
+            if (mesh.editor.text.size() + strlen(reply) > mesh.messageLimit(recipient) || !mesh.editor.insert(reply))
                 return notify("Reply does not fit");
             back();
             break;
@@ -645,6 +699,10 @@ class Screen
             return editFind(key);
         if (page == Page::MapHome)
             return mapHomeKey(key);
+        if (waypointKey(key))
+            return;
+        if (navigationKey(key))
+            return;
         if (code == CHAT_KEY && !bannerText().empty()) {
             const auto target = mesh.banner.chat;
             mesh.banner.clear();
@@ -661,6 +719,12 @@ class Screen
             fixedConfirm = false;
             return push(Page::MapHome);
         }
+        if ((page == Page::Map || page == Page::Atlas) && (code == 'w' || code == 'W'))
+            return push(Page::Waypoints);
+        if (page == Page::Nodes && (code == 'b' || code == 'B'))
+            return push(Page::Ignored);
+        if ((page == Page::Detail || page == Page::Sensors) && selectedNode != mesh.status().own && (code == 'u' || code == 'U'))
+            return push(Page::NodeActions);
         if (page == Page::Delete) {
             if (code == Escape || code == Left)
                 return back();
@@ -712,6 +776,34 @@ class Screen
             choose();
             if (cursor.page == Page::Chat)
                 send();
+            return;
+        }
+        if (page == Page::Quick && code == Right) {
+            if (mesh.status().locked)
+                return notify("Settings locked");
+            replyIndex = cursor.index;
+            replyEditor.set(mesh.reply(replyIndex) ? mesh.reply(replyIndex) : "");
+            return push(Page::QuickEdit);
+        }
+        if (page == Page::QuickEdit) {
+            if (code == Escape)
+                return back();
+            if (code == Enter) {
+                if (!mesh.saveReply(replyIndex, replyEditor.text))
+                    return notify("Not saved / check value");
+                back();
+                return notify("Reply saved");
+            }
+            if (code == Backspace)
+                replyEditor.erase();
+            else if (code == Left)
+                replyEditor.left();
+            else if (code == Right)
+                replyEditor.right();
+            else if (code == Diacritic)
+                russian = !russian;
+            else if (code >= 32 && code < 127 && !replyEditor.insert(typedKey(code, russian)))
+                notify("Reply does not fit");
             return;
         }
         if (selectedNode != mesh.status().own && (page == Page::Detail || page == Page::Sensors) &&
@@ -793,6 +885,16 @@ class Screen
         }
         if (page == Page::Atlas)
             return atlasKey(key);
+        if (page == Page::Home && (code == 'r' || code == 'R')) {
+            const auto state = mesh.status();
+            if (state.locked)
+                return notify("Settings locked");
+            setup.reset(new (std::nothrow) Setup(mesh));
+            if (!setup)
+                return notify("Not enough memory");
+            setup->radioSetup(regionMissing(state));
+            return push(Page::Setup);
+        }
         if (page == Page::Home && (code == 'm' || code == 'M'))
             return enterAtlas(0);
         if (page == Page::Map)
@@ -806,6 +908,18 @@ class Screen
             return openMap();
         }
         if (page == Page::Chat) {
+            if (key.held && code == Backspace) {
+                const auto *history = mesh.history(recipient);
+                if (!history || !history->size())
+                    return notify("No messages yet");
+                const auto &entry = history->at(history->size() - 1 - std::min(messageOffset, history->size() - 1));
+                if (!entry.sent || (entry.status != LogMessage::eFailed && entry.status != LogMessage::eNoResponse))
+                    return notify("No failed message selected");
+                if (!mesh.editor.text.empty())
+                    return notify("Clear draft before retry");
+                mesh.editor.set(entry.text);
+                return notify("Retry ready / press Send");
+            }
             if (code == Enter && mesh.editor.cursor && mesh.editor.text[mesh.editor.cursor - 1] == ' ') {
                 mesh.editor.text[mesh.editor.cursor - 1] = '\n';
                 return;
@@ -859,7 +973,11 @@ class Screen
     static std::string draftLine(std::string draft, unsigned pos);
 
   public:
-    explicit Screen(Mesh &source) : mesh(source), filters(source.criteria()) {}
+    explicit Screen(Mesh &source) : mesh(source), filters(source.criteria()), lastUnread(source.status().unread) {}
+
+#ifdef M9_SIM_TEST
+    void testMessage(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const { message(entry, meta, body); }
+#endif
 
     const Raster *tick(Key key, bool force)
     {
@@ -920,11 +1038,12 @@ class Screen
         }
         const bool pair = !locked && mesh.pairing();
         if (pair || locked || mesh.screenLocked()) {
+            mesh.waypointNotice = {};
             if (auto *active = mesh.activeTools())
                 active->stop();
         }
         if (pair != pairing) {
-            if (pair && cursor.page == Page::Setup)
+            if (pair && (cursor.page == Page::Setup || cursor.page == Page::WaypointPanel))
                 home();
             pairing = pair;
             force = true;
@@ -957,10 +1076,19 @@ class Screen
             ready = display.render(f);
             return ready ? display.data() : nullptr;
         }
-        if ((cursor.page == Page::Work || cursor.page == Page::Setup) && mesh.status().locked) {
+        if ((cursor.page == Page::Work || cursor.page == Page::Setup || cursor.page == Page::WaypointPanel) &&
+            mesh.status().locked) {
             home();
             key = {};
             force = true;
+        }
+        if (cursor.page == Page::Home && mesh.inviteStatus().state == invite::State::Incoming && !mesh.status().locked) {
+            setup.reset(new (std::nothrow) Setup(mesh));
+            if (setup && setup->incoming()) {
+                push(Page::Setup);
+                key = {};
+                force = true;
+            }
         }
         if (setup && setup->expireQr(ticks()))
             force = true;
@@ -968,18 +1096,37 @@ class Screen
             mesh.banner.clear();
             force = true;
         }
+        if (mesh.waypointNotice.id && (elapsed(mesh.waypointNotice.at) >= 8000 || mesh.status().locked)) {
+            mesh.waypointNotice = {};
+            force = true;
+        }
         if (key.code) {
             handle(key);
             force = true;
         }
+        mesh.chatVisibility(recipient, cursor.page == Page::Chat && messageOffset == 0);
+        const auto unreadNow = mesh.status().unread;
+        if (unreadNow > lastUnread) {
+            chatPulse = true;
+            chatPulseAt = ticks();
+        }
+        lastUnread = unreadNow;
+        if (chatPulse && elapsed(chatPulseAt) >= 3000) {
+            chatPulse = false;
+            if (cursor.page == Page::Chats)
+                force = true;
+        }
         if (key.code)
             display.inverted = mesh.inverted();
         force |= advanceInstruments();
+        force |= refreshWaypointNotice();
+        if (waypointSelected && (!ready || force || elapsed(lastUpdate) >= 1000))
+            checkSelectedWaypoint();
         if (notice && elapsed(noticeStart) >= 1800) {
             notice = nullptr;
             force = true;
         }
-        if (!force && ready && elapsed(lastUpdate) < 1000) {
+        if (!force && ready && (cursor.page == Page::Chats || elapsed(lastUpdate) < 1000)) {
             if (instrument() && ((tool == Action::Detector && mesh.activeTools() &&
                                   mesh.activeTools()->mode() == tools::ActiveTools::Mode::Detector) ||
                                  (tool == Action::Route && tracing))) {
@@ -987,6 +1134,12 @@ class Screen
                     return nullptr;
                 display.data()->begin();
                 paintInstrument(*display.data());
+                return display.data();
+            }
+            if (cursor.page == Page::NodeRequest && mesh.nodeRequest.state(ticks()) == RequestState::Waiting &&
+                elapsed(requestPainted) >= 200) {
+                display.data()->begin();
+                paintRequest();
                 return display.data();
             }
             if (cursor.page == Page::Setup && setup && setup->animateProfile(ticks())) {
@@ -1020,7 +1173,8 @@ class Screen
         lastScreen = cursor.page;
         lastIndex = cursor.index;
         lastItems = count();
-        ++visits[unsigned(lastScreen)];
+        if (unsigned(lastScreen) < std::size(visits))
+            ++visits[unsigned(lastScreen)];
 #endif
         if (cursor.page == Page::Legend) {
             if (!legendShown || force) {
@@ -1036,10 +1190,16 @@ class Screen
         if (cursor.page == Page::Map || cursor.page == Page::Atlas) {
             const bool offline = cursor.page == Page::Atlas;
             const auto &camera = offline ? atlas.view : mesh.mapView();
-            fleet.update(*display.data(), camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode, ticks(),
-                         offline, [&](const auto &node) { return mapVisible(node); });
+            fleet.update(
+                *display.data(), camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode, ticks(), offline,
+                [&](const auto &node) { return mapVisible(node); }, waypointSelected ? &waypointPoint : nullptr, camera.panned(),
+                waypointSelected && guiding);
         }
 
+        if (cursor.page == Page::NodeRequest)
+            paintRequest();
+        if (cursor.page == Page::WaypointPanel && waypointForm)
+            paintWaypointPanel();
         if (setup && cursor.page == Page::Setup)
             setup->paintOverlay(*display.data());
         if (instrument())
@@ -1055,7 +1215,8 @@ class Screen
             const auto &mask = strip[selected ? (ticks() / 200) % strip.size() : 0];
             const int x = 11 + (14 - int(mask.width)) / 2;
             const int y = (dashboard ? 71 : rowTop) + int(i) * pitch + (pitch - int(mask.height)) / 2;
-            if (selected && strip.size() > 1) {
+            const bool animate = cursor.page != Page::Chats || (chatPulse && mesh.chatUnread(mesh.chatAt(cursor.index)));
+            if (selected && strip.size() > 1 && animate) {
                 animation = strip;
                 iconX = x;
                 iconY = y;
@@ -1163,12 +1324,18 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
             }
             const auto snippet = mesh.preview(id);
             std::string last = snippet.empty() ? tr("No messages") : std::string(snippet);
-            p.row(y, height, selected, id < CHANNELS ? icons::Channel : icons::Chat, name(id),
-                  id < CHANNELS ? format("CH %u", id) : "Direct", last);
+            const Icon icon = mesh.chatUnread(id) && chatPulse ? Icon{icons::UnreadChat}
+                              : id < CHANNELS                  ? Icon{icons::Channel}
+                                                               : Icon{icons::Chat};
+            p.row(y, height, selected, icon, name(id),
+                  mesh.chatUnread(id) ? format(tr("%u new"), mesh.chatUnread(id))
+                  : id < CHANNELS     ? format("CH %u", id)
+                                      : "Direct",
+                  last);
             break;
         }
         case Page::Quick:
-            p.row(y, height, selected, icons::Chat, value(mesh.reply(i)));
+            p.row(y, height, selected, icons::Chat, mesh.reply(i) ? mesh.reply(i) : tr("+ Add reply"));
             break;
         case Page::Roles:
             p.row(y, height, selected, icons::Role, tr(ROLES[i]));
@@ -1209,7 +1376,7 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
         }
     }
     if (page == Page::Nodes)
-        p.footer("Back", neighbors ? "Up" : "> Filter", neighbors ? "Down" : "N Find", "Details");
+        p.footer("Back", neighbors ? "Up" : "> Filter", neighbors ? "Down" : "B Ignored", "Details");
     else if (page == Page::Filters)
         p.footer("Apply", "Up / Dn", "> Toggle", "Only");
     else if (page == Page::Settings)
@@ -1219,7 +1386,7 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
     else if (page == Page::Chats)
         p.footer("Back", "> Channel", "Del chat", n ? "Open" : "Channels");
     else if (page == Page::Quick)
-        p.footer("Back", "Up", "Down", "Insert");
+        p.footer("Back", "Up / Dn", "> Edit", "Insert");
     else
         p.footer("Back", "Up", "Down", "Select");
 }
@@ -1244,14 +1411,6 @@ void Screen::message(const ChatHistory::Entry &entry, std::string &meta, std::st
         std::tm local{};
         if (localtime_r(&stamp, &local))
             meta = format("%02d:%02d  ", local.tm_hour, local.tm_min) + meta;
-    }
-    const auto newline = body.find('\n');
-    if (newline < 22 && body.substr(0, newline).find(':') != std::string::npos) {
-        if (entry.sent)
-            meta += "  " + body.substr(0, newline);
-        else
-            meta = (recipient < CHANNELS ? "" : meta + "  ") + body.substr(0, newline);
-        body.erase(0, newline + 1);
     }
 }
 

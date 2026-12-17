@@ -1,0 +1,78 @@
+// A private invite must require a fresh, key-bound exchange and explicit
+// successful persistence. This models two independent peers and probes replay,
+// loss, forged transport, and changing state.
+#include "invite-peers.h"
+using namespace invite_test;
+int main()
+{
+    std::deque<Frame> q;
+    Peer a(10, 11, q), b(11, 10, q);
+    assert(a.session.start(3, 11, a.revision(a.source)));
+    Frame hello = q.front();
+    q.pop_front();
+    b.receive(hello, false);
+    assert(q.empty());
+    b.receive(hello);
+    assert(!q.empty());
+    Frame challenge = q.front();
+    q.pop_front();
+    a.receive(challenge);
+    assert(!q.empty());
+    Frame offer = q.front();
+    q.pop_front();
+    b.receive(offer);
+    assert(b.session.view().state == State::Incoming && b.writes == 0);
+    b.receive(offer);
+    assert(b.writes == 0);
+    assert(b.session.respond(true, b.session.view().generation));
+    assert(b.writes == 1);
+    deliver(q, a, b);
+    assert(a.session.view().state == State::Imported);
+    b.receive(offer);
+    assert(b.writes == 1);
+    Peer reboot(11, 10, q);
+    reboot.installed = true;
+    reboot.receive(offer);
+    assert(reboot.writes == 0 && reboot.session.view().state == State::Idle);
+    reboot.counter = 97;
+    reboot.receive(hello);
+    assert(!q.empty());
+    q.pop_front();
+    reboot.receive(offer);
+    assert(reboot.writes == 0 && reboot.session.view().state == State::Waiting);
+    Peer c(10, 11, q), d(11, 10, q);
+    d.failSave = true;
+    assert(c.session.start(3, 11, c.revision(c.source)));
+    deliver(q, c, d);
+    assert(d.session.view().state == State::Incoming);
+    assert(!d.session.respond(true, d.session.view().generation));
+    deliver(q, c, d);
+    assert(c.session.view().state == State::Error && c.session.view().error == Error::Storage);
+    Peer e(10, 11, q), f(11, 10, q);
+    assert(e.session.start(3, 11, e.revision(e.source)));
+    Frame h = q.front();
+    q.pop_front();
+    f.receive(h);
+    Frame ch = q.front();
+    q.pop_front();
+    e.remote[0] ^= 1;
+    e.receive(ch);
+    assert(q.empty());
+    e.clock = 120001;
+    e.session.tick();
+    assert(e.session.view().state == State::Timeout);
+    Peer g(10, 11, q), j(11, 10, q);
+    assert(g.session.start(3, 11, g.revision(g.source)));
+    deliver(q, g, j);
+    j.source.radio.slot = 4;
+    assert(!j.session.respond(true, j.session.view().generation));
+    assert(j.writes == 0);
+    std::mt19937 rnd(0x9a77);
+    for (unsigned i = 0; i < 10000; ++i) {
+        std::vector<uint8_t> garbage(rnd() % 160);
+        for (auto &x : garbage)
+            x = uint8_t(rnd());
+        j.session.receive(10, 11, bool(rnd() & 1), j.remote, garbage.data(), garbage.size());
+        assert(j.writes == 0);
+    }
+}

@@ -7,7 +7,11 @@
 #include "MessageStore.h"
 #include "PowerFSM.h"
 #include "PowerStatus.h"
+#include "SafeFile.h"
 #include "UptimeClock.h"
+#include "WaypointStore.h"
+#include "airtime.h"
+#include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "gps/GPS.h"
@@ -17,12 +21,14 @@
 #include "mesh/Channels.h"
 #include "mesh/Default.h"
 #include "mesh/HardwareRNG.h"
+#include "mesh/M9PrivateInvite.h"
 #include "mesh/MeshRadio.h"
 #include "mesh/MeshService.h"
 #include "mesh/PositionPrecision.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/RadioLibInterface.h"
 #include "mesh/Router.h"
+#include "mesh/Throttle.h"
 #include "mesh/TypeConversions.h"
 #include "mesh/mesh-pb-constants.h"
 #include "meshUtils.h"
@@ -32,10 +38,12 @@
 #include "modules/ExternalNotificationModule.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/TraceRouteModule.h"
+#include "pb_common.h"
 #include "pb_encode.h"
 #include "security/LockdownDisplay.h"
 #include "security/SecureZero.h"
 #include "slint/Atlas.h"
+#include "slint/InviteProtocol.h"
 #include "slint/NodeUpdates.h"
 #include "slint/Panel.h"
 #include "slint/Share.h"
@@ -49,8 +57,10 @@
 #include "SPILock.h"
 #include "slint/IdentityFile.h"
 #include "slint/LegacyLog.h"
+#include "slint/UiProfile.h"
 #include <Curve25519.h>
 #include <SD.h>
+#include <SHA256.h>
 #include <algorithm>
 #include <mbedtls/base64.h>
 #include <vector>
@@ -61,6 +71,7 @@ extern meshtastic_RTTTLConfig rtttlConfig;
 #include "slint/MapTransferNative.inc"
 #include <Wire.h>
 #include <bitset>
+#include <cmath>
 #include <cstring>
 #include <strings.h>
 
@@ -73,7 +84,7 @@ uint32_t ticks()
 
 namespace
 {
-class Native final : public Mesh, public concurrency::OSThread
+class Native final : public Mesh, public concurrency::OSThread, public invite::Host
 {
     LCD lcd;
     VectorMap map;
@@ -83,7 +94,10 @@ class Native final : public Mesh, public concurrency::OSThread
     mutable ChatHistory selectedChat;
     mutable uint32_t cachedChat = UINT32_MAX, cachedChatRevision = 0;
     std::vector<std::string> replies;
-    uint32_t recipient = 0, lastKey = 0, lastSync = 0, unread = 0;
+    uint32_t recipient = 0, lastKey = 0, lastSync = 0;
+    Unread unread;
+    bool latestVisible = false;
+    const char *lastSendError = "Send failed";
     AccessGate gate;
     Panel current = Panel::Home;
     bool lit = false, dirty = true;
@@ -128,9 +142,15 @@ class Native final : public Mesh, public concurrency::OSThread
         dst.user.publicKeyHash = hash;
         meshtastic_PositionLite pos{};
         nodeDB->copyNodePosition(dst.id, pos);
-        dst.position = {pos.latitude_i, pos.longitude_i, 0};
-        if (dst.id == own && (localPosition.latitude_i || localPosition.longitude_i))
-            dst.position = {localPosition.latitude_i, localPosition.longitude_i, localPosition.sats_in_view};
+        dst.position.latitude = pos.latitude_i;
+        dst.position.longitude = pos.longitude_i;
+        dst.position.satellites = 0;
+        if (dst.id == own && (localPosition.latitude_i || localPosition.longitude_i)) {
+            dst.position.latitude = localPosition.latitude_i;
+            dst.position.longitude = localPosition.longitude_i;
+            dst.position.satellites = localPosition.sats_in_view;
+            dst.position.timestamp = localPosition.timestamp;
+        }
         if ((dst.id == own &&
              (config.position.fixed_position || config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)) ||
             elapsed(dst.motion.received) > Motion::peerLifetime)
@@ -218,13 +238,14 @@ class Native final : public Mesh, public concurrency::OSThread
 
     bool transmit(uint32_t id, const uint8_t *bytes, size_t size, uint32_t request = 0)
     {
+        lastSendError = "Send failed";
         if (!config.lora.tx_enabled || redacted() || !size || size > meshtastic_Constants_DATA_PAYLOAD_LEN)
             return false;
         const bool direct = id >= 8;
         const auto *node = direct ? nodeDB->getMeshNode(id) : nullptr;
         if (direct ? !node || nodeInfoLiteIsIgnored(node) || nodeInfoLiteIsUnmessagable(node) : !channelName(id))
             return false;
-        const bool pki = node && node->public_key.size == 32;
+        const bool pki = node && node->public_key.size == 32 && !owner.is_licensed && config.security.private_key.size == 32;
         if (request && (!pki || status().locked))
             return false;
         auto *p = router->allocForSending();
@@ -242,8 +263,20 @@ class Native final : public Mesh, public concurrency::OSThread
         memcpy(p->decoded.payload.bytes, bytes, size);
         // sendToMesh takes ownership, so retain the plaintext for local history first.
         auto copy = *p;
-        if (service->sendToMesh(p, RX_SRC_LOCAL, true) != ERRNO_OK)
+        const auto result = service->sendToMesh(p, RX_SRC_LOCAL, true);
+        if (result != ERRNO_OK) {
+            if (result == meshtastic_Routing_Error_TOO_LARGE)
+                lastSendError = "Message too long";
+            else if (result == meshtastic_Routing_Error_DUTY_CYCLE_LIMIT)
+                lastSendError = "Duty cycle limit";
+            else if (result == meshtastic_Routing_Error_NO_CHANNEL)
+                lastSendError = "Channel unavailable";
+            else if (result == meshtastic_Routing_Error_PKI_SEND_FAIL_PUBLIC_KEY)
+                lastSendError = "Recipient key unavailable";
+            else if (result == ERRNO_NO_INTERFACES)
+                lastSendError = "Radio unavailable";
             return false;
+        }
         if (!request) {
             copy.from = 0;
             messageStore.tryAddFromPacket(copy);
@@ -266,6 +299,11 @@ class Native final : public Mesh, public concurrency::OSThread
 
     int32_t runOnce() override
     {
+        inviteSession.tick();
+        if (Throttle::hasElapsed(invitePinSweep, 5000)) {
+            invitePinSweep = ticks();
+            reconcileInvitePins();
+        }
         Key key = readKey();
         if (key.code) {
             powerFSM.trigger(EVENT_INPUT);
@@ -342,14 +380,15 @@ class Native final : public Mesh, public concurrency::OSThread
   public:
     Native() : OSThread("M9 Slint")
     {
+        loadInvitePins();
         pinMode(KB_LED, OUTPUT);
         lcd.begin();
         messageStore.loadFromFlash();
         meshtastic_CannedMessageModuleConfig presets{};
-        nodeDB->loadProto("/prefs/cannedConf.proto", meshtastic_CannedMessageModuleConfig_size, sizeof(presets),
-                          &meshtastic_CannedMessageModuleConfig_msg, &presets);
+        const auto loaded = nodeDB->loadProto("/prefs/cannedConf.proto", meshtastic_CannedMessageModuleConfig_size,
+                                              sizeof(presets), &meshtastic_CannedMessageModuleConfig_msg, &presets);
         std::string text = presets.messages;
-        if (text.empty())
+        if (loaded != LoadFileResult::LOAD_SUCCESS)
             text = "OK|On my way|Thank you|Please repeat";
         for (size_t i = 0; i < text.size();) {
             const size_t end = text.find('|', i);
@@ -364,8 +403,13 @@ class Native final : public Mesh, public concurrency::OSThread
 
     Status status() const override
     {
-        const unsigned level = powerStatus ? powerStatus->getBatteryChargePercent() : 101;
-        snprintf(battery, sizeof(battery), level <= 100 ? "%u%%" : "USB", level);
+        const bool known = powerStatus && powerStatus->isInitialized();
+        const bool external = known && powerStatus->getHasUSB();
+        const unsigned level = known && powerStatus->getHasBattery() ? powerStatus->getBatteryChargePercent() : 101;
+        if (level <= 100)
+            snprintf(battery, sizeof(battery), "%u%%", level);
+        else
+            strlcpy(battery, external ? "USB" : "--", sizeof(battery));
         return {myRegion ? myRegion->name : "--",
                 DisplayFormatters::getModemPresetDisplayName(config.lora.modem_preset, false, config.lora.use_preset),
                 DisplayFormatters::getDeviceRole(config.device.role),
@@ -373,7 +417,7 @@ class Native final : public Mesh, public concurrency::OSThread
                 owner.long_name,
                 nodeDB->getNodeNum(),
                 uint32_t(getValidTime(RTCQualityFromNet)),
-                unread,
+                unread.total(),
                 int(tools::brightnessPercent(uiconfig.screen_brightness)),
                 uiconfig.screen_timeout,
                 map.view.zoom(),
@@ -382,7 +426,7 @@ class Native final : public Mesh, public concurrency::OSThread
                 config.lora.tx_enabled,
                 gate.settingsLocked(uiconfig.settings_lock, ticks()),
                 true,
-                powerStatus && powerStatus->getIsCharging(),
+                external && level <= 100,
                 !config.position.fixed_position && gpsStatus && gpsStatus->getHasLock()};
     }
 
@@ -441,6 +485,20 @@ class Native final : public Mesh, public concurrency::OSThread
         return classifyChannel(channelFile.channels, channelFile.channels_count, id);
     }
     uint32_t chatId() const override { return recipient; }
+    uint32_t chatUnread(uint32_t id) const override { return unread.count(id); }
+    void chatVisibility(uint32_t id, bool visible) override { latestVisible = id == recipient && visible; }
+    void chatSeen(uint32_t id, const ChatHistory &history) override
+    {
+        if (!unread.count(id))
+            return;
+        const auto packet = unread.lastPacket(id);
+        const auto sender = unread.lastSender(id);
+        for (const auto &entry : history.messages)
+            if (entry.packetId == packet && entry.node == sender && !entry.sent) {
+                unread.clear(id);
+                return;
+            }
+    }
     unsigned chatCount() const override { return recent.size(); }
     uint32_t chatAt(unsigned i) const override { return i < recent.size() ? recent[i].id : UINT32_MAX; }
     std::string_view preview(uint32_t id) const override
@@ -463,13 +521,73 @@ class Native final : public Mesh, public concurrency::OSThread
                                                              : LogMessage::eNone;
             static_cast<ChatHistory *>(ctx)->messages.push_back({std::string(msg.text, msg.textLength),
                                                                  msg.sender == nodeDB->getNodeNum(), msg.sender, status,
-                                                                 msg.isBootRelative ? 0u : msg.timestamp});
+                                                                 msg.isBootRelative ? 0u : msg.timestamp, msg.packetId});
         });
         cachedChat = id;
         cachedChatRevision = messageStore.revision();
         return &selectedChat;
     }
     const char *reply(unsigned i) const override { return i < replies.size() ? replies[i].c_str() : nullptr; }
+    bool saveReply(unsigned index, const std::string &text) override
+    {
+        if (!writable() || index > replies.size() || text.find('|') != std::string::npos)
+            return false;
+        auto next = replies;
+        if (index == next.size()) {
+            if (text.empty())
+                return false;
+            next.push_back(text);
+        } else if (text.empty())
+            next.erase(next.begin() + index);
+        else
+            next[index] = text;
+        meshtastic_CannedMessageModuleConfig presets{};
+        std::string joined;
+        for (const auto &entry : next) {
+            if (!joined.empty())
+                joined += '|';
+            joined += entry;
+        }
+        if (joined.size() >= sizeof(presets.messages))
+            return false;
+        memcpy(presets.messages, joined.c_str(), joined.size() + 1);
+        if (!nodeDB->saveProto("/prefs/cannedConf.proto", meshtastic_CannedMessageModuleConfig_size,
+                               &meshtastic_CannedMessageModuleConfig_msg, &presets))
+            return false;
+        replies = std::move(next);
+        return true;
+    }
+    size_t messageLimit(uint32_t id) const override
+    {
+        const bool direct = id >= 8;
+        const auto *node = direct ? nodeDB->getMeshNode(id) : nullptr;
+        if (direct ? !node : !channelName(id))
+            return 0;
+        const bool key = node && node->public_key.size == 32;
+        const bool pki = key && !owner.is_licensed && config.security.private_key.size == 32;
+        meshtastic_MeshPacket packet{};
+        packet.to = direct ? id : NODENUM_BROADCAST;
+        packet.channel = pki ? 0 : direct ? node->channel : id;
+        packet.pki_encrypted = pki;
+        packet.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+        packet.decoded.dest = packet.to;
+        packet.decoded.has_bitfield = true;
+        packet.decoded.bitfield = config.lora.config_ok_to_mqtt;
+        size_t overhead = 0;
+#if !MESHTASTIC_EXCLUDE_PKI
+        if (wouldEncryptWithPKC(&packet, packet.channel, key))
+            overhead = MESHTASTIC_PKC_OVERHEAD;
+        else
+#endif
+            if (channels.isAEADEnabled(packet.channel))
+            overhead = MESHTASTIC_AEAD_OVERHEAD;
+        packet.decoded.payload.size = meshtastic_Constants_DATA_PAYLOAD_LEN;
+        size_t encoded = 0;
+        if (!pb_get_encoded_size(&encoded, &meshtastic_Data_msg, &packet.decoded))
+            return 0;
+        return textCapacity(packet.decoded.payload.size, encoded, MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - overhead);
+    }
+    const char *sendError() const override { return lastSendError; }
     bool send(uint32_t id, const std::string &text) override
     {
         return transmit(id, reinterpret_cast<const uint8_t *>(text.data()), text.size());
@@ -500,12 +618,15 @@ class Native final : public Mesh, public concurrency::OSThread
     MapTransferStatus mapTransferStatus() const override { return transfer ? transfer->status() : MapTransferStatus{}; }
 #include "slint/DeviceNative.inc"
 #include "slint/ImportNative.inc"
+#include "slint/InviteNative.inc"
 #include "slint/MqttNative.inc"
 #include "slint/PacketNative.inc"
 #include "slint/PreferencesNative.inc"
 #include "slint/RadioNative.inc"
 #include "slint/RadioProfileNative.inc"
 #include "slint/ShareNative.inc"
+#include "slint/StandaloneNative.inc"
+#include "slint/WaypointNative.inc"
     bool clearToolStats() override
     {
         if (screenLocked() || status().locked || redacted())
@@ -556,6 +677,41 @@ class Native final : public Mesh, public concurrency::OSThread
             return 0;
         }
         const uint32_t requestId = packet->id;
+        return service->sendToMesh(packet, RX_SRC_LOCAL, true) == ERRNO_OK ? requestId : 0;
+    }
+    uint32_t requestNode(uint32_t id, RequestKind kind) override
+    {
+        const auto it = peers.find(id);
+        if (!canProbe() || !router || !service || id == nodeDB->getNodeNum() || it == peers.end() ||
+            !channelName(it->second.channel))
+            return 0;
+        auto *packet = router->allocForSending();
+        if (!packet)
+            return 0;
+        packet->to = id;
+        packet->channel = it->second.channel;
+        packet->want_ack = false;
+        packet->decoded.want_response = true;
+        packet->decoded.portnum =
+            kind == RequestKind::Position ? meshtastic_PortNum_POSITION_APP : meshtastic_PortNum_TELEMETRY_APP;
+        packet->decoded.payload.size = 0;
+        if (kind == RequestKind::Sensors) {
+            meshtastic_Telemetry request = meshtastic_Telemetry_init_zero;
+            request.which_variant = meshtastic_Telemetry_environment_metrics_tag;
+            packet->decoded.payload.size = pb_encode_to_bytes(
+                packet->decoded.payload.bytes, sizeof(packet->decoded.payload.bytes), &meshtastic_Telemetry_msg, &request);
+            if (!packet->decoded.payload.size) {
+                packetPool.release(packet);
+                return 0;
+            }
+        }
+        if (!packet->id)
+            packet->id = generatePacketId();
+        if (!packet->id) {
+            packetPool.release(packet);
+            return 0;
+        }
+        const auto requestId = packet->id;
         return service->sendToMesh(packet, RX_SRC_LOCAL, true) == ERRNO_OK ? requestId : 0;
     }
     bool ping() { return service->trySendPosition(NODENUM_BROADCAST) != MeshService::PingResult::NotSent; }
@@ -612,6 +768,8 @@ class Native final : public Mesh, public concurrency::OSThread
             return;
         pending.note(id);
         const bool self = id == nodeDB->getNodeNum();
+        if (p.latitude_i || p.longitude_i)
+            peers[id].position.timestamp = p.timestamp;
         if (self && config.position.fixed_position)
             peers[id].motion = {};
         else if (self || p.latitude_i || p.longitude_i)
@@ -632,14 +790,16 @@ bool Native::act(Action action, uint32_t id)
     case Action::Home:
         map.release();
         current = Panel::Home;
+        latestVisible = false;
         return true;
     case Action::Chat:
         if (id < 8 ? !channelName(id) : !peers.count(id) || peers.at(id).unmessagable)
             return false;
         current = Panel::Chat;
         recipient = id;
-        unread = 0;
-        banner.clear();
+        latestVisible = false;
+        if (banner.chat == id)
+            banner.clear();
         return true;
     case Action::Map:
         if (!map.focus(peers, id ? id : nodeDB->getNodeNum()))
@@ -666,6 +826,10 @@ std::string Native::info(Action action) const
 
 void Native::receive(const meshtastic_MeshPacket &p)
 {
+    if (isM9PrivateInvite(p)) {
+        inviteReceive(p);
+        return;
+    }
     if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag || redacted() ||
         nodeInfoLiteIsIgnored(nodeDB->getMeshNode(p.from)))
         return;
@@ -691,6 +855,22 @@ void Native::receive(const meshtastic_MeshPacket &p)
             active.observeScan(p.from, p.to, p.decoded.request_id, nodeDB->getNodeNum(), p.rx_rssi, p.rx_snr, direct, ticks());
     }
     const auto &data = p.decoded;
+    nodeRequest.state(ticks());
+    if (data.request_id && data.portnum == meshtastic_PortNum_POSITION_APP) {
+        meshtastic_Position fix{};
+        const bool valid = pb_decode_from_bytes(data.payload.bytes, data.payload.size, &meshtastic_Position_msg, &fix) &&
+                           (fix.latitude_i || fix.longitude_i);
+        nodeRequest.observe(p.from, p.to, nodeDB->getNodeNum(), data.request_id, RequestKind::Position, valid);
+    } else if (data.request_id && data.portnum == meshtastic_PortNum_TELEMETRY_APP) {
+        meshtastic_Telemetry value{};
+        const bool valid =
+            pb_decode_from_bytes(data.payload.bytes, data.payload.size, &meshtastic_Telemetry_msg, &value) &&
+            value.which_variant == meshtastic_Telemetry_environment_metrics_tag &&
+            (value.variant.environment_metrics.has_temperature || value.variant.environment_metrics.has_relative_humidity ||
+             value.variant.environment_metrics.has_barometric_pressure || value.variant.environment_metrics.has_iaq ||
+             value.variant.environment_metrics.has_voltage || value.variant.environment_metrics.has_current);
+        nodeRequest.observe(p.from, p.to, nodeDB->getNodeNum(), data.request_id, RequestKind::Sensors, valid);
+    }
     if (data.portnum == meshtastic_PortNum_PRIVATE_APP && data.payload.size >= 3 && data.payload.bytes[0] == 'M' &&
         data.payload.bytes[1] == 'W' && data.payload.bytes[2] == 3 && p.to == nodeDB->getNodeNum()) {
         meshwork::receive(p.from, p.to, p.pki_encrypted, data.payload.bytes, data.payload.size);
@@ -704,20 +884,26 @@ void Native::receive(const meshtastic_MeshPacket &p)
             meshwork::delivery(p.from, data.request_id, failed);
             messageStore.applyM9Ack(data.request_id, p.from, failed);
         }
-    } else if (data.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && p.from != nodeDB->getNodeNum()) {
+    } else if ((data.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP || data.portnum == meshtastic_PortNum_ALERT_APP ||
+                data.portnum == meshtastic_PortNum_DETECTION_SENSOR_APP) &&
+               p.from != nodeDB->getNodeNum()) {
         if (!p.from || (p.to != NODENUM_BROADCAST && p.to != nodeDB->getNodeNum()))
             return;
         const uint32_t chat = p.to == NODENUM_BROADCAST ? p.channel : p.from;
-        const bool viewing = current == Panel::Chat && recipient == chat;
-        if (!viewing)
-            ++unread;
-        const bool muted = p.to == NODENUM_BROADCAST && p.channel < channels.getNumChannels() &&
-                           channels.getByIndex(p.channel).settings.module_settings.is_muted;
-        const bool silent = muted || nodeInfoLiteIsMuted(nodeDB->getMeshNode(p.from));
-        if (!viewing && !silent && (soundOn() || uiconfig.banner_enabled))
+        unread.receive(chat, p.id, p.from);
+        const bool silent =
+            (isMutedForPacket(p) || nodeInfoLiteIsMuted(nodeDB->getMeshNode(p.from))) && !MeshService::isAlertPayload(p);
+        if (!silent && (soundOn() || uiconfig.banner_enabled))
             lastKey = ticks();
-        if (!viewing && !screenLocked() && !pairing())
-            banner.receive(chat, ticks(), uiconfig.banner_enabled, silent, p.from);
+        if (!screenLocked() && !pairing() &&
+            (data.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP || current != Panel::Chat || recipient != chat ||
+             !latestVisible)) {
+            const auto kind = data.portnum == meshtastic_PortNum_ALERT_APP              ? Banner::Kind::Alert
+                              : data.portnum == meshtastic_PortNum_DETECTION_SENSOR_APP ? Banner::Kind::Detection
+                                                                                        : Banner::Kind::Chat;
+            banner.receive(chat, ticks(), uiconfig.banner_enabled, silent, p.from, kind,
+                           std::string_view(reinterpret_cast<const char *>(data.payload.bytes), data.payload.size));
+        }
     }
     dirty = true;
 }
@@ -741,4 +927,11 @@ void m9Receive(const meshtastic_MeshPacket &p)
     if (flipctl::native)
         flipctl::native->receive(p);
 }
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+void m9WaypointReceived(const meshtastic_MeshPacket &packet, const StoredWaypoint &stored)
+{
+    if (flipctl::native)
+        flipctl::native->waypointReceived(packet, stored);
+}
+#endif
 #endif

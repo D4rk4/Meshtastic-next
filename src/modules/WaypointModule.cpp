@@ -146,6 +146,7 @@ void drawDottedHorizontalDivider(OLEDDisplay *display, int16_t xStart, int16_t x
     }
 }
 
+#ifndef M9_SLINT
 void notifyWaypointReceived(const StoredWaypoint &stored)
 {
     if (screen) {
@@ -162,6 +163,7 @@ void notifyWaypointReceived(const StoredWaypoint &stored)
     if (externalNotificationModule)
         externalNotificationModule->startNotification();
 }
+#endif
 
 } // namespace
 #endif
@@ -180,11 +182,20 @@ ProcessMessage WaypointModule::handleReceived(const meshtastic_MeshPacket &mp)
     if (!waypointStore.addFromPacket(mp, isFromUs(&mp), &stored))
         return ProcessMessage::CONTINUE;
 
+#ifdef M9_SLINT
+    if (!isFromUs(&mp) && !WaypointStore::isExpired(stored)) {
+        extern void m9WaypointReceived(const meshtastic_MeshPacket &, const StoredWaypoint &);
+        m9WaypointReceived(mp, stored);
+    }
+#else
     powerFSM.trigger(EVENT_RECEIVED_MSG);
+#endif
 
 #if HAS_SCREEN
+#ifndef M9_SLINT
     if (!isFromUs(&mp) && !WaypointStore::isExpired(stored))
         notifyWaypointReceived(stored);
+#endif
 
     UIFrameEvent e;
     // Refresh the waypoint frame list quietly; new waypoints alert via banner/sound but do not

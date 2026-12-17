@@ -29,6 +29,9 @@ struct StoredWaypoint {
     uint32_t receivedTime = 0;
     NodeNum creatorNodeNum = 0;
     uint8_t notificationPreferences = 0;
+#ifdef M9_SLINT
+    uint64_t m9Revision = 0;
+#endif
 
     bool notificationEnabled(WaypointNotificationPreference preference) const
     {
@@ -43,6 +46,11 @@ class WaypointStore : public Observable<const WaypointStore *>
     bool purgeExpired(uint32_t now = 0);
     bool removeWaypoint(uint32_t id);
     bool setNotificationPreference(uint32_t id, WaypointNotificationPreference preference, bool enabled);
+
+#ifdef M9_SLINT
+    bool addLocalM9(const meshtastic_MeshPacket &packet);
+    bool removeLocalM9(uint32_t id);
+#endif
 
     const std::deque<StoredWaypoint> &getWaypoints() const { return waypoints; }
     const StoredWaypoint *findWaypoint(uint32_t id) const;
@@ -62,6 +70,11 @@ class WaypointStore : public Observable<const WaypointStore *>
     void addStoredWaypoint(const StoredWaypoint &entry);
     bool removeWaypointById(uint32_t id);
     void notifyChanged();
+
+#ifdef M9_SLINT
+    bool changeLocalM9(const meshtastic_MeshPacket *packet, uint32_t id);
+    bool saveCheckedM9();
+#endif
 
     std::deque<StoredWaypoint> waypoints;
 };

@@ -32,4 +32,7 @@ Darwin) set -- "$@" -framework CoreFoundation -framework AppKit -framework Secur
 *) set -- "$@" -lpthread -ldl ;;
 esac
 "${CXX:-c++}" -std=c++20 "$@" -o "$out/m9"
+M9_CHAT_TEST=1 "$out/m9" "$out/frames"
+M9_INVITE_DEMO=send "$out/m9" "$out/frames/sender"
+M9_INVITE_DEMO=receive "$out/m9" "$out/frames/receiver"
 "$out/m9" "$out/frames" ${mapfile:+"$mapfile"}

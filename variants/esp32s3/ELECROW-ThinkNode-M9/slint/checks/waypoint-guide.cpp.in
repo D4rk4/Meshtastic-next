@@ -1,0 +1,238 @@
+// Pin coordinate conversion, shortest geodesics, and dynamic map guidance.
+// Repeated redraws must stay quiet, and every changed overlay pixel must be
+// damaged when an indicator moves or disappears.
+#include "../Fleet.h"
+#include "../WaypointGuide.h"
+#include <array>
+#include <cassert>
+#include <cmath>
+
+using namespace flipctl;
+
+static auto snapshot(const Raster &r)
+{
+    std::array<std::array<uint16_t, 320>, 181> image{};
+    for (unsigned y = 0; y < image.size(); ++y)
+        r.expand(y + 36, image[y].data());
+    return image;
+}
+
+static void checkDamage(const Raster &r, const auto &before, const auto &after)
+{
+    for (unsigned y = 0; y < before.size(); ++y)
+        for (unsigned x = 0; x < before[y].size(); ++x)
+            if (before[y][x] != after[y][x])
+                assert(r.changed[y + 36] & (uint64_t{1} << (x / 8)));
+}
+
+int main()
+{
+    geo::View panning;
+    assert(!panning.panned());
+    panning.focus({0.5, 0});
+    panning.pan(0, 0);
+    assert(!panning.panned());
+    panning.pan(0, -32);
+    assert(!panning.panned());
+    panning.pan(32, 0);
+    assert(panning.panned());
+    panning.follow();
+    assert(!panning.panned() && panning.following());
+    panning.pan(0, 32);
+    assert(panning.panned() && !panning.following());
+    panning.focus({0.5, 0.5});
+    assert(!panning.panned() && !panning.following());
+    panning.focus({1, 0});
+    panning.pan(0, -32);
+    assert(!panning.panned());
+
+    for (auto [lat, lon] :
+         {waypoint::Coordinates{0, 0}, {424417000, 192595000}, {-720000000, 1799999999}, {850511288, -1799999999}}) {
+        const auto converted = waypoint::coordinates(geo::project(lat, lon));
+        assert(std::abs(converted.latitude - lat) <= 1);
+        assert(std::abs(int64_t(converted.longitude) - lon) <= 1);
+    }
+    const auto wrapped = waypoint::coordinates({1.0 + 1.0 / 360, 0.5});
+    assert(wrapped.latitude == 0 && wrapped.longitude == -1790000000);
+    const auto polar = waypoint::coordinates({0.5, -1.0});
+    assert(polar.latitude == 850511288 && polar.longitude == 0);
+
+    waypoint::Measurement result{};
+    assert(waypoint::measure(0, 0, 0, 10000000, result));
+    assert(std::abs(result.distanceMeters - 111195) < 10 && std::abs(result.bearingDegrees - 90) < 0.01);
+    assert(waypoint::measure(0, 1799000000, 0, -1799000000, result));
+    assert(std::abs(result.distanceMeters - 22239) < 10 && std::abs(result.bearingDegrees - 90) < 0.01);
+    assert(waypoint::measure(0, -1799000000, 0, 1799000000, result));
+    assert(std::abs(result.distanceMeters - 22239) < 10 && std::abs(result.bearingDegrees - 270) < 0.01);
+    assert(waypoint::measure(0, 0, 0, 0, result) && result.distanceMeters == 0);
+    assert(!waypoint::measure(900000001, 0, 0, 0, result));
+    assert(!waypoint::measure(0, 0, 0, 1800000001, result));
+
+    geo::View view;
+    const auto center = geo::project(424000000, 192000000);
+    view.focus(center);
+    NodeStore::Records peers;
+    Raster raster{};
+    MapPixels map{};
+    std::memset(map.packed, 0x22, sizeof(map.packed));
+    raster.map = &map;
+    Fleet fleet;
+    auto update = [&](const geo::Point *point, bool crosshair, bool guide, bool atlas = false) {
+        fleet.update(raster, view, peers, 10, 0, 0, atlas, geo::AllNodes{}, point, crosshair, guide);
+    };
+
+    update(nullptr, false, false);
+    const auto plain = snapshot(raster);
+    raster.begin();
+    update(nullptr, true, false);
+    const auto cross = snapshot(raster);
+    assert(cross[90][160] != plain[90][160]);
+    assert(cross[90][148] != plain[90][148]);
+    assert(cross[78][160] != plain[78][160]);
+    checkDamage(raster, plain, cross);
+    unsigned damagedPixels = 0;
+    for (auto mask : raster.changed)
+        damagedPixels += std::popcount(mask) * 8;
+    assert(damagedPixels <= 600);
+    raster.begin();
+    update(nullptr, true, false);
+    raster.strips([](auto...) { assert(false); });
+    raster.begin();
+    update(nullptr, false, false);
+    const auto restored = snapshot(raster);
+    assert(restored == plain);
+    checkDamage(raster, cross, restored);
+
+    view.follow();
+    update(nullptr, true, false);
+    assert(snapshot(raster) == plain);
+    view.focus(center);
+    update(&center, false, false);
+    const auto focused = snapshot(raster);
+    raster.begin();
+    update(&center, true, false);
+    assert(snapshot(raster) == focused);
+    raster.strips([](auto...) { assert(false); });
+
+    update(nullptr, false, false);
+    const auto clear = snapshot(raster);
+    const double world = double(256U << view.zoom());
+    const geo::Point targets[] = {{center.x + 300 / world, center.y},
+                                  {center.x - 300 / world, center.y},
+                                  {center.x, center.y - 300 / world},
+                                  {center.x, center.y + 300 / world}};
+    for (unsigned i = 0; i < std::size(targets); ++i) {
+        raster.begin();
+        update(&targets[i], false, true);
+        const auto arrow = snapshot(raster);
+        bool found = false;
+        for (int y = 0; y < 181; ++y)
+            for (int x = 0; x < 320; ++x)
+                if (arrow[y][x] != clear[y][x]) {
+                    found = true;
+                    assert((i == 0 && x > 290) || (i == 1 && x < 30) || (i == 2 && y < 30) || (i == 3 && y > 150));
+                }
+        assert(found);
+        checkDamage(raster, clear, arrow);
+        raster.begin();
+        update(&targets[i], false, true);
+        raster.strips([](auto...) { assert(false); });
+        raster.begin();
+        update(nullptr, false, false);
+        assert(snapshot(raster) == clear);
+        checkDamage(raster, arrow, clear);
+    }
+
+    view.setZoom(15);
+    for (bool east : {false, true}) {
+        view.focus(geo::project(0, east ? 1799900000 : -1799900000));
+        const auto acrossDateLine = geo::project(0, east ? -1799900000 : 1799900000);
+        update(nullptr, false, false);
+        raster.begin();
+        update(&acrossDateLine, false, true);
+        const auto arrow = snapshot(raster);
+        bool right = false, left = false;
+        for (int y = 0; y < 181; ++y) {
+            for (int x = 0; x < 30; ++x)
+                left |= arrow[y][x] != clear[y][x];
+            for (int x = 290; x < 320; ++x)
+                right |= arrow[y][x] != clear[y][x];
+        }
+        assert(east ? (right && !left) : (left && !right));
+    }
+    view.setZoom(13);
+    view.focus(center);
+
+    for (uint32_t id = 1; id <= 40; ++id) {
+        auto &node = peers[id];
+        node.id = id;
+        node.position.latitude = 424000000;
+        node.position.longitude = 192000000;
+    }
+    raster.begin();
+    update(&center, false, false);
+    auto dense = snapshot(raster);
+    assert(dense[90][160] == rgb565(200, 8, 118));
+    assert(fleet.nextPeer(0) != UINT32_MAX);
+
+    peers.clear();
+    const auto nearAtlasBottom = waypoint::coordinates({center.x, center.y + 67 / world});
+    auto &nearBottom = peers[123];
+    nearBottom.id = 123;
+    nearBottom.position.latitude = nearAtlasBottom.latitude;
+    nearBottom.position.longitude = nearAtlasBottom.longitude;
+    update(nullptr, false, false);
+    auto mapBottom = snapshot(raster);
+    raster.begin();
+    update(nullptr, false, false, true);
+    auto atlasBottom = snapshot(raster);
+    assert(mapBottom != atlasBottom);
+    checkDamage(raster, mapBottom, atlasBottom);
+    raster.begin();
+    update(nullptr, false, false);
+    assert(snapshot(raster) == mapBottom);
+    checkDamage(raster, atlasBottom, mapBottom);
+
+    uint32_t random = 0x91745623;
+    auto next = [&] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    auto previous = snapshot(raster);
+    auto lcd = previous;
+    for (unsigned i = 0; i < 500; ++i) {
+        view.focus(center);
+        view.pan(int(next() % 129) - 64, int(next() % 129) - 64);
+        if ((next() >> 16) & 1)
+            view.follow();
+        const geo::Point destination{center.x + (int(next() % 801) - 400) / world, center.y + (int(next() % 601) - 300) / world};
+        const bool crosshair = ((next() >> 16) & 1) != 0, guide = ((next() >> 16) & 1) != 0, atlas = ((next() >> 16) & 1) != 0;
+        const geo::Point *point = ((next() >> 16) & 1) ? &destination : nullptr;
+        raster.begin();
+        update(point, crosshair, guide, atlas);
+        const auto actual = snapshot(raster);
+        checkDamage(raster, previous, actual);
+        raster.strips([&](unsigned x, unsigned y, unsigned width, unsigned height) {
+            for (unsigned row = y; row < y + height; ++row)
+                if (row >= 36 && row < 217)
+                    raster.expand(row, lcd[row - 36].data() + x, x, width);
+        });
+        assert(lcd == actual);
+        if (!(i % 20)) {
+            std::array<uint16_t, 19> partial;
+            for (unsigned y = 0; y < 181; ++y)
+                for (unsigned x = 0; x < 320; x += 17) {
+                    const unsigned length = std::min(17u, 320u - x);
+                    partial.fill(0x1234);
+                    raster.expand(y + 36, partial.data() + 1, x, length);
+                    assert(partial.front() == 0x1234 && partial[length + 1] == 0x1234);
+                    for (unsigned j = 0; j < length; ++j)
+                        assert(partial[j + 1] == actual[y][x + j]);
+                }
+        }
+        raster.begin();
+        update(point, crosshair, guide, atlas);
+        raster.strips([](auto...) { assert(false); });
+        previous = actual;
+    }
+}

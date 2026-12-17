@@ -33,10 +33,10 @@ int main()
     assert(draft.text == "aЖz");
     draft.erase();
     assert(draft.text == "az");
-    draft.set(std::string(219, 'z'));
+    draft.set(std::string(Editor::limit-1, 'z'));
     assert(!draft.insert("я") && draft.insert("s"));
     draft.rotate();
-    assert(draft.text.size() == 220 && draft.cursor == 220);
+    assert(draft.text.size() == Editor::limit && draft.cursor == Editor::limit);
     assert(wrappedPrefix("abc\ndef", 296, 17) == 4);
     assert(wrappedPrefix("ЖЖЖ", 12, 17) == 2);
     printf("1-bit UI %zu B, map %zu B, RGB565 row %zu B\n", sizeof(display.bits), sizeof(map), sizeof(line));

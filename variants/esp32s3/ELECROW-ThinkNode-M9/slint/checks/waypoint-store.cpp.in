@@ -1,0 +1,214 @@
+// Compile the actual WaypointStore and WaypointModule against a fake flash and
+// real nanopb. Verify checked persistence and rollback, lock and privacy rules,
+// and that malformed, unauthorized, or expired input never creates a notice.
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <meshtastic/mesh.pb.h>
+#include <pb_decode.h>
+#include <pb_encode.h>
+
+PB_BIND(meshtastic_BoundingBox, meshtastic_BoundingBox, AUTO)
+PB_BIND(meshtastic_Waypoint, meshtastic_Waypoint, AUTO)
+size_t pb_encode_to_bytes(uint8_t *bytes, size_t capacity, const pb_msgdesc_t *fields, const void *value)
+{
+    auto stream = pb_ostream_from_buffer(bytes, capacity);
+    return pb_encode(&stream, fields, value) ? stream.bytes_written : 0;
+}
+bool pb_decode_from_bytes(const uint8_t *bytes, size_t length, const pb_msgdesc_t *fields, void *value)
+{
+    auto stream = pb_istream_from_buffer(bytes, length);
+    return pb_decode(&stream, fields, value);
+}
+
+#include "WaypointModule.cpp"
+#include "WaypointStore.cpp"
+
+unsigned notices = 0;
+uint32_t noticeId = 0;
+void m9WaypointReceived(const meshtastic_MeshPacket &, const StoredWaypoint &stored)
+{
+    ++notices;
+    noticeId = stored.waypoint.id;
+}
+
+meshtastic_Waypoint validPoint(uint32_t id)
+{
+    meshtastic_Waypoint point = meshtastic_Waypoint_init_zero;
+    point.id = id;
+    point.has_latitude_i = point.has_longitude_i = true;
+    point.latitude_i = 120000000;
+    point.longitude_i = -340000000;
+    strcpy(point.name, "Camp");
+    strcpy(point.description, "Water");
+    point.icon = 0x1f4cd;
+    return point;
+}
+
+meshtastic_MeshPacket packetFor(const meshtastic_Waypoint &point, uint32_t sender)
+{
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = sender;
+    packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    packet.decoded.portnum = meshtastic_PortNum_WAYPOINT_APP;
+    packet.has_rx_time = fakeNow != 0;
+    packet.rx_time = fakeNow;
+    packet.decoded.payload.size =
+        pb_encode_to_bytes(packet.decoded.payload.bytes, sizeof(packet.decoded.payload.bytes), &meshtastic_Waypoint_msg, &point);
+    assert(packet.decoded.payload.size);
+    return packet;
+}
+
+int main()
+{
+    auto point = validPoint(101);
+    point.local_only = true;
+    point.has_inside_position_precision = true;
+    point.inside_position_precision = 12;
+    auto packet = packetFor(point, 10);
+    assert(waypointStore.addLocalM9(packet));
+    assert(waypointStore.findWaypoint(101)->waypoint.local_only);
+    const auto revision = waypointStore.findWaypoint(101)->m9Revision;
+    assert(revision && !fakeFS.disk.empty());
+    const auto originalDisk = fakeFS.disk;
+    WaypointStore reloaded;
+    reloaded.loadFromFlash();
+    assert(reloaded.findWaypoint(101));
+    assert(reloaded.findWaypoint(101)->m9Revision == revision);
+    assert(reloaded.findWaypoint(101)->waypoint.inside_position_precision == 12);
+
+    point.id = 102;
+    packet = packetFor(point, 10);
+    fakeFS.failWrite = true;
+    assert(!waypointStore.addLocalM9(packet));
+    assert(!waypointStore.findWaypoint(102) && waypointStore.findWaypoint(101) && fakeFS.disk == originalDisk);
+    assert(!waypointStore.removeLocalM9(101));
+    assert(waypointStore.findWaypoint(101) && fakeFS.disk == originalDisk);
+    fakeFS.failWrite = false;
+    fakeFS.failClose = true;
+    assert(!waypointStore.addLocalM9(packet));
+    assert(!waypointStore.findWaypoint(102) && fakeFS.disk == originalDisk);
+    assert(!waypointStore.removeLocalM9(101));
+    assert(waypointStore.findWaypoint(101) && fakeFS.disk == originalDisk);
+    fakeFS.failClose = false;
+    assert(waypointStore.removeLocalM9(101));
+    reloaded.loadFromFlash();
+    assert(!reloaded.findWaypoint(101));
+
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i) {
+        point = validPoint(200 + i);
+        assert(waypointStore.addLocalM9(packetFor(point, 10)));
+    }
+    const auto fullDisk = fakeFS.disk;
+    assert(!waypointStore.addLocalM9(packetFor(validPoint(300), 10)));
+    assert(waypointStore.getWaypoints().size() == WAYPOINT_HISTORY_LIMIT && fakeFS.disk == fullDisk);
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i)
+        assert(waypointStore.findWaypoint(200 + i));
+    waypointStore.clearAllWaypoints();
+
+    WaypointModule module;
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i) {
+        point = validPoint(600 + i);
+        point.local_only = true;
+        assert(waypointStore.addLocalM9(packetFor(point, 10)));
+    }
+    module.handleReceived(packetFor(validPoint(700), 12));
+    assert(!notices && !waypointStore.findWaypoint(700));
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i)
+        assert(waypointStore.findWaypoint(600 + i));
+    waypointStore.clearAllWaypoints();
+
+    for (unsigned i = 0; i < 3; ++i) {
+        point = validPoint(800 + i);
+        point.local_only = true;
+        assert(waypointStore.addLocalM9(packetFor(point, 10)));
+    }
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT - 3; ++i)
+        assert(waypointStore.addFromPacket(packetFor(validPoint(900 + i), 12), false));
+    assert(waypointStore.addFromPacket(packetFor(validPoint(950), 12), false));
+    assert(!waypointStore.findWaypoint(900) && waypointStore.findWaypoint(950));
+    for (unsigned i = 0; i < 3; ++i)
+        assert(waypointStore.findWaypoint(800 + i));
+    waypointStore.clearAllWaypoints();
+
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i) {
+        point = validPoint(1000 + i);
+        point.local_only = true;
+        point.expire = i == 0 ? fakeNow + 1 : 0;
+        assert(waypointStore.addLocalM9(packetFor(point, 10)));
+    }
+    fakeNow += 2;
+    assert(waypointStore.addFromPacket(packetFor(validPoint(1100), 12), false));
+    assert(!waypointStore.findWaypoint(1000) && waypointStore.findWaypoint(1100));
+    for (unsigned i = 1; i < WAYPOINT_HISTORY_LIMIT; ++i)
+        assert(waypointStore.findWaypoint(1000 + i));
+    waypointStore.clearAllWaypoints();
+
+    point = validPoint(401);
+    point.locked_to = 12;
+    point.local_only = true;
+    point.has_inside_position_precision = true;
+    point.inside_position_precision = 1;
+    point.notify_on_enter = true;
+    module.handleReceived(packetFor(point, 12));
+    assert(notices == 1 && noticeId == 401);
+    const auto *received = waypointStore.findWaypoint(401);
+    assert(received && !received->waypoint.local_only && !received->waypoint.has_inside_position_precision);
+    assert(!received->waypoint.notify_on_enter && !received->notificationPreferences);
+    const auto initialRevision = received->m9Revision;
+    assert(waypointStore.setNotificationPreference(401, WAYPOINT_NOTIFY_ENTER, true));
+    assert(waypointStore.findWaypoint(401)->m9Revision != initialRevision);
+    strcpy(point.name, "Changed");
+    module.handleReceived(packetFor(point, 13));
+    assert(notices == 1 && std::string(waypointStore.findWaypoint(401)->waypoint.name) == "Camp");
+    point.expire = 1;
+    module.handleReceived(packetFor(point, 13));
+    assert(notices == 1 && waypointStore.findWaypoint(401));
+    module.handleReceived(packetFor(point, 12));
+    assert(notices == 1 && !waypointStore.findWaypoint(401));
+
+    point = validPoint(402);
+    point.local_only = true;
+    assert(waypointStore.addLocalM9(packetFor(point, 10)));
+    strcpy(point.name, "Spoofed");
+    module.handleReceived(packetFor(point, 12));
+    assert(notices == 1 && std::string(waypointStore.findWaypoint(402)->waypoint.name) == "Camp");
+    waypointStore.clearAllWaypoints();
+
+    uint32_t seed = 0x93841725;
+    for (unsigned i = 0; i < 1000; ++i) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        point = validPoint((seed & 1) ? i + 1 : 0);
+        if (seed & 2)
+            point.has_latitude_i = false;
+        if (seed & 4)
+            point.latitude_i = 900000001;
+        if (seed & 8)
+            point.longitude_i = -1800000001;
+        if (seed & 16)
+            point.expire = 1;
+        else if (seed & 32)
+            point.expire = fakeNow - 1;
+        else if (seed & 64)
+            point.expire = fakeNow + 100;
+        point.local_only = seed & 128;
+        const auto before = notices;
+        module.handleReceived(packetFor(point, 12));
+        const bool valid = point.id && point.has_latitude_i && point.latitude_i <= 900000000 &&
+                           point.longitude_i >= -1800000000 && (point.expire == 0 || point.expire > fakeNow);
+        assert(notices == before + unsigned(valid));
+        if (valid) {
+            assert(waypointStore.findWaypoint(point.id));
+            assert(!waypointStore.findWaypoint(point.id)->waypoint.local_only);
+        }
+        waypointStore.clearAllWaypoints();
+    }
+    auto bad = packetFor(validPoint(5000), 12);
+    bad.decoded.payload.bytes[0] = 0xff;
+    const auto before = notices;
+    module.handleReceived(bad);
+    assert(notices == before && waypointStore.getWaypoints().empty());
+    std::puts("waypoint store checks passed");
+}

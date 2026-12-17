@@ -4,7 +4,7 @@ NodeSensors sensors(uint32_t id) const override
     meshtastic_PositionLite pos{};
     meshtastic_DeviceMetrics device{};
     meshtastic_EnvironmentMetrics env{};
-    result.position = nodeDB->copyNodePosition(id, pos) && (pos.latitude_i || pos.longitude_i);
+    result.position = nodeDB->copyNodePosition(id, pos) && pos.altitude != 0;
     result.altitude = pos.altitude;
     if (id == nodeDB->getNodeNum() && localPosition.has_altitude) {
         result.position = true;
@@ -29,6 +29,28 @@ NodeSensors sensors(uint32_t id) const override
     return result;
 }
 
+unsigned ignoredCount() const override
+{
+    unsigned count = 0;
+    uint32_t index = 0;
+    while (const auto *node = nodeDB->readNextMeshNode(index))
+        count += nodeInfoLiteIsIgnored(node);
+    return count;
+}
+NodeRecord ignoredAt(unsigned wanted) const override
+{
+    uint32_t index = 0;
+    while (const auto *node = nodeDB->readNextMeshNode(index)) {
+        if (nodeInfoLiteIsIgnored(node) && wanted-- == 0) {
+            NodeRecord result;
+            result.id = node->num;
+            strlcpy(result.user.short_name, node->short_name, sizeof(result.user.short_name));
+            strlcpy(result.user.long_name, node->long_name, sizeof(result.user.long_name));
+            return result;
+        }
+    }
+    return {};
+}
 bool cardOperation(DeviceOp op)
 {
     map.release();
@@ -41,6 +63,61 @@ bool cardOperation(DeviceOp op)
     if (SD.begin(SDCARD_CS, SPI_HSPI, SD_SPI_FREQUENCY, "/sd", 5, false))
         return op == DeviceOp::Mount;
     return op == DeviceOp::Repair && SD.begin(SDCARD_CS, SPI_HSPI, SD_SPI_FREQUENCY, "/sd", 5, true);
+}
+
+// Caller holds the SD lock. Stage and read back before replacing the previous snapshot.
+template <class FileType> bool writeCardFile(const char *path, const FileType &file, bool replace)
+{
+    const auto temp = std::string(path) + ".tmp";
+    if (SD.exists(temp.c_str()))
+        return false;
+    auto out = SD.open(temp.c_str(), FILE_WRITE);
+    if (!out)
+        return false;
+    const bool written = out.write(file.bytes, file.length) == file.length;
+    out.flush();
+    out.close();
+    FileType check;
+    auto in = SD.open(temp.c_str(), FILE_READ);
+    const bool verified = written && in && in.size() == file.length && in.read(check.bytes, file.length) == file.length &&
+                          !memcmp(file.bytes, check.bytes, file.length);
+    in.close();
+    const auto previous = std::string(path) + ".prev";
+    if (verified && !SD.exists(previous.c_str()) && (!replace || SD.rename(path, previous.c_str()))) {
+        if (SD.rename(temp.c_str(), path))
+            return !replace || SD.remove(previous.c_str());
+        if (replace)
+            SD.rename(previous.c_str(), path);
+    }
+    SD.remove(temp.c_str());
+    return false;
+}
+
+bool uiProfile(bool load)
+{
+    static constexpr char path[] = "/m9-ui.bin";
+    UiProfile snapshot;
+    {
+        concurrency::LockGuard guard(spiLock);
+        if (SD.cardType() == CARD_NONE)
+            return false;
+        if (!load)
+            return snapshot.encode(uiconfig, inverted()) && writeCardFile(path, snapshot, SD.exists(path));
+        auto in = SD.open(path, FILE_READ);
+        if (!in || in.size() != snapshot.length || in.read(snapshot.bytes, snapshot.length) != snapshot.length ||
+            !snapshot.valid())
+            return false;
+    }
+    const auto previous = uiconfig;
+    snapshot.apply(uiconfig);
+    uiconfig.theme = snapshot.light() ? meshtastic_Theme_LIGHT : meshtastic_Theme_DARK;
+    if (!saveSettings()) {
+        uiconfig = previous;
+        return false;
+    }
+    if (!uiconfig.banner_enabled)
+        banner.clear();
+    return true;
 }
 
 bool identityFile(bool restore, bool replace = false)
@@ -63,29 +140,7 @@ bool identityFile(bool restore, bool replace = false)
         concurrency::LockGuard guard(spiLock);
         if (SD.cardType() == CARD_NONE || (!SD.exists("/keys") && !SD.mkdir("/keys")) || (SD.exists(path) != replace))
             return false;
-        const auto temp = std::string(path) + ".tmp";
-        if (SD.exists(temp.c_str()))
-            return false;
-        auto out = SD.open(temp.c_str(), FILE_WRITE);
-        if (!out)
-            return false;
-        const bool written = out.write(file.bytes, file.length) == file.length;
-        out.flush();
-        out.close();
-        IdentityFile check;
-        auto in = SD.open(temp.c_str(), FILE_READ);
-        const bool verified = written && in && in.size() == file.length && in.read(check.bytes, file.length) == file.length &&
-                              !memcmp(file.bytes, check.bytes, file.length);
-        in.close();
-        const auto previous = std::string(path) + ".prev";
-        if (verified && !SD.exists(previous.c_str()) && (!replace || SD.rename(path, previous.c_str()))) {
-            if (SD.rename(temp.c_str(), path))
-                return !replace || SD.remove(previous.c_str());
-            if (replace)
-                SD.rename(previous.c_str(), path);
-        }
-        SD.remove(temp.c_str());
-        return false;
+        return writeCardFile(path, file, replace);
     }
     {
         concurrency::LockGuard guard(spiLock);
@@ -158,12 +213,24 @@ std::string describe(DeviceOp op) const override
     }
 }
 
+void forgetChatNotices(uint32_t id)
+{
+    if (id >= 8)
+        unread.forgetSender(id);
+    else
+        unread.clear(id);
+    if (banner.chat == id || banner.sender == id)
+        banner.clear();
+}
 bool perform(DeviceOp op, uint32_t id = 0) override
 {
     if (!nodeDB || screenLocked() || status().locked || redacted() || config.security.is_managed || pairing() || rebootAtMsec ||
         shutdownAtMsec)
         return false;
     switch (op) {
+    case DeviceOp::SaveUiProfile:
+    case DeviceOp::LoadUiProfile:
+        return uiProfile(op == DeviceOp::LoadUiProfile);
     case DeviceOp::Units: {
         const auto before = config.display.units;
         config.display.units = imperial() ? meshtastic_Config_DisplayConfig_DisplayUnits_METRIC
@@ -241,18 +308,53 @@ bool perform(DeviceOp op, uint32_t id = 0) override
         ++nodeVersion;
         return true;
     }
+    case DeviceOp::Ignore:
+    case DeviceOp::Unignore: {
+        auto *node = nodeDB->getMeshNode(id);
+        if (!node || id == nodeDB->getNodeNum())
+            return false;
+        const bool before = nodeInfoLiteIsIgnored(node);
+        const bool wanted = op == DeviceOp::Ignore;
+        if (before == wanted)
+            return true;
+        if (!nodeDB->setProtectedFlag(node, NODEINFO_BITFIELD_IS_IGNORED_MASK, wanted))
+            return false;
+        if (!nodeDB->saveM9Nodes()) {
+            nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_IS_IGNORED_MASK, before);
+            return false;
+        }
+        if (wanted) {
+            nodeDB->eraseNodeSatellites(id);
+            messageStore.deleteAllMessagesFromNode(id);
+            forgetChatNotices(id);
+            syncChats(true);
+        }
+        pending.note(id);
+        syncNodes(true);
+        return !wanted || nodeDB->saveM9Nodes();
+    }
+    case DeviceOp::RemoveNode:
+        if (id == nodeDB->getNodeNum() || !nodeDB->getMeshNode(id))
+            return false;
+        nodeDB->removeNodeByNum(id);
+        messageStore.deleteAllMessagesFromNode(id);
+        forgetChatNotices(id);
+        syncChats(true);
+        syncNodes(true);
+        return nodeDB->getMeshNode(id) == nullptr && nodeDB->saveM9Nodes();
     case DeviceOp::DeleteChat:
         if (!messageStore.deleteM9Chat(id))
             return false;
-        syncChats(true);
+        unread.clear(id);
         if (banner.chat == id)
             banner.clear();
+        syncChats(true);
         return true;
     case DeviceOp::ClearChats:
         if (!messageStore.clearM9Chats())
             return false;
         banner.clear();
-        unread = 0;
+        unread.clearAll();
         syncChats(true);
         return true;
     case DeviceOp::ClearNodes:

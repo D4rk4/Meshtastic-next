@@ -26,7 +26,7 @@ inline constexpr auto Cloud = icons::frames<14, 14, 16>(cloudBits.pixels);
 inline constexpr auto Hops = icons::frames<14, 14, 16>(hopsBits.pixels);
 inline constexpr auto Ruler = icons::frames<14, 14, 16>(rulerBits.pixels);
 
-enum class Scene { Broker, Route, Radio, Position };
+enum class Scene { Broker, Route, Radio, Position, Invite, Journal, Power, Request };
 
 class Picture
 {
@@ -72,18 +72,18 @@ class Picture
                 if (i * i + j * j <= r * r)
                     dot(x + i, y + j, lit);
     }
-    void handheld()
+    void handheld(int offset = 0)
     {
-        box(7, 4, 3, 7);
-        box(4, 10, 19, 27);
-        box(5, 11, 17, 25, false);
-        box(7, 13, 13, 11);
-        box(8, 14, 11, 9, false);
+        box(offset + 7, 4, 3, 7);
+        box(offset + 4, 10, 19, 27);
+        box(offset + 5, 11, 17, 25, false);
+        box(offset + 7, 13, 13, 11);
+        box(offset + 8, 14, 11, 9, false);
         for (int i = 0; i < 3; i++)
-            box(10 + i * 3, 20 - i * 2, 2, 2 + i * 2);
+            box(offset + 10 + i * 3, 20 - i * 2, 2, 2 + i * 2);
         for (int y = 27; y < 35; y += 3)
             for (int x = 7; x < 20; x += 4)
-                box(x, y, 2, 2);
+                box(offset + x, y, 2, 2);
     }
     void cloud()
     {
@@ -166,7 +166,59 @@ class Picture
   public:
     void paint(Raster &out, Scene scene, unsigned phase, bool send, bool receive)
     {
-        if (scene == Scene::Position)
+        if (scene == Scene::Request) {
+            handheld();
+            line(78, 11, 67, 37);
+            line(78, 11, 89, 37);
+            line(67, 37, 89, 37);
+            line(73, 24, 84, 31);
+            line(83, 24, 72, 31);
+            disk(78, 11, 3, true);
+            if (receive)
+                wire(22, true, true, phase);
+            else if (send) {
+                line(39, 23, 45, 29);
+                line(45, 29, 55, 15);
+            } else {
+                line(40, 15, 54, 29);
+                line(40, 29, 54, 15);
+            }
+        } else if (scene == Scene::Invite) {
+            handheld();
+            handheld(68);
+            if (send || receive)
+                wire(22, receive, true, phase);
+            else {
+                disk(47, 17, 7, true);
+                disk(47, 17, 5, false);
+                box(37, 17, 21, 15);
+                disk(47, 23, 2, false);
+                box(46, 24, 3, 5, false);
+            }
+        } else if (scene == Scene::Journal) {
+            for (int y = 10; y <= 30; y += 10) {
+                box(3, y, 19, 6);
+                box(6, y + 2, 9, 2, false);
+            }
+            wire(22, false, send, phase);
+            box(69, 6, 23, 31);
+            box(71, 16, 19, 19, false);
+            for (int x = 72; x < 90; x += 4)
+                box(x, 8, 2, 6, false);
+            if (!send && receive) {
+                line(75, 25, 79, 29);
+                line(79, 29, 86, 21);
+            } else if (!send) {
+                line(76, 21, 84, 29);
+                line(84, 21, 76, 29);
+            }
+        } else if (scene == Scene::Power) {
+            box(11, 10, 63, 26);
+            box(74, 17, 5, 12);
+            box(13, 12, 59, 22, false);
+            for (unsigned k = 0; k < phase && k < 10; ++k)
+                box(15 + int(k) * 5, 14, 4, 18);
+        } else if (scene == Scene::Position)
             landscape(phase, send);
         else if (scene == Scene::Radio)
             antenna(phase, send);

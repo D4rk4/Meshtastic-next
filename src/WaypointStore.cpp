@@ -44,6 +44,20 @@ uint16_t encodeWaypointPayload(const meshtastic_Waypoint &wp, uint8_t *payload, 
     return (uint16_t)pb_encode_to_bytes(payload, payloadCapacity, &meshtastic_Waypoint_msg, &wp);
 }
 
+#ifdef M9_SLINT
+uint64_t m9WaypointRevision(const StoredWaypoint &entry)
+{
+    uint8_t bytes[meshtastic_Waypoint_size];
+    const size_t size = encodeWaypointPayload(entry.waypoint, bytes, sizeof(bytes));
+    uint64_t revision = 14695981039346656037ULL;
+    for (size_t i = 0; i < size; ++i)
+        revision = (revision ^ bytes[i]) * 1099511628211ULL;
+    revision = (revision ^ entry.creatorNodeNum) * 1099511628211ULL;
+    revision = (revision ^ entry.notificationPreferences) * 1099511628211ULL;
+    return revision ? revision : 1;
+}
+#endif
+
 static bool g_waypointStoreHasUnsavedChanges = false;
 static uint32_t g_lastWaypointAutoSaveMs = 0;
 
@@ -167,6 +181,10 @@ bool WaypointStore::setNotificationPreference(uint32_t id, WaypointNotificationP
         if (entry.notificationPreferences == previous)
             return true;
 
+#ifdef M9_SLINT
+        entry.m9Revision = m9WaypointRevision(entry);
+#endif
+
 #if ENABLE_WAYPOINT_PERSISTENCE
         markWaypointStoreUnsaved();
 #endif
@@ -193,18 +211,41 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
         return false;
 
     const StoredWaypoint *existing = findWaypoint(entry.waypoint.id);
+#ifdef M9_SLINT
+    const NodeNum sender = getFrom(&packet);
+    if (!entry.waypoint.id || (existing && ((existing->waypoint.locked_to && existing->waypoint.locked_to != sender) ||
+                                            (existing->waypoint.local_only && !locallyAuthored))))
+        return false;
+    if (!locallyAuthored) {
+        entry.waypoint.local_only = false;
+        entry.waypoint.has_inside_position_precision = false;
+        entry.waypoint.inside_position_precision = 0;
+    }
+    if (!isExpired(entry) && (!entry.waypoint.has_latitude_i || !entry.waypoint.has_longitude_i ||
+                              entry.waypoint.latitude_i < -900000000 || entry.waypoint.latitude_i > 900000000 ||
+                              entry.waypoint.longitude_i < -1800000000 || entry.waypoint.longitude_i > 1800000000 ||
+                              (entry.waypoint.icon >= 0xd800 && entry.waypoint.icon <= 0xdfff) || entry.waypoint.icon > 0x10ffff))
+        return false;
+#endif
     entry.notificationPreferences = mergeNotificationPreferences(
         locallyAuthored, existing != nullptr, existing ? existing->notificationPreferences : 0, entry.waypoint);
     clearWireNotificationPreferences(entry.waypoint);
     entry.receivedTime = packet.rx_time ? packet.rx_time : getTime();
     entry.creatorNodeNum = getFrom(&packet);
+#ifdef M9_SLINT
+    entry.m9Revision = m9WaypointRevision(entry);
+#endif
 
     if (stored)
         *stored = entry;
 
     // rx_time holds uptime, not an epoch, when has_rx_time is false; pass 0 so isExpired() resolves
     // the clock itself rather than comparing an expiry against seconds since boot.
+#ifdef M9_SLINT
+    if (isExpired(entry)) {
+#else
     if (isExpired(entry, packet.has_rx_time ? packet.rx_time : 0)) {
+#endif
         // Respect the lock: only the node a waypoint is locked to may delete it on our device.
         // An unauthorized deletion attempt is ignored entirely, rather than applied locally.
         for (const auto &storedEntry : waypoints) {
@@ -219,6 +260,20 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
         return true;
     }
 
+#ifdef M9_SLINT
+    if (!existing && waypoints.size() >= WAYPOINT_HISTORY_LIMIT) {
+        purgeExpired();
+        if (waypoints.size() >= WAYPOINT_HISTORY_LIMIT) {
+            auto victim = waypoints.end();
+            for (auto it = waypoints.begin(); it != waypoints.end(); ++it)
+                if (!it->waypoint.local_only)
+                    victim = it;
+            if (victim == waypoints.end())
+                return false;
+            waypoints.erase(victim);
+        }
+    }
+#endif
     addStoredWaypoint(entry);
 
 #if ENABLE_WAYPOINT_PERSISTENCE
@@ -228,6 +283,68 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
 
     return true;
 }
+
+#ifdef M9_SLINT
+bool WaypointStore::saveCheckedM9()
+{
+#if ENABLE_WAYPOINT_PERSISTENCE && defined(FSCom)
+    SafeFile file(WAYPOINT_STORE_FILENAME, true);
+    const uint8_t version = WAYPOINT_STORE_VERSION;
+    const uint8_t count = static_cast<uint8_t>(waypoints.size());
+    spiLock->lock();
+    bool ok = file.write(&version, 1) == 1 && file.write(&count, 1) == 1;
+    for (const auto &entry : waypoints) {
+        StoredWaypointRecord rec = {};
+        rec.creatorNodeNum = entry.creatorNodeNum;
+        rec.receivedTime = entry.receivedTime;
+        rec.notificationPreferences = entry.notificationPreferences;
+        rec.payloadLength = encodeWaypointPayload(entry.waypoint, rec.payload, sizeof(rec.payload));
+        ok = ok && rec.payloadLength && file.write(reinterpret_cast<const uint8_t *>(&rec), sizeof(rec)) == sizeof(rec);
+    }
+    spiLock->unlock();
+    if (!ok || !file.close())
+        return false;
+    g_waypointStoreHasUnsavedChanges = false;
+    g_lastWaypointAutoSaveMs = Time::getMillis();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool WaypointStore::changeLocalM9(const meshtastic_MeshPacket *packet, uint32_t id)
+{
+    WaypointStore staged;
+    staged.waypoints = waypoints;
+    const bool wasDirty = g_waypointStoreHasUnsavedChanges;
+    const uint32_t previousSave = g_lastWaypointAutoSaveMs;
+    bool changed;
+    if (packet) {
+        staged.purgeExpired();
+        changed = staged.waypoints.size() < WAYPOINT_HISTORY_LIMIT && staged.addFromPacket(*packet, true);
+    } else {
+        changed = staged.removeWaypoint(id);
+    }
+    if (changed && staged.saveCheckedM9()) {
+        waypoints.swap(staged.waypoints);
+        notifyChanged();
+        return true;
+    }
+    g_waypointStoreHasUnsavedChanges = wasDirty;
+    g_lastWaypointAutoSaveMs = previousSave;
+    return false;
+}
+
+bool WaypointStore::addLocalM9(const meshtastic_MeshPacket &packet)
+{
+    return changeLocalM9(&packet, 0);
+}
+
+bool WaypointStore::removeLocalM9(uint32_t id)
+{
+    return changeLocalM9(nullptr, id);
+}
+#endif
 
 bool WaypointStore::purgeExpired(uint32_t now)
 {
@@ -325,6 +442,9 @@ void WaypointStore::loadFromFlash()
                         entry.receivedTime = rec.receivedTime;
                         entry.creatorNodeNum = rec.creatorNodeNum;
                         entry.notificationPreferences = rec.notificationPreferences;
+#ifdef M9_SLINT
+                        entry.m9Revision = m9WaypointRevision(entry);
+#endif
 
                         if (isExpired(entry.waypoint))
                             continue;

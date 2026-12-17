@@ -12,6 +12,8 @@ class Fleet final : public MapOverlay
     static constexpr int limit = 32;
     static constexpr auto white = uint16_t(0xffff), black = uint16_t(0);
     static constexpr auto green = rgb565(0, 144, 92), pink = rgb565(200, 8, 118);
+    static constexpr auto amber = rgb565(255, 128, 0);
+    static constexpr int centerX = geo::width / 2, centerY = geo::height / 2;
 
     struct Target {
         uint32_t id;
@@ -32,6 +34,70 @@ class Fleet final : public MapOverlay
     };
     std::array<Target, limit> targets{};
     int count = 0, bottom = 181;
+    bool showingCrosshair = false;
+
+    struct Indicator {
+        int16_t x = 0, y = 0, dx = 0, dy = 0;
+        bool active = false;
+        bool operator==(const Indicator &) const = default;
+        void invalidate(Raster &r) const
+        {
+            if (active)
+                r.damage(x - 11, y - 11, x + 12, y + 12);
+        }
+    };
+    Indicator indicator;
+
+    static void invalidateCrosshair(Raster &r)
+    {
+        r.damage(centerX - 1, centerY - 13, centerX + 2, centerY + 14);
+        r.damage(centerX - 13, centerY - 1, centerX + 14, centerY + 2);
+    }
+
+    static Indicator edgeIndicator(geo::Pixel target, int bottom)
+    {
+        const double dx = target.x - centerX, dy = target.y - centerY;
+        const double distance = std::hypot(dx, dy);
+        if (!distance)
+            return {};
+        const double tx = dx ? ((dx > 0 ? geo::width - 12 : 11) - centerX) / dx : 1e30;
+        const double ty = dy ? ((dy > 0 ? bottom - 12 : 11) - centerY) / dy : 1e30;
+        const double step = std::min(tx, ty);
+        return {int16_t(std::lround(centerX + dx * step)), int16_t(std::lround(centerY + dy * step)),
+                int16_t(std::lround(dx * 256 / distance)), int16_t(std::lround(dy * 256 / distance)), true};
+    }
+
+    template <class Put> static void paintCrosshair(int y, Put put)
+    {
+        const int v = std::abs(y - centerY);
+        if (v > 13)
+            return;
+        for (int u = -13; u <= 13; ++u) {
+            const int a = std::abs(u);
+            if (a <= 1 && v <= 1) {
+                put(centerX + u, a == 0 && v == 0 ? amber : a && v ? black : white);
+            } else if ((v <= 1 && a >= 5) || (a <= 1 && v >= 5)) {
+                const bool horizontal = v <= 1;
+                const int distance = horizontal ? a : v;
+                const bool core = horizontal ? v == 0 : a == 0;
+                put(centerX + u, !core || distance == 13 ? black : distance >= 11 ? white : amber);
+            }
+        }
+    }
+
+    template <class Put> static void paintIndicator(const Indicator &mark, int y, Put put)
+    {
+        const int v = y - mark.y;
+        if (!mark.active || std::abs(v) > 11)
+            return;
+        for (int u = -11; u <= 11; ++u) {
+            const int along = u * mark.dx + v * mark.dy;
+            const int across = std::abs(v * mark.dx - u * mark.dy);
+            const int edge = std::min((8 * 256 - along) * 2 / 5 - across, along + 6 * 256);
+            if (edge >= -150)
+                put(mark.x + u, edge < 90 ? black : edge < 355 ? white : amber);
+        }
+    }
 
     static bool overlaps(int x, int y, int w, int h, int a, int b, int c, int d)
     {
@@ -71,14 +137,41 @@ class Fleet final : public MapOverlay
   public:
     template <class Include = geo::AllNodes>
     void update(Raster &r, const geo::View &camera, const NodeStore::Records &nodes, uint32_t own, uint32_t focus, uint32_t now,
-                bool atlas, Include allowed = {})
+                bool atlas, Include allowed = {}, const geo::Point *waypoint = nullptr, bool crosshair = false,
+                bool guide = false)
     {
-        bottom = atlas ? 160 : 181;
+        const int nextBottom = atlas ? 160 : 181;
+        if (nextBottom != bottom) {
+            const int clip = std::min(bottom, nextBottom);
+            for (int i = 0; i < count; ++i)
+                if (targets[i].y + 13 >= clip)
+                    targets[i].invalidate(r);
+            if (indicator.active && indicator.y + 11 >= clip)
+                indicator.invalidate(r);
+        }
+        bottom = nextBottom;
         std::array<Target, limit> next{};
         int n = 0;
+        const auto waypointPixel = waypoint ? camera.pixel(*waypoint) : geo::Pixel{};
+        const bool waypointVisible =
+            waypoint && waypointPixel.x >= 0 && waypointPixel.x < geo::width && waypointPixel.y >= 0 && waypointPixel.y < bottom;
+        const bool nextCrosshair =
+            crosshair && camera.ready() && !camera.following() &&
+            (!waypointVisible || std::abs(waypointPixel.x - centerX) > 13 || std::abs(waypointPixel.y - centerY) > 13);
+        if (showingCrosshair != nextCrosshair) {
+            invalidateCrosshair(r);
+            showingCrosshair = nextCrosshair;
+        }
+        const Indicator nextIndicator =
+            guide && waypoint && !waypointVisible ? edgeIndicator(waypointPixel, bottom) : Indicator{};
+        if (!(indicator == nextIndicator)) {
+            indicator.invalidate(r);
+            nextIndicator.invalidate(r);
+            indicator = nextIndicator;
+        }
         geo::Atlas view{camera, focus};
         view.visit(
-            nodes, own, limit, bottom,
+            nodes, own, limit - unsigned(waypointVisible), bottom,
             [&](const NodeRecord &node, geo::Pixel pos) {
                 auto &t = next[n++];
                 t.id = node.id;
@@ -102,6 +195,14 @@ class Fleet final : public MapOverlay
                 }
             },
             allowed);
+        if (waypointVisible) {
+            auto &t = next[n++];
+            t.id = UINT32_MAX;
+            t.x = waypointPixel.x;
+            t.y = waypointPixel.y;
+            t.selected = true;
+            memcpy(t.name, "WP", 3);
+        }
         int labels = 0;
         for (int i = n - 1; i >= 0 && labels < 8; --i) {
             place(next[i], next.data(), n);
@@ -125,7 +226,7 @@ class Fleet final : public MapOverlay
         uint32_t first = 0, after = 0;
         for (int i = 0; i < count; ++i) {
             const auto &t = targets[i];
-            if (t.own)
+            if (t.own || t.id == UINT32_MAX)
                 continue;
             if (!first || t.id < first)
                 first = t.id;
@@ -143,6 +244,8 @@ class Fleet final : public MapOverlay
             if (x >= left && x < right)
                 row[x - left] = color;
         };
+        if (showingCrosshair)
+            paintCrosshair(y, put);
         for (int i = 0; i < count; ++i) {
             const auto &t = targets[i];
             const int v = y - t.y;
@@ -195,6 +298,7 @@ class Fleet final : public MapOverlay
                 x += glyph[0];
             }
         }
+        paintIndicator(indicator, y, put);
     }
 };
 } // namespace flipctl

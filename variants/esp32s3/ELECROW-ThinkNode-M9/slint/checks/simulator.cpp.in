@@ -2,6 +2,7 @@
 #include "lgfx/utility/lgfx_qrcode.h"
 #include "../../FlipCtl.cpp"
 #include "file-source.h"
+#include "invite-peers.h"
 #include "../Tools.h"
 #include "zeta-route.h"
 #include <cassert>
@@ -36,6 +37,10 @@ struct TestMesh final : Mesh {
     bool pairing() const override { return pair; }
     std::string pairingCode() const override { return "123456"; }
 #include "config-sim.inc"
+#include "invite-sim.inc"
+#include "navigation-sim.inc"
+#include "waypoint-sim.inc"
+#include "standalone-sim.inc"
     bool unlock(const std::string &value) override
     {
         if (testCode ? !gate.verify(value, testCode, now, false) : value != "1234")
@@ -129,7 +134,7 @@ struct TestMesh final : Mesh {
     Status status() const override
     {
         constexpr const char *roles[] = {"CLIENT", "CLIENT_MUTE", "TRACKER", "LOST_AND_FOUND", "SENSOR", "TAK", "CLIENT_HIDDEN", "TAK_TRACKER"};
-        return {"EU_868", "LongFast", roles[role], "83%", "Podgorica M9", 10, clock, 2,
+        return {"EU_868", "LongFast", roles[role], "83%", endpoint ? (endpoint->id==10 ? "BASE" : "BRDG") : "Podgorica M9", endpoint?endpoint->id:10u, clock, 2,
                 int(tools::brightnessPercent(settings.screen_brightness)), settings.screen_timeout, camera.zoom(),
                 gpsEnabled, settings.alert_enabled, tx, settingsLocked, true, false, localFix};
     }
@@ -142,6 +147,10 @@ struct TestMesh final : Mesh {
     uint32_t chatAt(unsigned) const override { return 11; }
     const ChatHistory *history(uint32_t) const override { return &chat; }
     const char *reply(unsigned i) const override { return i == 0 ? "OK" : i == 1 ? "Спасибо!" : nullptr; }
+    size_t messageLimit(uint32_t peer) const override
+    {
+        return textCapacity(233,245,255-16-(peer>=8?12:0));
+    }
     bool sendOk=false;
     std::string sent;
     bool send(uint32_t, const std::string &body) override {if(!sendOk)return false;sent=body;return true;}
@@ -198,6 +207,11 @@ struct TestMesh final : Mesh {
     }
 };
 
+#include "invite-ui.inc"
+#include "waypoint-screens.inc"
+#include "navigation-scenarios.inc"
+#include "chat-scenarios.inc"
+#include "standalone-scenarios.inc"
 #include "screen-chaos.h"
 #include "tool-replay.h"
 
@@ -205,6 +219,10 @@ int main(int argc, char **argv)
 {
     assert(argc == 2 || argc == 3);
     std::filesystem::create_directories(argv[1]);
+    if(std::getenv("M9_CHAT_TEST")) {
+        checkChatScenarios();
+        return 0;
+    }
     TestMesh mesh;
     std::array<uint16_t, 320 * 240> pixels{};
     using Clock = std::chrono::steady_clock;
@@ -257,7 +275,24 @@ int main(int argc, char **argv)
     };
     assert(step() == 320 * 240 * 2);
     save("home");
+    if (std::getenv("M9_WAYPOINT_DEMO")) {
+        assert(argc==3);
+        FileSource source(argv[2]);
+        mesh.file=&source;
+        mesh.country=mesh.stress=true;
+        waypointScreens(mesh,step,save);
+        return 0;
+    }
+    if (const auto *demo = std::getenv("M9_INVITE_DEMO")) {
+        inviteScreens(mesh,step,save,std::string_view(demo)=="receive");
+        return 0;
+    }
+    if (std::getenv("M9_NAV_TEST")) {
+        navigationScenarios(mesh,step,save);
+        return 0;
+    }
     assert(!update(mesh));
+    standaloneScreens(mesh,step,save);
     unsigned largest = 0;
     for (unsigned i = 0; i < 4; ++i) {
         now += 200;

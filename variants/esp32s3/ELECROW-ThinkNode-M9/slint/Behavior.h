@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 namespace flipctl
 {
@@ -14,6 +15,8 @@ inline bool audibleTone(std::string_view tone)
 struct Place {
     int32_t lat = 0, lon = 0;
     int zoom = 0;
+    int32_t altitude = 0;
+    bool hasAltitude = false;
     bool valid() const { return zoom >= 1 && zoom <= 19 && geo::valid(lat, lon); }
     static Place at(geo::Point p, int z)
     {
@@ -22,22 +25,125 @@ struct Place {
     }
 };
 struct Banner {
+    enum class Kind { Chat, Alert, Detection };
     static constexpr uint32_t life = 8000;
     uint32_t chat = UINT32_MAX, at = 0, sender = 0;
-    void receive(uint32_t id, uint32_t now, bool enabled, bool muted, uint32_t from = 0)
+    Kind kind = Kind::Chat;
+    std::string text;
+    void receive(uint32_t id, uint32_t now, bool enabled, bool muted, uint32_t from = 0, Kind type = Kind::Chat,
+                 std::string_view payload = {})
     {
         if (enabled && !muted) {
             chat = id;
             at = now;
             sender = from;
+            kind = type;
+            text.clear();
+            size_t end = std::min<size_t>(80, payload.size());
+            if (end < payload.size())
+                while (end && (uint8_t(payload[end]) & 0xc0) == 0x80)
+                    --end;
+            for (char c : payload.substr(0, end))
+                text += (uint8_t(c) < 32 || uint8_t(c) == 127) ? ' ' : c;
         }
     }
     void clear() { chat = UINT32_MAX; }
     bool visible(uint32_t now) const { return chat != UINT32_MAX && now - at < life; }
 };
 
+// Full-length data and the usable LoRa payload share a two-byte protobuf length.
+constexpr size_t textCapacity(size_t payload, size_t encoded, size_t budget)
+{
+    if (encoded < payload || encoded - payload >= budget)
+        return 0;
+    return std::min(payload, budget - (encoded - payload));
+}
+
+class Unread
+{
+    struct Item {
+        uint32_t id, count, packet, sender;
+    };
+    std::vector<Item, NodeStoreAllocator<Item>> chats;
+    uint32_t pending = 0;
+    template <class Predicate> void remove(Predicate predicate)
+    {
+        chats.erase(std::remove_if(chats.begin(), chats.end(),
+                                   [&](const Item &item) {
+                                       if (!predicate(item))
+                                           return false;
+                                       pending -= item.count;
+                                       return true;
+                                   }),
+                    chats.end());
+    }
+    const Item *latest(uint32_t id) const
+    {
+        for (auto it = chats.rbegin(); it != chats.rend(); ++it)
+            if (it->id == id)
+                return &*it;
+        return nullptr;
+    }
+
+  public:
+    void receive(uint32_t id, uint32_t packet = 0, uint32_t sender = 0)
+    {
+        for (auto it = chats.begin(); it != chats.end(); ++it)
+            if (it->id == id && it->sender == sender) {
+                if (pending < UINT32_MAX) {
+                    ++it->count;
+                    ++pending;
+                }
+                it->packet = packet;
+                std::rotate(it, it + 1, chats.end());
+                return;
+            }
+        // Keep only senders that can fit in the bounded M9 journal.
+        if (chats.size() == 384) {
+            pending -= chats.front().count;
+            chats.erase(chats.begin());
+        }
+        if (pending < UINT32_MAX) {
+            chats.push_back({id, 1, packet, sender});
+            ++pending;
+        }
+    }
+    uint32_t count(uint32_t id) const
+    {
+        uint32_t n = 0;
+        for (const auto &item : chats)
+            if (item.id == id)
+                n += item.count;
+        return n;
+    }
+    uint32_t lastPacket(uint32_t id) const
+    {
+        const auto *p = latest(id);
+        return p ? p->packet : 0;
+    }
+    uint32_t lastSender(uint32_t id) const
+    {
+        const auto *p = latest(id);
+        return p ? p->sender : 0;
+    }
+    uint32_t total() const { return pending; }
+    void clear(uint32_t id)
+    {
+        remove([=](const Item &item) { return item.id == id; });
+    }
+    void forgetSender(uint32_t id)
+    {
+        remove([=](const Item &item) { return item.sender == id || item.id == id; });
+    }
+    void clearAll()
+    {
+        chats.clear();
+        pending = 0;
+    }
+};
+
 template <class UI, class Modules, class SaveUI, class SaveModules>
-bool configureSound(UI &ui, Modules &modules, unsigned pin, bool on, SaveUI writeUI, SaveModules writeModules)
+bool configureSound(UI &ui, Modules &modules, unsigned pin, bool on, SaveUI writeUI, SaveModules writeModules, bool bell = true)
 {
     const auto oldFlag = ui.alert_enabled;
     const auto oldPresent = modules.has_external_notification;
@@ -50,8 +156,7 @@ bool configureSound(UI &ui, Modules &modules, unsigned pin, bool on, SaveUI writ
     }
     modules.has_external_notification = true;
     ext.alert_message_buzzer = on;
-    if (!on)
-        ext.alert_bell_buzzer = false;
+    ext.alert_bell_buzzer = on && bell;
     if (on) {
         ext.enabled = true;
         ext.output_buzzer = pin;

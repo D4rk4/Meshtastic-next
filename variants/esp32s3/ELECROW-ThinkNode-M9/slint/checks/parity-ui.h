@@ -68,6 +68,7 @@ template <class Step, class Save> void parityScreens(TestMesh &mesh, Step step, 
     open(2);
     step(Enter);
     step(Up);
+    step(Up);
     step(Enter);
     step(Enter);
     assert(!mesh.generated);

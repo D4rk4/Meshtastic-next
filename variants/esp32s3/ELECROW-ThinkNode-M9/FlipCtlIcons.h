@@ -45,6 +45,10 @@ inline constexpr LocalMask tempMask({0x0380, 0x0440, 0x0458, 0x0440, 0x0558, 0x0
 inline constexpr LocalMask dropMask({0, 0x0180, 0x0180, 0x0240, 0x0420, 0x0420, 0x0810, 0x1008, 0x1408, 0x1408, 0x1210, 0x0c30,
                                      0x03c0, 0});
 inline constexpr LocalMask peakMask({0, 0, 0, 0x0200, 0x0500, 0x08a0, 0x1050, 0x0ad0, 0x1128, 0x2024, 0x3ffc, 0, 0, 0});
+inline constexpr LocalMask unreadChatMask({0x0180, 0x0180, 0x07e0, 0x1ff8, 0x2004, 0x2924, 0x2924, 0x2004, 0x1ff8, 0x0180, 0x0300,
+                                           0, 0, 0});
+inline constexpr auto unreadChatFrame = frames<14, 14, 16>(unreadChatMask.pixels);
+inline constexpr std::array<Mask, 2> UnreadChat{Chat[0], unreadChatFrame[0]};
 inline constexpr auto Star = frames<14, 14, 16>(starMask.pixels);
 inline constexpr auto Temperature = frames<14, 14, 16>(tempMask.pixels);
 inline constexpr auto Humidity = frames<14, 14, 16>(dropMask.pixels);

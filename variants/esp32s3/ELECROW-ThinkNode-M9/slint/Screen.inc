@@ -2,6 +2,11 @@
 slint::Display display;
 geo::Atlas atlas;
 uint32_t mapNode = 0;
+bool waypointSelected = false;
+geo::Point waypointPoint{};
+std::string waypointName;
+bool guiding = false;
+uint32_t waypointId = 0;
 
 
 bool trackSelf(geo::View &view, const Status &s)
@@ -9,7 +14,7 @@ bool trackSelf(geo::View &view, const Status &s)
     if (!view.following() || !s.gps || !s.localFix)
         return false;
     const auto *node = find(s.own);
-    if (!node || !geo::Atlas::located(*node))
+    if (!node || !geo::valid(node->position.latitude, node->position.longitude))
         return false;
     view.fix(geo::project(node->position.latitude, node->position.longitude));
     return true;
@@ -110,17 +115,24 @@ void atlasKey(Key key)
         break;
     case 'n':
     case 'N':
+        waypointSelected = false;
         if (!atlas.next(mesh.nodes(), own,[&](const auto &n){return mapVisible(n);}))
             notify("No peer positions");
         break;
     case 'c':
     case 'C':
+        waypointSelected = waypointSelected && guiding;
         atlas.target = own;
         resumeFollow(view);
         break;
     default:
         moveMap(view, atlas.zoomKeys, key.code);
     }
+}
+
+static bool regionMissing(const Status &s)
+{
+    return !s.region || !*s.region || std::string_view(s.region)=="UNSET" || std::string_view(s.region)=="--";
 }
 
 bool present(slint::Frame &f, const Status &s)
@@ -132,15 +144,17 @@ bool present(slint::Frame &f, const Status &s)
         if (localtime_r(&stamp, &local))
             strftime(clock, sizeof(clock), "%H:%M", &local);
     }
-    const auto messages = format("MSG %u", s.unread);
+    const auto messages = !s.locked && mesh.inviteStatus().state==invite::State::Incoming ?
+        std::string(tr("Invite")) : format("MSG %u", s.unread);
     f.region = s.region ? s.region : "--";
-    f.indicator = !s.tx ? "RX" : s.gps ? "GPS" : "";
+    f.indicator = !s.tx ? "RX" : !s.gps ? "" : s.localFix ? "FIX" : "GPS?";
     f.clock = clock;
     f.messages = messages.c_str();
     f.battery = s.battery ? s.battery : "--";
     f.batteryLevel = std::clamp(atoi(f.battery), 0, 100);
     f.charging = s.charging;
-    const auto incoming=bannerText();
+    auto incoming=bannerText();
+    if(incoming.empty() && !notice) incoming=waypointBanner();
     f.notice = !incoming.empty()?incoming.c_str():notice;
     f.bars=tools::freshSignal(mesh.lastRadio.valid,mesh.lastRadio.at,ticks()) ?
         std::max(1u,(tools::signalPercent(mesh.lastRadio.rssi,mesh.lastRadio.snr)+19)/20) : 0;
@@ -157,7 +171,8 @@ bool renderSlint()
     slint::Frame f{};
     if (page == Page::Home) {
         f.mode = slint::Dashboard;
-        f.heading = "> Meshtastic";
+        const auto heading=std::string("> ")+value(s.preset)+(s.role?" / "+std::string(s.role):"");
+        f.heading = heading.c_str();
         f.extra = s.role;
         f.name = s.name && *s.name ? s.name : "ThinkNode M9";
         f.selected = static_cast<int32_t>(cursor.index);
@@ -174,7 +189,19 @@ bool renderSlint()
         for (unsigned i = 0; i < CHANNELS; ++i)
             channels += mesh.channelName(i) != nullptr;
 
-        const auto radio = value(s.preset) + (last ? format("   %d dBm   SNR %.1f", last->rssi, last->snr) : std::string("   ") + tr("No signal"));
+        const auto health = mesh.radioHealth();
+        const auto journal = mesh.journalHealth();
+        const bool atRisk=journal==JournalHealth::RamOnly || journal==JournalHealth::Unavailable;
+        const auto rx = last ? format("RX %us  %d / %.1f", unsigned((ticks()-last->at)/1000), last->rssi,last->snr) : std::string();
+        if (last)
+            f.extra = rx.c_str();
+        if (atRisk)
+            f.extra = tr("Unsaved chats");
+        const auto radio=regionMissing(s) ? std::string(tr("No region / R Setup"))
+                         : !s.tx ? std::string(tr("TX off / R Radio setup"))
+                         : atRisk ? std::string(tr("History not saved / Storage"))
+                         : health.mhz>0 ? format("%.3f MHz   CH %.0f%%   TX %.1f%%",health.mhz,health.utilization,health.air)
+                         : value(s.preset)+(last ? format("   %d dBm   SNR %.1f",last->rssi,last->snr) : std::string("   ")+tr("No signal"));
         f.radio = radio.c_str();
         const auto *self = find(s.own);
         const std::string info[] = {s.locked ? tr("Locked") : tr(meshwork::summary()),
@@ -208,7 +235,9 @@ bool renderSlint()
                                  ? format("> %s  Z%d / %s", node->id == s.own ? "M9" : shortName(*node).c_str(),
                                           s.zoom, zoom ? tr("Zoom") : following ? tr("Follow") : tr("Pan"))
                                  : std::string(mesh.mapTitle());
-        if (moving && node->id == s.own && display.roadIndex()) {
+        if (waypointSelected)
+            heading = "> " + waypointName;
+        if (!waypointSelected && moving && node->id == s.own && display.roadIndex()) {
             const auto &view = mesh.mapView();
             const auto p = view.pixel(geo::project(node->position.latitude, node->position.longitude));
             if (const char *road = display.roadIndex()->nearest(p, node->motion.course, view.metersPerPixel())) {
@@ -217,15 +246,17 @@ bool renderSlint()
             }
         }
         f.heading = heading.c_str();
-        const auto extra = moving ? format(mesh.imperial() ? "%s%03d°  %u mph" : "%s%03d°  %u km/h", node->motion.estimated ? "~" : "",
+        const auto extra = waypointSelected && guiding ? waypointRange(s) : moving ? format(mesh.imperial() ? "%s%03d°  %u mph" : "%s%03d°  %u km/h", node->motion.estimated ? "~" : "",
                                           int(node->motion.course), unsigned(mesh.imperial()?std::lround(node->motion.speed*.621371):node->motion.speed))
                            : stopped ? std::string(tr("Stopped"))
-                           : mapNode && node ? age(s.now, node->lastHeard)
+                           : mapNode && node ? std::string(tr("Position")) + " " + age(s.now, node->position.timestamp)
                                              : format("Z%d / %s", s.zoom, zoom ? tr("Zoom") : following ? tr("Follow") : tr("Pan"));
         f.extra = extra.c_str();
         f.buttons[1] = tr("N Fleet");
         f.buttons[2] = tr("T Nodes");
-        f.buttons[3] = zoom ? tr("Enter Pan") : tr("L Legend");
+        f.buttons[3] = waypointSelected ? tr("D Details") : zoom ? tr("Enter Pan") : tr("Hold: Mark");
+        if (waypointSelected && guiding)
+            f.buttons[1] = tr("X Stop");
         return present(f, s);
     }
     f.mode = slint::Atlas;
@@ -248,16 +279,17 @@ bool renderSlint()
     const unsigned visible = atlas.markers(mesh.nodes(), s.own, f,[&](const auto &n){return mapVisible(n);});
     f.gridX = atlas.view.gridX();
     f.gridY = atlas.view.gridY();
-    const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? tr("Zoom") : atlas.view.following() ? tr("Follow") : tr("Pan"), f.count, visible);
+    const auto extra = waypointSelected && guiding ? waypointRange(s) : format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? tr("Zoom") : atlas.view.following() ? tr("Follow") : tr("Pan"), f.count, visible);
     f.extra = extra.c_str();
     const double m = atlas.view.metersPerPixel() * 32;
     const auto scale = m >= 1000 ? format("%.1f km", m / 1000) : format("%.0f m", m);
     f.radio = scale.c_str();
-    const auto label = !peer ? (visible ? tr("N selects a peer") : tr("No positions in view"))
+    const auto label = waypointSelected ? waypointName
+                       : !peer ? (visible ? tr("N selects a peer") : tr("No positions in view"))
                        : peer->id == s.own ? "Me / " + shortName(*peer)
-                                           : shortName(*peer) + "   " + distance(find(s.own), *peer) + "   " + age(s.now, peer->lastHeard);
+                                           : shortName(*peer) + "   " + distance(find(s.own), *peer) + "   " + age(s.now, peer->position.timestamp);
     f.name = label.c_str();
-    f.buttons[1] = tr("N Next");
+    f.buttons[1] = tr(waypointSelected && guiding ? "X Stop" : "N Next");
     f.buttons[2] = tr("D Details");
     f.buttons[3] = tr("T Map");
     return present(f, s);

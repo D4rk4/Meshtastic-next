@@ -6,6 +6,7 @@
 
 #include "../concurrency/Periodic.h"
 #include "BluetoothCommon.h" // needed for updateBatteryLevel, FIXME, eventually when we pull mesh out into a lib we shouldn't be whacking bluetooth from here
+#include "M9PrivateInvite.h"
 #include "MeshService.h"
 #include "MessageStore.h"
 #include "NodeDB.h"
@@ -126,6 +127,8 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
     // Observe the decoded packet without consuming the phone queue.
     extern void m9Receive(const meshtastic_MeshPacket &);
     m9Receive(*mp);
+    if (isM9PrivateInvite(*mp))
+        return 0;
 #endif
     printPacket("Forwarding to phone", mp);
     if (auto *toPhone = packetPool.allocCopy(*mp)) {

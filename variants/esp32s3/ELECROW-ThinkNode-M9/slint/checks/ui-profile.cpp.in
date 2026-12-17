@@ -1,0 +1,37 @@
+// The portable UI file must never carry a PIN, and corrupt snapshots must leave the display usable.
+#include "../UiProfile.h"
+#include <cassert>
+#include <random>
+struct Settings {
+    unsigned screen_timeout = 60, screen_brightness = 153, language = 11, keyboard_backlight = 2;
+    bool banner_enabled = true;
+    unsigned pin_code = 123456;
+};
+int main()
+{
+    using namespace flipctl;
+    Settings source, destination;
+    destination.pin_code = 111111;
+    destination.screen_timeout = 30;
+    UiProfile profile;
+    assert(profile.encode(source, true));
+    auto other = source;
+    other.pin_code = 0;
+    UiProfile equivalent;
+    assert(equivalent.encode(other, true));
+    assert(!std::memcmp(profile.bytes, equivalent.bytes, UiProfile::length));
+    assert(profile.valid() && profile.light());
+    profile.apply(destination);
+    assert(destination.pin_code == 111111 && destination.screen_timeout == 60 && destination.language == 11);
+    std::mt19937 rng(28732);
+    for (unsigned i = 0; i < 10000; i++) {
+        auto damaged = profile;
+        damaged.bytes[rng() % UiProfile::length] ^= uint8_t(1u << (rng() % 8));
+        assert(!damaged.valid());
+    }
+    source.screen_timeout = 901;
+    assert(!profile.encode(source, false));
+    source.screen_timeout = 60;
+    source.keyboard_backlight = 3;
+    assert(!profile.encode(source, true));
+}

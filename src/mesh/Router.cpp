@@ -2,6 +2,7 @@
 #include "AdminKeys.h"
 #include "Channels.h"
 #include "CryptoEngine.h"
+#include "M9PrivateInvite.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -14,6 +15,7 @@
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
+#include "security/SecureZero.h"
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
 #include "modules/TraceRouteModule.h"
 #endif
@@ -81,6 +83,18 @@ Allocator<meshtastic_MeshPacket> &packetPool = staticPool;
 #endif
 
 static uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1] __attribute__((__aligned__));
+
+#ifdef M9_SLINT
+using InvitePacketWiper = M9InvitePacketWiper;
+struct InviteScratchWiper {
+    bool active = false;
+    ~InviteScratchWiper()
+    {
+        if (active)
+            meshtastic_security::secure_zero(bytes, sizeof(bytes));
+    }
+};
+#endif
 
 static ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
 {
@@ -180,6 +194,9 @@ static bool routingAuthCacheMatches(const meshtastic_MeshPacket &packet)
         return false;
     if (routingAuthCache.policy != config.security.packet_signature_policy ||
         memcmp(&routingAuthCache.wire, &packet, sizeof(packet)) != 0) {
+#ifdef M9_SLINT
+        InvitePacketWiper wipe{routingAuthCache.authenticated};
+#endif
         routingAuthCache.valid = false;
         return false;
     }
@@ -202,10 +219,16 @@ static bool applyRoutingAuthCache(meshtastic_MeshPacket *packet)
     concurrency::LockGuard guard(routingAuthCacheLock);
     if (!routingAuthCache.valid || routingAuthCache.policy != config.security.packet_signature_policy ||
         memcmp(&routingAuthCache.wire, packet, sizeof(*packet)) != 0) {
+#ifdef M9_SLINT
+        InvitePacketWiper wipe{routingAuthCache.authenticated};
+#endif
         routingAuthCache.valid = false;
         return false;
     }
     *packet = routingAuthCache.authenticated;
+#ifdef M9_SLINT
+    InvitePacketWiper wipe{routingAuthCache.authenticated};
+#endif
     routingAuthCache.valid = false;
     return true;
 }
@@ -215,6 +238,9 @@ static void clearRoutingAuthCache()
     if (!routingAuthCacheLock)
         return;
     concurrency::LockGuard guard(routingAuthCacheLock);
+#ifdef M9_SLINT
+    InvitePacketWiper wipe{routingAuthCache.authenticated};
+#endif
     routingAuthCache.valid = false;
 }
 
@@ -685,12 +711,21 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         ChannelIndex chIndex = p->channel; // keep as a local because we are about to change it
 
         DEBUG_HEAP_BEFORE;
-        meshtastic_MeshPacket *p_decoded = packetPool.allocCopy(*p);
+        meshtastic_MeshPacket *p_decoded =
+#ifdef M9_SLINT
+            isM9PrivateInvite(*p) ? nullptr :
+#endif
+                                  packetPool.allocCopy(*p);
         DEBUG_HEAP_AFTER("Router::send", p_decoded);
 
         auto encodeResult = perhapsEncode(p);
         if (encodeResult != meshtastic_Routing_Error_NONE) {
-            packetPool.release(p_decoded);
+            if (p_decoded)
+                packetPool.release(p_decoded);
+#ifdef M9_SLINT
+            if (isM9PrivateInvite(*p))
+                meshtastic_security::secure_zero(&p->decoded.payload, sizeof(p->decoded.payload));
+#endif
             p->channel = 0; // Reset the channel to 0, so we don't use the failing hash again
             abortSendAndNak(encodeResult, p);
             return encodeResult; // FIXME - this isn't a valid ErrorCode
@@ -701,7 +736,8 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
             mqtt->onSend(*p, *p_decoded, chIndex);
         }
 #endif
-        packetPool.release(p_decoded);
+        if (p_decoded)
+            packetPool.release(p_decoded);
     }
 
 #if HAS_UDP_MULTICAST
@@ -898,6 +934,9 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
 
     meshtastic_MeshPacket wire = *p;
     meshtastic_MeshPacket authCandidate = *p;
+#ifdef M9_SLINT
+    InvitePacketWiper wipe{authCandidate};
+#endif
     routingAuthEvaluations++;
     if (authCandidate.which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         // Already-decoded remote ingress (notably Portduino SimRadio) did not pass through a
@@ -1008,6 +1047,9 @@ static void adminKeyFallbackRefund()
 DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 {
     concurrency::LockGuard g(cryptLock);
+#ifdef M9_SLINT
+    InviteScratchWiper inviteScratch{};
+#endif
 
     if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY &&
         !nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from))) {
@@ -1101,6 +1143,12 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 p->public_key.size = 32;
                 p->decoded = decodedtmp;
                 p->which_payload_variant = meshtastic_MeshPacket_decoded_tag; // change type to decoded
+#ifdef M9_SLINT
+                if (isM9PrivateInvite(*p)) {
+                    inviteScratch.active = true;
+                    meshtastic_security::secure_zero(&decodedtmp, sizeof(decodedtmp));
+                }
+#endif
                 if (viaAdminKey) {
                     // Persist the admin key for the sender so future packets take the fast path and we can
                     // PKI-reply; p->from is bound into the AEAD nonce, so the trusted admin authenticated
@@ -1371,6 +1419,9 @@ static bool ackNeedsPkcFallback(const meshtastic_MeshPacket *p, ChannelIndex chI
 meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
 {
     concurrency::LockGuard g(cryptLock);
+#ifdef M9_SLINT
+    InviteScratchWiper inviteScratch{isM9PrivateInvite(*p)};
+#endif
 
     int16_t hash;
 
@@ -1657,6 +1708,9 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
 
 void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 {
+#ifdef M9_SLINT
+    InvitePacketWiper wipe{*p};
+#endif
     bool skipHandle = false;
 
     // Store a copy of the encrypted packet for MQTT.

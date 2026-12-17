@@ -1,5 +1,7 @@
 #pragma once
 #include "../FlipCtl.h"
+#include "DevicePanel.h"
+#include "InvitePanel.h"
 #include "ListFrame.h"
 #include "ProfilePanel.h"
 #include "Share.h"
@@ -77,7 +79,8 @@ class Setup
         {icons::Channel, "Share channel", Pref::Count, Group::Main, DeviceOp::ShareChannel,
          "Show a QR with the channel key? This may reveal the primary key."},
         {icons::Key, "Generate key", Pref::Count, Group::Main, DeviceOp::GenerateKey,
-         "Replace the channel key? Other devices must update it too."}};
+         "Replace the channel key? Other devices must update it too."},
+        {profile_art::Upload, "Share via mesh", Pref::Count, Group::Main, DeviceOp::InviteChannel}};
     static constexpr Item security[] = {
         {icons::Key, "Set new PIN"}, {icons::Lock, "Lock after sleep"}, {icons::Settings, "Protect settings"}};
     static constexpr Item appearance[] = {
@@ -97,6 +100,11 @@ class Setup
         {icons::Eject, "Eject SD", Pref::Count, Group::Main, DeviceOp::Eject, "Close files and eject the card?"},
         {icons::Chat, "Import MUI chats", Pref::Count, Group::Main, DeviceOp::Import,
          "Import local MUI history? Only the latest messages fit."},
+        {icons::Chat, "History status", Pref::Count, Group::Main, DeviceOp::HistoryStatus},
+        {profile_art::Upload, "Save UI profile", Pref::Count, Group::Main, DeviceOp::SaveUiProfile,
+         "Save display and banner settings to /m9-ui.bin on SD? Replaces the old profile."},
+        {profile_art::Download, "Load UI profile", Pref::Count, Group::Main, DeviceOp::LoadUiProfile,
+         "Apply display and banner settings from microSD? Locks and keys stay unchanged."},
         {icons::Wifi, "Receive map", Pref::Count, Group::Main, DeviceOp::FileServer,
          "Allow an FTP upload to replace the SD map? Use only trusted Wi-Fi. FTP is unencrypted."},
         {icons::Role, "Repair SD", Pref::Count, Group::Main, DeviceOp::Repair,
@@ -110,9 +118,19 @@ class Setup
          "Disable Wi-Fi, enable Bluetooth with a new pairing PIN and restart?"},
         {icons::Remove, "Reset config", Pref::Count, Group::Main, DeviceOp::ResetConfig,
          "Erase settings, channels, chats, nodes and waypoints? Keeps identity key."},
+        {profile_art::Clock, "Power and clock", Pref::Count, Group::Main, DeviceOp::PowerPolicyMenu},
         {icons::Node, "Reset node list", Pref::Count, Group::Main, DeviceOp::ClearNodes, "Remove all other nodes?"},
         {icons::Chat, "Clear all chats", Pref::Count, Group::Main, DeviceOp::ClearChats, "Erase all chat history?"}};
     Mesh &mesh;
+    std::unique_ptr<DevicePanel> devicePanel;
+    std::unique_ptr<InvitePanel> invitePanel;
+    bool receiving = false;
+    void openInvite()
+    {
+        invitePanel.reset(new (std::nothrow) InvitePanel(mesh, slot, receiving));
+        if (!invitePanel)
+            feedback = "Not enough memory";
+    }
     std::unique_ptr<ProfilePanel> profile;
     void openProfile(ProfilePage page)
     {
@@ -219,6 +237,19 @@ class Setup
             feedback = "Set the channel name first";
             return;
         }
+        if (item.action == DeviceOp::HistoryStatus || item.action == DeviceOp::PowerPolicyMenu) {
+            devicePanel.reset(new (std::nothrow) DevicePanel(mesh, item.action == DeviceOp::HistoryStatus));
+            if (!devicePanel)
+                feedback = "Not enough memory";
+            return;
+        }
+        if (item.action == DeviceOp::InviteChannel) {
+            if (mesh.protection() & 4)
+                mode = Mode::Verify;
+            else
+                openInvite();
+            return;
+        }
         if (item.action == DeviceOp::BrokerProfile)
             return openProfile(ProfilePage::Broker);
         if (item.action == DeviceOp::RoutingProfile)
@@ -230,6 +261,7 @@ class Setup
                 (item.action == DeviceOp::Backup || item.action == DeviceOp::Restore || item.action == DeviceOp::ResetConfig ||
                  item.action == DeviceOp::Repair || item.action == DeviceOp::ClearChats || item.action == DeviceOp::ClearNodes ||
                  item.action == DeviceOp::GenerateKey || item.action == DeviceOp::ShareChannel ||
+                 item.action == DeviceOp::SaveUiProfile || item.action == DeviceOp::LoadUiProfile ||
                  item.action == DeviceOp::RefreshBackup)) {
                 mode = Mode::Verify;
                 return;
@@ -291,9 +323,13 @@ class Setup
     void acceptPin()
     {
         if (mode == Mode::Verify) {
-            if (mesh.unlock(input.text))
-                mode = group == Group::Security ? Mode::List : Mode::Confirm;
-            else
+            if (mesh.unlock(input.text)) {
+                if (group == Group::Channel && items()[index].action == DeviceOp::InviteChannel) {
+                    mode = Mode::List;
+                    openInvite();
+                } else
+                    mode = group == Group::Security ? Mode::List : Mode::Confirm;
+            } else
                 feedback = "Incorrect PIN";
             clear();
         } else if (!AccessGate::validPin(input.text)) {
@@ -360,7 +396,9 @@ class Setup
         }
         if (group == Group::Main)
             return ">";
-        if (item.action == DeviceOp::RoutingProfile || item.action == DeviceOp::RadioProfileMenu)
+        if (item.action == DeviceOp::PowerPolicyMenu || item.action == DeviceOp::HistoryStatus ||
+            item.action == DeviceOp::InviteChannel || item.action == DeviceOp::RoutingProfile ||
+            item.action == DeviceOp::RadioProfileMenu)
             return ">";
         if (item.pref != Pref::Count)
             return secret(item.pref) ? "Hidden" : mesh.setting(item.pref, slot);
@@ -377,6 +415,24 @@ class Setup
             mesh.cancelImport();
         clear();
     }
+    bool trustPeer(uint32_t id)
+    {
+        receiving = true;
+        invitePanel.reset(new (std::nothrow) InvitePanel(mesh, id));
+        return invitePanel != nullptr;
+    }
+    bool incoming()
+    {
+        receiving = true;
+        openInvite();
+        return invitePanel != nullptr;
+    }
+    void radioSetup(bool region)
+    {
+        group = Group::Radio;
+        parent = 1;
+        index = region ? 0 : 3;
+    }
     void channel(unsigned id)
     {
         group = Group::Channel;
@@ -391,9 +447,18 @@ class Setup
         mode = Mode::List;
         return true;
     }
-    bool animateProfile(uint32_t now) const { return profile && profile->animate(now); }
+    bool animateProfile(uint32_t now) const
+    {
+        return devicePanel   ? devicePanel->animate(now)
+               : invitePanel ? invitePanel->animate(now)
+                             : profile && profile->animate(now);
+    }
     void paintOverlay(Raster &r) const
     {
+        if (devicePanel)
+            return devicePanel->paint(r);
+        if (invitePanel)
+            return invitePanel->paint(r);
         if (profile)
             return profile->paint(r);
         if (mode == Mode::Status)
@@ -408,6 +473,18 @@ class Setup
     bool key(Key k)
     {
         feedback = nullptr;
+        if (devicePanel) {
+            if (!devicePanel->key(k))
+                devicePanel.reset();
+            return true;
+        }
+        if (invitePanel) {
+            if (!invitePanel->key(k)) {
+                invitePanel.reset();
+                return !receiving;
+            }
+            return true;
+        }
         if (profile) {
             if (!profile->key(k))
                 profile.reset();
@@ -528,6 +605,10 @@ class Setup
 
     void draw(slint::ListFrame &p) const
     {
+        if (devicePanel)
+            return devicePanel->draw(p);
+        if (invitePanel)
+            return invitePanel->draw(p);
         if (profile)
             return profile->draw(p);
         const auto tr = [&](const char *s) { return trStatic(p.language, s); };

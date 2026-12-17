@@ -1,0 +1,128 @@
+// Confirm that editing a draft cannot change power behavior on a failed write
+// or a short Enter.
+template <class Step, class Save> static void standaloneScreens(TestMesh &mesh, Step step, Save save)
+{
+    step(HOME_KEY);
+    mesh.banner.receive(0, now, true, false, 11, Banner::Kind::Alert, "Flood warning");
+    step();
+    save("priority-alert");
+    mesh.banner.receive(0, now, true, false, 11, Banner::Kind::Detection, "Gate open");
+    step();
+    save("priority-detection");
+    mesh.banner.clear();
+    const auto chat = mesh.chat.messages;
+    mesh.chat.messages = {{"Сбор:\nУ моста через 10 мин", false, 11, LogMessage::eAcked, 1699999740}};
+    step(CHAT_KEY);
+    step(Right);
+    step(Enter);
+    assert(mesh.peer == 0);
+    save("group-author");
+    step(Diacritic);
+    step('g');
+    step('h');
+    step('b');
+    step('d');
+    step('t');
+    step('n');
+    save("ru-compose");
+    step(Diacritic);
+    mesh.editor.set("");
+    mesh.chat.messages = chat;
+    step(HOME_KEY);
+    step(CHAT_KEY);
+    step(Enter);
+    assert(mesh.messageLimit(11) == 215);
+    mesh.editor.set(std::string(214, 'a'));
+    step(Diacritic);
+    step('q');
+    assert(mesh.editor.text.size() == 214);
+    step(Diacritic);
+    step('1');
+    assert(mesh.editor.text.size() == 215);
+    mesh.editor.set("");
+    step(HOME_KEY);
+    mesh.tx = false;
+    step();
+    save("radio-off");
+    step('r');
+    assert(lastScreen == Page::Setup);
+    save("radio-recovery");
+    mesh.tx = true;
+    step(HOME_KEY);
+    step(Up);
+    step(Enter);
+    step(Right);
+    step(Up);
+    step(Enter);
+    for (unsigned i = 0; i < 4; i++)
+        step(Down);
+    step(Enter);
+    save("power-profile");
+    const auto previous = mesh.policy;
+    step(Right);
+    step(Down);
+    step(Right);
+    step(Down);
+    step(Right);
+    step(Down);
+    step(Right);
+    step(Enter);
+    assert(mesh.policy == previous);
+    mesh.policy.zone = 0;
+    step(Enter, true);
+    assert(mesh.policy.zone == 0 && !mesh.policy.saving);
+    mesh.policy = previous;
+    mesh.saveOk = false;
+    step(Enter, true);
+    assert(mesh.policy == previous);
+    save("power-failed");
+    mesh.saveOk = true;
+    step(Enter, true);
+    assert(mesh.policy.zone == 5 && mesh.policy.saving && mesh.policy.shutdown == 30 && mesh.policy.lightSleep == 120);
+    save("power-saved");
+    mesh.policy = previous;
+    mesh.journalState = JournalHealth::RamOnly;
+    step(HOME_KEY);
+    save("history-warning");
+    step(Up);
+    step(Enter);
+    step(Right);
+    step(Up);
+    step(Up);
+    step(Enter);
+    for (unsigned i = 0; i < 5; i++)
+        step(Down);
+    step(Enter);
+    save("history-error");
+    step(Enter);
+    assert(mesh.journalState == JournalHealth::Writing);
+    unsigned bytes = 0;
+    for (int i = 0; i < 12; i++) {
+        now += 150;
+        bytes += step();
+        char filename[24];
+        snprintf(filename, sizeof(filename), "history-%02d", i);
+        save(filename);
+    }
+    assert(bytes < 12 * 1024);
+    printf("History animation: %u bytes / 12 frames\n", bytes);
+    mesh.journalState = JournalHealth::Saved;
+    step();
+    save("history-saved");
+    assert(step() == 0);
+    step(Escape);
+    const auto ops = mesh.operations;
+    const auto last = mesh.lastOperation;
+    for (auto action : {DeviceOp::SaveUiProfile, DeviceOp::LoadUiProfile}) {
+        step(Down);
+        step(Enter);
+        save(action == DeviceOp::SaveUiProfile ? "ui-save" : "ui-restore");
+        step(Enter);
+        const auto before = mesh.operations;
+        step(Enter, true);
+        assert(mesh.lastOperation == action && mesh.operations == before + 1);
+    }
+    mesh.lastOperation = last;
+    mesh.operations = ops;
+    step(HOME_KEY);
+}

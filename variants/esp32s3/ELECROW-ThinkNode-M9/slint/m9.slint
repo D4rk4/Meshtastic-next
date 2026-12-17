@@ -98,6 +98,7 @@ export component M9Window inherits Window {
         StatusText { x: 139px; width: 42px; horizontal-alignment: center; text: root.clock; }
         StatusText { x: 185px; width: 62px; horizontal-alignment: right; text: root.messages; }
         StatusText { x: 249px; width: 45px; horizontal-alignment: right; text: root.battery; }
+        if root.battery == "--" || root.battery == "USB": StatusText { x: 301px; width: 14px; horizontal-alignment: center; text: "?"; }
         Rectangle { x: 301px; y: 3px; width: 14px; height: 10px;
                     border-color: FlipperTheme.white; border-width: 1px; }
         Rectangle { x: 315px; y: 6px; width: 2px; height: 4px; background: FlipperTheme.white; }

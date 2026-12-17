@@ -1,0 +1,28 @@
+// A delayed journal flush is normal. A persistent RAM-only state must survive
+// clock wrap and clear on recovery. Reject malformed offsets before mutating
+// the device timezone or leaking a previous edit into the next one.
+#include "../Standalone.h"
+#include <cassert>
+#include <cstdio>
+using namespace flipctl;
+int main()
+{
+    JournalMonitor monitor;
+    assert(monitor.observe(false, false, UINT32_MAX - 900) == JournalHealth::Starting);
+    assert(monitor.observe(true, false, UINT32_MAX - 500) == JournalHealth::Writing);
+    assert(monitor.observe(true, false, 200) == JournalHealth::Writing);
+    assert(monitor.observe(true, false, 3000) == JournalHealth::RamOnly);
+    assert(monitor.observe(true, true, 3010) == JournalHealth::Saved);
+    assert(monitor.observe(false, false, 4000) == JournalHealth::Starting);
+    assert(monitor.observe(false, false, 10000) == JournalHealth::Unavailable);
+    assert(monitor.observe(true, true, 10500) == JournalHealth::Saved);
+    for (int q = -48; q <= 56; ++q) {
+        const auto tz = offsetRule(q);
+        assert(parseOffset(tz) == q);
+    }
+    for (auto invalid : {"", "UTC-", "UTC+9:89", "UTC99", "UTC-14:15", "CET-1CEST,M3.5.0,M10.5.0/3", "UTC+1:00oops"})
+        assert(parseOffset(invalid) == UNKNOWN_ZONE);
+    assert(offsetRule(4) == "UTC-1");
+    assert(offsetRule(-14) == "UTC+3:30");
+    puts("Standalone: clock and journal transitions passed");
+}

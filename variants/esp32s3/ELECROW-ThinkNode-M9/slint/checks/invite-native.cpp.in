@@ -1,0 +1,395 @@
+// Exercise the real native invite adapter against fake storage and firmware
+// globals. Keys and identities below are synthetic. Save and read failures must
+// never report an import.
+#include "../InviteProtocol.h"
+#include "../RadioSettings.h"
+#include "../Share.h"
+#include <SHA256.h>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <map>
+#include <meshtastic/deviceonly.pb.h>
+#include <pb_decode.h>
+#include <pb_encode.h>
+#include <string>
+#include <strings.h>
+#include <vector>
+using namespace flipctl;
+PB_BIND(meshtastic_ChannelFile, meshtastic_ChannelFile, 2)
+size_t pb_encode_to_bytes(uint8_t *out, size_t max, const pb_msgdesc_t *fields, const void *value)
+{
+    auto stream = pb_ostream_from_buffer(out, max);
+    return pb_encode(&stream, fields, value) ? stream.bytes_written : 0;
+}
+struct FakeFile {
+    std::vector<uint8_t> data;
+    explicit operator bool() const { return !data.empty(); }
+    size_t size() const { return data.size(); }
+    size_t read(uint8_t *out, size_t size)
+    {
+        size = std::min(size, data.size());
+        memcpy(out, data.data(), size);
+        return size;
+    }
+    void close() {}
+};
+struct FakeFS {
+    std::vector<uint8_t> pins;
+    FakeFile open(const char *, int) { return {pins}; }
+    void mkdir(const char *) {}
+} fs;
+#define FSCom fs
+#define FILE_O_READ 0
+bool failPin = false;
+bool mutateDuringPin = false;
+bool mutateLocalDuringPin = false;
+void mutatePeerKeyOnPinSave();
+void mutateLocalKeyOnPinSave();
+struct SafeFile {
+    std::vector<uint8_t> data;
+    SafeFile(const char *, bool) {}
+    size_t write(const uint8_t *p, size_t n)
+    {
+        data.assign(p, p + n);
+        return n;
+    }
+    bool close()
+    {
+        if (failPin)
+            return false;
+        fs.pins = data;
+        if (mutateDuringPin)
+            mutatePeerKeyOnPinSave();
+        if (mutateLocalDuringPin)
+            mutateLocalKeyOnPinSave();
+        return true;
+    }
+};
+namespace concurrency
+{
+struct LockGuard {
+    explicit LockGuard(void *) {}
+};
+} // namespace concurrency
+void *spiLock = nullptr;
+namespace meshtastic_security
+{
+void secure_zero(void *p, size_t n)
+{
+    invite::wipe(p, n);
+}
+} // namespace meshtastic_security
+namespace HardwareRNG
+{
+bool fill(uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+        p[i] = uint8_t(i + 1);
+    return true;
+}
+} // namespace HardwareRNG
+uint32_t ticks()
+{
+    return 100;
+}
+uint32_t rebootAtMsec = 0, shutdownAtMsec = 0;
+struct Node {
+    struct {
+        unsigned size = 0;
+        uint8_t bytes[32]{};
+    } public_key;
+    bool ignored = false;
+};
+bool nodeInfoLiteIsIgnored(const Node *n)
+{
+    return !n || n->ignored;
+}
+bool nodeInfoLiteIsUnmessagable(const Node *)
+{
+    return false;
+}
+enum class LoadFileResult { LOAD_SUCCESS, OTHER_FAILURE };
+struct NodeDB {
+    Node peer;
+    bool saveFails = false, readFails = false;
+    std::vector<uint8_t> disk;
+    uint32_t getNodeNum() const { return 10; }
+    Node *getMeshNode(uint32_t n) { return n == 11 ? &peer : nullptr; }
+    bool saveProto(const char *, size_t size, const pb_msgdesc_t *fields, const void *v, bool)
+    {
+        if (saveFails)
+            return false;
+        disk.resize(size);
+        size_t n = pb_encode_to_bytes(disk.data(), disk.size(), fields, v);
+        disk.resize(n);
+        return n != 0;
+    }
+    LoadFileResult loadProto(const char *, size_t, size_t objectSize, const pb_msgdesc_t *fields, void *v)
+    {
+        if (readFails)
+            return LoadFileResult::OTHER_FAILURE;
+        memset(v, 0, objectSize);
+        auto stream = pb_istream_from_buffer(disk.data(), disk.size());
+        return pb_decode(&stream, fields, v) ? LoadFileResult::LOAD_SUCCESS : LoadFileResult::OTHER_FAILURE;
+    }
+    void refreshCommittedLoraSlot() {}
+} nodeStore, *nodeDB = &nodeStore;
+void mutatePeerKeyOnPinSave()
+{
+    mutateDuringPin = false;
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+}
+const char *channelFileName = "channels";
+meshtastic_LocalConfig config{};
+meshtastic_User owner{};
+void mutateLocalKeyOnPinSave()
+{
+    mutateLocalDuringPin = false;
+    owner.public_key.bytes[0] ^= 1;
+}
+meshtastic_ChannelFile channelFile{};
+struct CryptoKey {
+    uint8_t bytes[32]{};
+    int8_t length = 0;
+};
+bool cryptoKeyIsPublic(const CryptoKey &key)
+{
+    return key.length == 0;
+}
+struct FakeChannels {
+    unsigned getPrimaryIndex() { return 0; }
+    unsigned getNumChannels() { return channelFile.channels_count; }
+    meshtastic_Channel &getByIndex(unsigned n) { return channelFile.channels[n]; }
+    const char *getName(unsigned n) { return getByIndex(n).settings.name; }
+    bool usesPublicKey(unsigned) { return false; }
+    CryptoKey getKey(unsigned n)
+    {
+        CryptoKey k;
+        auto &s = getByIndex(n).settings;
+        k.length = s.psk.size;
+        memcpy(k.bytes, s.psk.bytes, s.psk.size);
+        return k;
+    }
+    void onConfigChanged() {}
+} channels;
+struct RadioInterface {
+    static uint32_t frequencySlotCount(const meshtastic_Config_LoRaConfig &) { return 100; }
+    static uint32_t resolveFrequencySlot(const meshtastic_Config_LoRaConfig &c, const char *)
+    {
+        return c.channel_num ? c.channel_num : 3;
+    }
+};
+struct RegionInfo {
+    bool wideLora = false;
+};
+RegionInfo *getRegion(meshtastic_Config_LoRaConfig_RegionCode)
+{
+    static RegionInfo region;
+    return &region;
+}
+void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset, bool, float &bw, uint8_t &sf, uint8_t &cr)
+{
+    bw = 250;
+    sf = 11;
+    cr = 5;
+}
+float bwCodeToKHz(uint16_t code)
+{
+    return code;
+}
+float clampBandwidthKHz(float bandwidth)
+{
+    return bandwidth > 0 ? bandwidth : 250;
+}
+uint16_t bwKHzToCode(float bandwidth)
+{
+    return uint16_t(bandwidth);
+}
+struct FakeRouter {
+    meshtastic_MeshPacket packet{};
+    meshtastic_MeshPacket *allocForSending()
+    {
+        packet = {};
+        return &packet;
+    }
+} routing, *router = &routing;
+struct FakeService {
+    struct {
+        void notifyObservers(void *) {}
+    } configChanged;
+    bool fail = false, phoneCopy = true;
+    int sendToMesh(meshtastic_MeshPacket *, int, bool phone)
+    {
+        phoneCopy = phone;
+        return fail ? 1 : 0;
+    }
+} serviceValue, *service = &serviceValue;
+constexpr int RX_SRC_LOCAL = 0, ERRNO_OK = 0;
+struct Default {
+    static uint32_t getConfiguredOrDefaultHopLimit(uint32_t n) { return n ? n : 3; }
+};
+struct Status {
+    bool locked = false;
+};
+struct Mesh {
+    virtual ~Mesh() = default;
+    virtual bool inviteVerified(uint32_t) const = 0;
+    virtual bool inviteFingerprints(uint32_t, std::string &, std::string &) const = 0;
+    virtual bool inviteVerify(uint32_t, const std::string &, const std::string &) = 0;
+    virtual bool inviteForget(uint32_t) = 0;
+    virtual invite::View inviteStatus() const = 0;
+    virtual uint64_t inviteRevision(unsigned) const = 0;
+    virtual bool inviteStart(unsigned, uint32_t, uint64_t) = 0;
+    virtual bool inviteRespond(bool, uint64_t) = 0;
+};
+class Native : public Mesh, public invite::Host
+{
+  public:
+    bool allowed = true, dirty = false;
+    bool writable() const { return allowed; }
+    bool shareAvailable() const { return allowed; }
+    bool redacted() const { return false; }
+    bool screenLocked() const { return false; }
+    bool pairing() const { return false; }
+    Status status() const { return {}; }
+#include "../InviteNative.inc"
+};
+int main()
+{
+    owner.public_key.size = 32;
+    memset(owner.public_key.bytes, 1, 32);
+    nodeStore.peer.public_key.size = 32;
+    memset(nodeStore.peer.public_key.bytes, 2, 32);
+    config.has_lora = true;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.tx_enabled = true;
+    config.security.private_key.size = 32;
+    channelFile.channels_count = 3;
+    auto &primary = channelFile.channels[0];
+    primary.has_settings = true;
+    primary.role = meshtastic_Channel_Role_PRIMARY;
+    strcpy(primary.settings.name, "Primary");
+    primary.settings.psk.size = 32;
+    memset(primary.settings.psk.bytes, 3, 32);
+    channelFile.channels[1].role = channelFile.channels[2].role = meshtastic_Channel_Role_DISABLED;
+    Native n;
+    std::string own, remote;
+    config.lora.use_preset = true;
+    config.lora.bandwidth = 31;
+    config.lora.spread_factor = 7;
+    config.lora.coding_rate = 0;
+    invite::Radio first{}, second{};
+    assert(n.inviteRadio(first));
+    config.lora.bandwidth = 250;
+    config.lora.spread_factor = 11;
+    config.lora.coding_rate = 5;
+    assert(n.inviteRadio(second) && invite::sameRadio(first, second));
+    config.lora.use_preset = false;
+    assert(n.inviteRadio(second) && invite::sameRadio(first, second));
+    config.lora.frequency_offset = -0.0f;
+    config.lora.override_frequency = -0.0f;
+    assert(n.inviteRadio(second) && invite::sameRadio(first, second));
+    config.lora.coding_rate = 8;
+    assert(n.inviteRadio(second) && !invite::sameRadio(first, second));
+    config.lora.coding_rate = 5;
+    assert(n.inviteFingerprints(11, own, remote) && own.size() == 32 && remote.size() == 32 && own != remote);
+    assert(!n.inviteVerify(11, own, "wrong") && !n.inviteVerified(11));
+    assert(!n.inviteVerify(11, "wrong", remote) && !n.inviteVerified(11));
+    failPin = true;
+    assert(!n.inviteVerify(11, own, remote));
+    assert(!n.inviteVerified(11));
+    failPin = false;
+    assert(n.inviteVerify(11, own, remote) && n.inviteVerified(11));
+    Native reload;
+    reload.loadInvitePins();
+    assert(reload.inviteVerified(11));
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+    assert(!reload.inviteVerified(11) && !reload.inviteVerify(11, own, remote));
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+    auto validPins = fs.pins;
+    fs.pins.back() ^= 1;
+    Native corrupt;
+    corrupt.loadInvitePins();
+    assert(!corrupt.inviteVerified(11));
+    fs.pins = validPins;
+    mutateDuringPin = true;
+    assert(!n.inviteVerify(11, own, remote) && !n.inviteVerified(11));
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+    Native changed;
+    changed.loadInvitePins();
+    assert(!changed.inviteVerified(11));
+    assert(n.inviteVerify(11, own, remote) && n.inviteVerified(11));
+    mutateLocalDuringPin = true;
+    assert(!n.inviteVerify(11, own, remote) && !n.inviteVerified(11));
+    owner.public_key.bytes[0] ^= 1;
+    Native changedLocal;
+    changedLocal.loadInvitePins();
+    assert(!changedLocal.inviteVerified(11));
+    assert(n.inviteVerify(11, own, remote));
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+    n.reconcileInvitePins();
+    nodeStore.peer.public_key.bytes[0] ^= 1;
+    assert(!n.inviteVerified(11));
+    Native rotated;
+    rotated.loadInvitePins();
+    assert(!rotated.inviteVerified(11));
+    assert(n.inviteVerify(11, own, remote));
+    invite::Offer offer{};
+    assert(n.prepare(0, offer) == invite::Error::None);
+    n.allowed = false;
+    assert(!n.inviteStart(0, 11, 0));
+    assert(n.inviteStatus().error == invite::Error::Unavailable);
+    n.allowed = true;
+    const uint64_t revision = n.inviteRevision(0);
+    assert(revision);
+    primary.settings.psk.bytes[0] ^= 1;
+    assert(!n.inviteStart(0, 11, revision) && n.inviteStatus().error == invite::Error::ChangedChannel);
+    primary.settings.psk.bytes[0] ^= 1;
+    service->fail = true;
+    assert(!n.inviteStart(0, 11, revision));
+    assert(n.inviteStatus().error == invite::Error::Transport);
+    service->fail = false;
+    assert(n.inviteStart(0, 11, revision));
+    assert(!service->phoneCopy && routing.packet.to == 11 && routing.packet.pki_encrypted &&
+           routing.packet.public_key.size == 32 && routing.packet.decoded.portnum == meshtastic_PortNum_PRIVATE_APP);
+    failPin = true;
+    assert(!n.inviteForget(11) && n.inviteVerified(11));
+    failPin = false;
+    assert(n.inviteForget(11) && !n.inviteVerified(11));
+    assert(n.inviteStatus().state == invite::State::Error && n.inviteStatus().error == invite::Error::ChangedKey);
+    Native forgotten;
+    forgotten.loadInvitePins();
+    assert(!forgotten.inviteVerified(11));
+    assert(n.inviteVerify(11, own, remote));
+    memset(offer.name, 0, sizeof(offer.name));
+    strcpy(offer.name, "Team");
+    unsigned slot = 99;
+    assert(n.inspect(offer, slot) == invite::Error::None && slot == 1);
+    auto old = primary;
+    nodeStore.saveFails = true;
+    assert(n.persist(offer, slot) == invite::Error::Storage);
+    assert(channelFile.channels[1].role == meshtastic_Channel_Role_DISABLED);
+    nodeStore.saveFails = false;
+    nodeStore.readFails = true;
+    assert(n.persist(offer, slot) == invite::Error::Storage);
+    assert(channelFile.channels[1].role == meshtastic_Channel_Role_DISABLED);
+    nodeStore.readFails = false;
+    assert(n.persist(offer, slot) == invite::Error::None);
+    assert(!memcmp(&old, &primary, sizeof(old)));
+    assert(channelFile.channels[1].role == meshtastic_Channel_Role_SECONDARY &&
+           !channelFile.channels[1].settings.uplink_enabled && !channelFile.channels[1].settings.downlink_enabled);
+    assert(n.inspect(offer, slot) == invite::Error::Duplicate);
+    offer.psk[0] ^= 1;
+    assert(n.inspect(offer, slot) == invite::Error::Conflict);
+    auto &third = channelFile.channels[2];
+    third.has_settings = true;
+    third.role = meshtastic_Channel_Role_SECONDARY;
+    strcpy(third.settings.name, "Inherited");
+    invite::Offer inherited{};
+    assert(n.prepare(2, inherited) == invite::Error::InheritedKey);
+    assert(n.inviteRevision(2) == 0 && !n.inviteStart(2, 11, 0));
+    assert(n.inviteStatus().error == invite::Error::InheritedKey);
+    offer.radio.slot ^= 1;
+    assert(n.inspect(offer, slot) == invite::Error::Incompatible);
+}

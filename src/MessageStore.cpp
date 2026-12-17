@@ -1248,6 +1248,13 @@ bool MessageStore::m9HistoryReady() const
 {
     return g_m9History.ready();
 }
+bool MessageStore::retryM9History()
+{
+    // Reload clears the live pool. Never drop messages received while storage was offline.
+    if (!g_m9History.ready() && liveMessages.empty())
+        loadFromFlash();
+    return g_m9History.ready() && (g_m9History.durable() || g_m9History.flushOne());
+}
 bool MessageStore::m9HistoryDurable() const
 {
     return g_m9History.durable();

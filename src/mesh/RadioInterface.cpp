@@ -6,6 +6,7 @@
 #include "LR1120Interface.h"
 #include "LR1121Interface.h"
 #include "LR2021Interface.h"
+#include "M9PrivateInvite.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -944,6 +945,10 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 // Node IDs and packet IDs are formatted as 0x%08x in logs, and !%08x in user-facing display.
 void printPacket(const char *prefix, const meshtastic_MeshPacket *p)
 {
+#ifdef M9_SLINT
+    if (isM9PrivateInvite(*p))
+        return;
+#endif
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
     std::string out =
         DEBUG_PORT.mt_sprintf("%s (id=0x%08x fr=0x%08x to=0x%08x, transport = %u, WantAck=%d, HopLim=%d Ch=%d", prefix, p->id,

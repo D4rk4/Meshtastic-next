@@ -145,6 +145,8 @@ class MessageStore
     bool clearM9Chats();
     bool m9HistoryReady() const;
     bool m9HistoryDurable() const;
+    bool retryM9History();
+    bool canRetryM9History() const { return m9HistoryReady() || liveMessages.empty(); }
 #endif
     // Persistence methods (used only on boot/shutdown)
     void saveToFlash();   // Save messages to flash

@@ -1,0 +1,40 @@
+// Endpoint privacy routing must recognize only decoded PRIVATE_APP invite
+// frames.
+#include "../../../../../src/mesh/M9PrivateInvite.h"
+#include <cassert>
+int main()
+{
+    meshtastic_MeshPacket p{};
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_PRIVATE_APP;
+    p.decoded.payload.size = 3;
+    p.decoded.payload.bytes[0] = 'M';
+    p.decoded.payload.bytes[1] = '9';
+    p.decoded.payload.bytes[2] = 'I';
+    assert(isM9PrivateInvite(p));
+    p.decoded.payload.size = 2;
+    assert(!isM9PrivateInvite(p));
+    p.decoded.payload.size = 3;
+    p.decoded.payload.bytes[2] = 'W';
+    assert(!isM9PrivateInvite(p));
+    p.decoded.payload.bytes[2] = 'I';
+    p.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    assert(!isM9PrivateInvite(p));
+    p.decoded.portnum = meshtastic_PortNum_PRIVATE_APP;
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    assert(!isM9PrivateInvite(p));
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.payload.size = 4;
+    p.decoded.payload.bytes[3] = 0x7f;
+    {
+        M9InvitePacketWiper guard{p};
+    }
+    assert(p.decoded.payload.size == 0 && p.decoded.payload.bytes[3] == 0);
+    p.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    p.decoded.payload.size = 1;
+    p.decoded.payload.bytes[0] = 0x7f;
+    {
+        M9InvitePacketWiper guard{p};
+    }
+    assert(p.decoded.payload.size == 1 && p.decoded.payload.bytes[0] == 0x7f);
+}

@@ -1,0 +1,48 @@
+// A displayed offer and incoming approval are bound to their exact sessions.
+#include "invite-peers.h"
+using namespace invite_test;
+int main()
+{
+    std::deque<Frame> q;
+    Peer a(10, 11, q), b(11, 10, q);
+    const uint64_t revision = a.revision(a.source);
+    a.source.psk[0] ^= 1;
+    assert(!a.session.start(0, 11, revision));
+    assert(a.session.view().error == Error::ChangedChannel && q.empty());
+    a.source.psk[0] ^= 1;
+    assert(!a.session.start(0, 11, 0));
+    assert(a.session.view().error == Error::ChangedChannel && q.empty());
+    assert(a.session.start(0, 11, revision));
+    deliver(q, a, b);
+    const uint64_t oldGeneration = b.session.view().generation;
+    assert(oldGeneration && b.session.view().state == State::Incoming);
+    b.clock = 120000;
+    b.session.tick();
+    a.clock = 120000;
+    a.session.tick();
+    assert(a.session.start(0, 11, revision));
+    deliver(q, a, b);
+    const uint64_t freshGeneration = b.session.view().generation;
+    assert(freshGeneration && freshGeneration != oldGeneration);
+    assert(!b.session.respond(true, oldGeneration) && b.writes == 0);
+    assert(!b.session.respond(false, oldGeneration) && b.session.view().state == State::Incoming);
+    assert(b.session.respond(true, freshGeneration) && b.writes == 1);
+
+    std::deque<Frame> q2;
+    Peer c(10, 11, q2), d(11, 10, q2);
+    const uint64_t freshRevision = c.revision(c.source);
+    assert(c.session.start(0, 11, freshRevision));
+    deliver(q2, c, d);
+    assert(d.session.respond(false, d.session.view().generation));
+    Frame stale = q2.front();
+    q2.pop_front();
+    c.receive(stale);
+    assert(c.session.view().state == State::Rejected);
+    assert(c.session.start(0, 11, freshRevision));
+    deliver(q2, c, d);
+    c.receive(stale);
+    assert(c.session.view().state == State::Waiting);
+    assert(d.session.respond(true, d.session.view().generation));
+    deliver(q2, c, d);
+    assert(c.session.view().state == State::Imported && d.writes == 1);
+}

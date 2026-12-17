@@ -21,6 +21,21 @@ bool toggleSound()
         return false;
     const bool on = !soundOn();
     const unsigned pin = config.device.buzzer_gpio ? config.device.buzzer_gpio : PIN_BUZZER;
+    constexpr const char *bellFile = "/prefs/m9-bell";
+    bool bell = moduleConfig.external_notification.alert_bell_buzzer;
+    if (on) {
+        concurrency::LockGuard guard(spiLock);
+        auto file = FSCom.open(bellFile, FILE_O_READ);
+        if (file) {
+            const int saved = file.read();
+            if (saved == 0 || saved == 1)
+                bell = saved;
+        }
+    } else {
+        SafeFile file(bellFile, true);
+        if (file.write(uint8_t(bell)) != 1 || !file.close())
+            return false;
+    }
     const auto oldTone = rtttlConfig;
     if (on && !rtttlConfig.ringtone[0])
         nodeDB->loadProto("/prefs/ringtone.proto", meshtastic_RTTTLConfig_size, sizeof(rtttlConfig), &meshtastic_RTTTLConfig_msg,
@@ -42,13 +57,18 @@ bool toggleSound()
             [&] {
                 return nodeDB->saveProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size,
                                          &meshtastic_LocalModuleConfig_msg, &moduleConfig);
-            })) {
+            }, bell)) {
         if (replace)
             writeTone(stored);
         rtttlConfig = oldTone;
         return false;
     }
     if (on) {
+        {
+            concurrency::LockGuard guard(spiLock);
+            if (FSCom.exists(bellFile))
+                FSCom.remove(bellFile);
+        }
         config.device.buzzer_gpio = pin;
         externalNotificationModule->enableM9Buzzer();
     } else {
@@ -188,6 +208,10 @@ bool fixed() const override
 {
     return config.position.fixed_position;
 }
+Place fixedPosition() const override
+{
+    return {localPosition.latitude_i, localPosition.longitude_i, 13, localPosition.altitude, localPosition.has_altitude};
+}
 bool setFixed(Place place) override
 {
     if (!writable() || (place.zoom && (!place.valid() || (!place.lat && !place.lon))) ||
@@ -200,8 +224,13 @@ bool setFixed(Place place) override
         next.has_latitude_i = next.has_longitude_i = true;
         next.latitude_i = place.lat;
         next.longitude_i = place.lon;
+        if (place.hasAltitude || old.has_altitude) {
+            next.has_altitude = true;
+            next.altitude = place.hasAltitude ? place.altitude : old.altitude;
+        }
         next.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
         next.time = getValidTime(RTCQualityFromNet);
+        next.timestamp = 0;
     }
     config.position.fixed_position = place.zoom != 0;
     const auto id = nodeDB->getNodeNum();

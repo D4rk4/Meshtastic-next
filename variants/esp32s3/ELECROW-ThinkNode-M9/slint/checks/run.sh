@@ -8,7 +8,7 @@ esac
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for test in geo bridge packed roads fleet world updates damage pan map-chaos tools scope locks \
+for test in waypoint-guide ui-profile chat-scenarios navigation navigation-markers standalone geo bridge packed roads fleet world updates damage pan map-chaos tools scope locks \
 	parity connection profile-ui mqtt-profile mqtt-native radio-settings active-tools active-tools-ui theme identity translations legacy map-transfer; do
 	"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I simulator -I stubs -DM9_SLINT \
 		-fsanitize=address,undefined -x c++ "$test.cpp.in" ../Memory.cpp -o "$tmp/$test"
@@ -31,6 +31,10 @@ python3 history-store.py
 sh profiles.sh
 sh profiles-power.sh
 sh share.sh
+sh invite.sh
+sh invite-native.sh
+sh waypoint-native.sh
+sh waypoint-store.sh
 sh packet.sh
 sh meshwork-pager.sh
 sh meshwork-controller.sh

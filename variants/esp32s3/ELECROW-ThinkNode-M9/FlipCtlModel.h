@@ -44,6 +44,7 @@ struct NodeRecord {
     struct {
         int32_t latitude = 0, longitude = 0;
         unsigned satellites = 0;
+        uint32_t timestamp = 0;
         bool hasCoordinates() const { return latitude || longitude; }
     } position;
     Motion motion;
@@ -73,6 +74,7 @@ struct ChatHistory {
         uint32_t node;
         LogMessage status = LogMessage::eNone;
         uint32_t timestamp = 0;
+        uint32_t packetId = 0;
     };
     std::vector<Entry, NodeStoreAllocator<Entry>> messages;
     size_t size() const { return messages.size(); }

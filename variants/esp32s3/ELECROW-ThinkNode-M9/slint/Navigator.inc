@@ -88,7 +88,7 @@ void findPanel(slint::ListFrame &rows) const
 
 geo::View &homeView()
 {
-    return depth && stack[depth - 1].page == Page::Atlas ? atlas.view : mesh.mapView();
+    return mapFromAtlas() ? atlas.view : mesh.mapView();
 }
 
 void mapHomeKey(Key key)
@@ -101,11 +101,15 @@ void mapHomeKey(Key key)
         return;
     }
     if (!fixedConfirm && (key.code == Up || key.code == Down))
-        cursor.index = (cursor.index + (key.code == Up ? 2 : 1)) % 3;
+        cursor.index = (cursor.index + (key.code == Up ? 4 : 1)) % 5;
     if (key.code != Enter)
         return;
-    const bool overview = depth && stack[depth - 1].page == Page::Atlas;
+    const bool overview = mapFromAtlas();
     auto &view = homeView();
+    if (cursor.index == 4)
+        return push(Page::Waypoints);
+    if (cursor.index == 3)
+        return beginPositionEdit();
     if (!cursor.index) {
         const auto place = mesh.homePosition();
         if (!place.valid())
@@ -138,6 +142,7 @@ void mapHomeKey(Key key)
     const bool remove = mesh.fixed();
     if (!mesh.setFixed(remove ? Place{} : place))
         return notify("Not saved / check value");
+    waypointSelected = false;
     if (overview)
         atlas.target = mesh.status().own;
     else
@@ -167,10 +172,12 @@ void mapHomePanel(slint::ListFrame &rows)
         rows.footer("Cancel", "", "", "Hold OK");
         return;
     }
-    rows.row(37, 56, cursor.index == 0, icons::Map, tr("Go home"), saved.valid() ? format("Z%d", saved.zoom) : "--",
+    rows.row(37, 36, cursor.index == 0, icons::Map, tr("Go home"), saved.valid() ? format("Z%d", saved.zoom) : "--",
              saved.valid() ? format("%.5f   %.5f", saved.lat / 1e7, saved.lon / 1e7) : tr("None"));
-    rows.row(93, 56, cursor.index == 1, icons::Star, tr("Save center"), "",
+    rows.row(73, 36, cursor.index == 1, icons::Star, tr("Save center"), "",
              view.ready() ? format("%.5f   %.5f", place.lat / 1e7, place.lon / 1e7) : "--");
-    rows.row(149, 56, cursor.index == 2, icons::Detector, tr("Fixed position"), tr(mesh.fixed() ? "On" : "Off"), "GPS");
+    rows.row(109, 36, cursor.index == 2, icons::Detector, tr("Fixed position"), tr(mesh.fixed() ? "On" : "Off"), "GPS");
+    rows.row(145, 36, cursor.index == 3, icons::Keyboard, tr("Edit position"));
+    rows.row(181, 36, cursor.index == 4, icons::Map, tr("Waypoints"), format("%u", mesh.waypointCount()));
     rows.footer("Back", "Up", "Down", "Select");
 }

@@ -1,0 +1,420 @@
+// Exercise the real M9 waypoint adapter with nanopb and a fake radio/store.
+// A direct share must never become a broadcast, and failed persistence or stale
+// state must never report success. All coordinates and identities are synthetic.
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <meshtastic/mesh.pb.h>
+#include <pb_common.h>
+#include <pb_decode.h>
+#include <pb_encode.h>
+#include <string>
+#include <vector>
+
+PB_BIND(meshtastic_BoundingBox, meshtastic_BoundingBox, AUTO)
+PB_BIND(meshtastic_Waypoint, meshtastic_Waypoint, AUTO)
+
+size_t pb_encode_to_bytes(uint8_t *bytes, size_t capacity, const pb_msgdesc_t *fields, const void *value)
+{
+    auto stream = pb_ostream_from_buffer(bytes, capacity);
+    return pb_encode(&stream, fields, value) ? stream.bytes_written : 0;
+}
+bool pb_decode_from_bytes(const uint8_t *bytes, size_t length, const pb_msgdesc_t *fields, void *value)
+{
+    auto stream = pb_istream_from_buffer(bytes, length);
+    return pb_decode(&stream, fields, value);
+}
+
+#define MESHTASTIC_EXCLUDE_WAYPOINT 0
+#define MESHTASTIC_EXCLUDE_PKI 0
+#define MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION 0
+#define WAYPOINT_HISTORY_LIMIT 10
+#define NODENUM_BROADCAST UINT32_MAX
+#define ERRNO_OK 0
+#define RX_SRC_LOCAL 0
+
+enum class WaypointAction { Save, Channel, Direct, Delete };
+struct Waypoint {
+    uint32_t id = 0, expire = 0;
+    int32_t lat = 0, lon = 0;
+    bool located = false;
+    std::string name, description;
+    uint32_t icon = 0, owner = 0, lockedTo = 0;
+    uint64_t revision = 0;
+    bool operator==(const Waypoint &) const = default;
+};
+struct WaypointNotice {
+    uint32_t id = 0, sender = 0, at = 0;
+};
+struct Mesh {
+    uint32_t lastWaypointId = 0;
+    WaypointNotice waypointNotice;
+    virtual unsigned waypointCount() const = 0;
+    virtual Waypoint waypointAt(unsigned) const = 0;
+    virtual Waypoint waypointById(uint32_t) const = 0;
+    virtual uint64_t waypointDestinationRevision(WaypointAction, uint32_t) const = 0;
+    virtual const char *waypointAction(WaypointAction, const Waypoint &, uint32_t, uint32_t, uint64_t) = 0;
+};
+struct StoredWaypoint {
+    meshtastic_Waypoint waypoint = meshtastic_Waypoint_init_zero;
+    uint32_t receivedTime = 0, creatorNodeNum = 0;
+    uint8_t notificationPreferences = 0;
+    uint64_t m9Revision = 1;
+};
+uint32_t now = 1800000000, nextId = 100, tick = 500;
+enum class RTCQuality { RTCQualityDevice };
+uint32_t getValidTime(RTCQuality)
+{
+    return now;
+}
+uint32_t ticks()
+{
+    return tick;
+}
+uint32_t generatePacketId()
+{
+    return nextId++;
+}
+
+struct WaypointStore {
+    std::deque<StoredWaypoint> entries;
+    bool saveOK = true;
+    const auto &getWaypoints() const { return entries; }
+    const StoredWaypoint *findWaypoint(uint32_t id) const
+    {
+        for (const auto &entry : entries)
+            if (entry.waypoint.id == id)
+                return &entry;
+        return nullptr;
+    }
+    static bool isExpired(const StoredWaypoint &entry)
+    {
+        const auto expire = entry.waypoint.expire;
+        return expire == 1 || (expire > 1 && now && expire <= now);
+    }
+    static void clearWireNotificationPreferences(meshtastic_Waypoint &wp)
+    {
+        wp.notify_on_enter = wp.notify_on_exit = wp.notify_favorites_only = false;
+    }
+    bool addLocalM9(const meshtastic_MeshPacket &packet)
+    {
+        if (!saveOK || entries.size() >= WAYPOINT_HISTORY_LIMIT)
+            return false;
+        StoredWaypoint entry;
+        if (!pb_decode_from_bytes(packet.decoded.payload.bytes, packet.decoded.payload.size, &meshtastic_Waypoint_msg,
+                                  &entry.waypoint))
+            return false;
+        entry.creatorNodeNum = packet.from;
+        entries.push_front(entry);
+        return true;
+    }
+    bool removeLocalM9(uint32_t id)
+    {
+        if (!saveOK)
+            return false;
+        const auto it = std::find_if(entries.begin(), entries.end(), [id](const auto &entry) { return entry.waypoint.id == id; });
+        if (it == entries.end())
+            return false;
+        entries.erase(it);
+        return true;
+    }
+} waypointStore;
+
+struct Node {
+    struct {
+        size_t size = 0;
+        uint8_t bytes[32]{};
+    } public_key;
+    char short_name[8] = "PEER", long_name[32] = "Peer";
+    bool ignored = false, muted = false, unmessagable = false;
+};
+bool nodeInfoLiteIsIgnored(const Node *n)
+{
+    return n && n->ignored;
+}
+bool nodeInfoLiteIsMuted(const Node *n)
+{
+    return n && n->muted;
+}
+bool nodeInfoLiteIsUnmessagable(const Node *n)
+{
+    return n && n->unmessagable;
+}
+struct NodeDB {
+    Node peer;
+    uint32_t getNodeNum() const { return 10; }
+    Node *getMeshNode(uint32_t id) { return id == 12 ? &peer : nullptr; }
+} database, *nodeDB = &database;
+struct {
+    struct {
+        bool tx_enabled = true;
+    } lora;
+    struct {
+        struct {
+            unsigned size = 32;
+        } private_key;
+    } security;
+} config;
+struct {
+    bool is_licensed = false;
+} owner;
+struct {
+    bool banner_enabled = true;
+} uiconfig;
+struct Channels {
+    uint32_t revision = 1;
+    uint32_t channelRevision() const { return revision; }
+} channels;
+bool mutedChannel = false;
+bool isMutedForPacket(const meshtastic_MeshPacket &)
+{
+    return mutedChannel;
+}
+int blockedChannel = -1;
+bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
+{
+    return !p->pki_encrypted && p->to == NODENUM_BROADCAST && int(p->channel) == blockedChannel;
+}
+struct PacketPool {
+    void release(meshtastic_MeshPacket *p) { delete p; }
+} packetPool;
+struct Router {
+    void (*onAlloc)() = nullptr;
+    meshtastic_MeshPacket *allocForSending()
+    {
+        if (onAlloc)
+            onAlloc();
+        auto *p = new meshtastic_MeshPacket{};
+        p->from = nodeDB->getNodeNum();
+        p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p->hop_limit = 3;
+        return p;
+    }
+} route, *router = &route;
+struct Service {
+    std::atomic<uint32_t> identityGeneration{1};
+    std::vector<meshtastic_MeshPacket> sent;
+    int error = ERRNO_OK;
+    void (*onSend)() = nullptr;
+    int sendToMesh(meshtastic_MeshPacket *p, int, bool)
+    {
+        if (onSend)
+            onSend();
+        if (p->pki_encrypted && (p->public_key.size != 32 || memcmp(p->public_key.bytes, database.peer.public_key.bytes, 32))) {
+            delete p;
+            return meshtastic_Routing_Error_PKI_FAILED;
+        }
+        if (error == ERRNO_OK)
+            sent.push_back(*p);
+        delete p;
+        return error;
+    }
+} network, *service = &network;
+struct Notification {
+    unsigned count = 0;
+    void startNotification() { ++count; }
+} notification, *externalNotificationModule = &notification;
+constexpr int EVENT_RECEIVED_MSG = 1;
+struct PowerFSM {
+    unsigned count = 0;
+    void trigger(int) { ++count; }
+} powerFSM;
+
+struct Native : Mesh {
+    bool lit = true, locked = false, screen = false, privateMode = false, pair = false, sound = false, dirty = false;
+    uint32_t lastKey = 0;
+    struct Status {
+        bool locked;
+    };
+    Status status() const { return {locked}; }
+    bool writable() const { return !locked && !screen && !privateMode && !pair; }
+    bool redacted() const { return privateMode; }
+    bool screenLocked() const { return screen; }
+    bool pairing() const { return pair; }
+    bool soundOn() const { return sound; }
+    const char *channelName(uint32_t id) const { return id < 2 ? "channel" : nullptr; }
+#include "../WaypointNative.inc"
+};
+
+meshtastic_Waypoint decoded(const meshtastic_MeshPacket &packet)
+{
+    meshtastic_Waypoint result = meshtastic_Waypoint_init_zero;
+    assert(pb_decode_from_bytes(packet.decoded.payload.bytes, packet.decoded.payload.size, &meshtastic_Waypoint_msg, &result));
+    return result;
+}
+
+void changeKey()
+{
+    ++database.peer.public_key.bytes[0];
+}
+void changePoint()
+{
+    ++waypointStore.entries.front().waypoint.geofence_radius;
+    ++waypointStore.entries.front().m9Revision;
+}
+
+int main()
+{
+    Native native;
+    database.peer.public_key.size = 32;
+    assert(!native.waypointDestinationRevision(WaypointAction::Direct, 12));
+    database.peer.public_key.bytes[0] = 1;
+    Waypoint point{};
+    point.name = "Camp";
+    point.description = "Water";
+    point.lat = 120000000;
+    point.lon = -340000000;
+    point.located = true;
+    point.icon = 0x1f4cd;
+
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 60, 0) == nullptr);
+    assert(network.sent.empty());
+    assert(native.lastWaypointId && native.waypointCount() == 1);
+    auto saved = native.waypointById(native.lastWaypointId);
+    assert(saved.name == "Camp" && saved.description == "Water" && saved.expire == now + 60 && saved.revision);
+    assert(waypointStore.entries.front().waypoint.local_only);
+
+    waypointStore.entries.front().waypoint.geofence_radius = 100;
+    waypointStore.entries.front().waypoint.has_inside_position_precision = true;
+    waypointStore.entries.front().waypoint.inside_position_precision = 12;
+    waypointStore.entries.front().waypoint.locked_to = 77;
+    ++waypointStore.entries.front().m9Revision;
+    saved = native.waypointById(saved.id);
+    const auto dm = native.waypointDestinationRevision(WaypointAction::Direct, 12);
+    assert(dm);
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, dm) == nullptr);
+    assert(network.sent.size() == 1);
+    const auto &sent = network.sent.back();
+    const auto wire = decoded(sent);
+    assert(sent.to == 12 && sent.to != NODENUM_BROADCAST && sent.pki_encrypted && sent.channel == 0 && sent.hop_limit == 3);
+    assert(sent.public_key.size == 32 && !memcmp(sent.public_key.bytes, database.peer.public_key.bytes, 32));
+    assert(sent.decoded.portnum == meshtastic_PortNum_WAYPOINT_APP);
+    assert(wire.id != saved.id && wire.expire == saved.expire && wire.geofence_radius == 100 && wire.locked_to == 77);
+    assert(!wire.local_only && !wire.has_inside_position_precision && native.waypointCount() == 1);
+    assert(std::string(wire.name) == "Camp" && std::string(wire.description) == "Water" && wire.icon == point.icon);
+
+    changePoint();
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, dm));
+    assert(network.sent.size() == 1);
+    saved = native.waypointById(saved.id);
+    route.onAlloc = changeKey;
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, dm));
+    route.onAlloc = nullptr;
+    assert(network.sent.size() == 1);
+    assert(native.waypointDestinationRevision(WaypointAction::Direct, 12) != dm);
+    network.onSend = changeKey;
+    const auto fresh = native.waypointDestinationRevision(WaypointAction::Direct, 12);
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, fresh));
+    network.onSend = nullptr;
+    assert(network.sent.size() == 1);
+    const auto freshAgain = native.waypointDestinationRevision(WaypointAction::Direct, 12);
+    route.onAlloc = changePoint;
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, freshAgain));
+    route.onAlloc = nullptr;
+    assert(network.sent.size() == 1);
+    saved = native.waypointById(saved.id);
+    network.error = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, freshAgain));
+    network.error = ERRNO_OK;
+    assert(network.sent.size() == 1);
+    database.peer.public_key.size = 0;
+    assert(!native.waypointDestinationRevision(WaypointAction::Direct, 12));
+    assert(native.waypointAction(WaypointAction::Direct, saved, 12, 0, dm));
+    assert(network.sent.size() == 1);
+    database.peer.public_key.size = 32;
+    owner.is_licensed = true;
+    assert(!native.waypointDestinationRevision(WaypointAction::Direct, 12));
+    owner.is_licensed = false;
+    assert(!native.waypointDestinationRevision(WaypointAction::Direct, NODENUM_BROADCAST));
+
+    const auto ch = native.waypointDestinationRevision(WaypointAction::Channel, 1);
+    assert(ch && native.waypointAction(WaypointAction::Channel, saved, 1, 0, ch) == nullptr);
+    assert(network.sent.back().to == NODENUM_BROADCAST && network.sent.back().channel == 1 && !network.sent.back().pki_encrypted);
+    blockedChannel = 1;
+    assert(!native.waypointDestinationRevision(WaypointAction::Channel, 1));
+    assert(native.waypointAction(WaypointAction::Channel, saved, 1, 0, ch));
+    blockedChannel = -1;
+    ++channels.revision;
+    assert(native.waypointAction(WaypointAction::Channel, saved, 1, 0, ch));
+    assert(network.sent.size() == 2);
+
+    waypointStore.saveOK = false;
+    assert(native.waypointAction(WaypointAction::Delete, saved, 0, 0, 0));
+    assert(native.waypointCount() == 1 && network.sent.size() == 2);
+    waypointStore.saveOK = true;
+    assert(native.waypointAction(WaypointAction::Delete, saved, 0, 0, 0) == nullptr);
+    assert(native.waypointCount() == 0 && network.sent.size() == 2);
+    waypointStore.saveOK = false;
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 0, 0));
+    assert(!native.lastWaypointId && !native.waypointCount());
+    waypointStore.saveOK = true;
+    now = 0;
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 60, 0));
+    now = 1800000000;
+    assert(native.waypointAction(WaypointAction::Save, point, 0, UINT32_MAX, 0));
+    point.lon = 1800000001;
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 0, 0));
+    point.lon = 0;
+    point.name = "\xc0\xaf";
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 0, 0));
+    assert(network.sent.size() == 2 && !native.waypointCount());
+
+    for (unsigned i = 0; i < WAYPOINT_HISTORY_LIMIT; ++i) {
+        StoredWaypoint entry;
+        entry.waypoint.id = i + 1;
+        waypointStore.entries.push_back(entry);
+    }
+    point.name = "Camp";
+    assert(native.waypointAction(WaypointAction::Save, point, 0, 0, 0));
+    assert(native.waypointCount() == WAYPOINT_HISTORY_LIMIT);
+    waypointStore.entries.clear();
+
+    StoredWaypoint incoming;
+    incoming.waypoint.id = 42;
+    meshtastic_MeshPacket packet{};
+    packet.from = 12;
+    packet.to = 10;
+    native.waypointReceived(packet, incoming);
+    assert(native.waypointNotice.id == 42 && native.waypointNotice.sender == 12);
+    assert(powerFSM.count == 1);
+    native.waypointNotice = {};
+    native.screen = true;
+    native.waypointReceived(packet, incoming);
+    assert(!native.waypointNotice.id);
+    native.screen = false;
+    database.peer.muted = true;
+    native.waypointReceived(packet, incoming);
+    assert(!native.waypointNotice.id);
+    database.peer.muted = false;
+    native.locked = true;
+    native.waypointReceived(packet, incoming);
+    native.locked = false;
+    native.privateMode = true;
+    native.waypointReceived(packet, incoming);
+    native.privateMode = false;
+    native.pair = true;
+    native.waypointReceived(packet, incoming);
+    native.pair = false;
+    database.peer.ignored = true;
+    native.waypointReceived(packet, incoming);
+    database.peer.ignored = false;
+    mutedChannel = true;
+    native.waypointReceived(packet, incoming);
+    mutedChannel = false;
+    assert(!native.waypointNotice.id && powerFSM.count == 1);
+    packet.from = 10;
+    native.waypointReceived(packet, incoming);
+    assert(!native.waypointNotice.id);
+    packet.from = 12;
+    incoming.waypoint.expire = now - 1;
+    native.waypointReceived(packet, incoming);
+    assert(!native.waypointNotice.id);
+    incoming.waypoint.expire = now + 1;
+    now = 0;
+    native.waypointReceived(packet, incoming);
+    assert(!native.waypointNotice.id);
+    std::puts("waypoint native checks passed");
+}

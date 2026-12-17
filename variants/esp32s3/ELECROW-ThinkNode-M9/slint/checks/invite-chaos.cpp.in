@@ -1,0 +1,74 @@
+// Probe valid-frame mutations, replay, lost replies, timeouts and rollover at
+// both peers.
+#include "invite-peers.h"
+using namespace invite_test;
+int main()
+{
+    std::mt19937 rnd(0x73656e64);
+    for (unsigned i = 0; i < 10000; ++i) {
+        std::deque<Frame> q;
+        Peer a(10, 11, q), b(11, 10, q);
+        assert(a.session.start(0, 11, a.revision(a.source)));
+        Frame hello = q.front();
+        q.pop_front();
+        b.receive(hello);
+        Frame challenge = q.front();
+        q.pop_front();
+        a.receive(challenge);
+        Frame offer = q.front();
+        q.pop_front();
+        Frame bad = offer;
+        switch (i % 7) {
+        case 0:
+            bad.from ^= 4;
+            break;
+        case 1:
+            bad.to ^= 4;
+            break;
+        case 2:
+            bad.key[rnd() % bad.key.size()] ^= 1;
+            break;
+        case 3:
+            bad.bytes[rnd() % 37] ^= 0x80;
+            break;
+        case 4:
+            bad.bytes.resize(rnd() % bad.bytes.size());
+            break;
+        case 5:
+            bad.bytes.push_back(1);
+            break;
+        case 6:
+            bad.bytes[4] = 9;
+            break;
+        }
+        b.receive(bad);
+        assert(b.session.view().state != State::Incoming && b.writes == 0 && q.empty());
+        b.receive(offer);
+        assert(b.session.view().state == State::Incoming && b.writes == 0);
+        if (i & 1) {
+            assert(b.session.respond(false, b.session.view().generation));
+            deliver(q, a, b);
+            assert(a.session.view().state == State::Rejected && b.writes == 0);
+        } else {
+            b.failSend = true;
+            assert(!b.session.respond(true, b.session.view().generation));
+            assert(b.session.view().state == State::Imported && b.writes == 1);
+            a.clock = 120000;
+            a.session.tick();
+            assert(a.session.view().state == State::Timeout);
+        }
+    }
+    std::deque<Frame> q;
+    Peer a(10, 11, q), b(11, 10, q);
+    a.clock = b.clock = 0xfffffff0u;
+    assert(a.session.start(0, 11, a.revision(a.source)));
+    deliver(q, a, b);
+    assert(b.session.view().state == State::Incoming);
+    b.clock += 119999;
+    b.session.tick();
+    assert(b.session.view().state == State::Incoming);
+    ++b.clock;
+    b.session.tick();
+    assert(b.session.view().state == State::Timeout && b.writes == 0);
+    assert(!b.session.respond(true, b.session.view().generation));
+}

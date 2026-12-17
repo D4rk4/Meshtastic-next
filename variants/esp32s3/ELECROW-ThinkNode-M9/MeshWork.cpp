@@ -514,14 +514,7 @@ void list(slint::ListFrame &p)
 
 std::string typed(uint32_t code)
 {
-    if (c.russian) {
-        constexpr char en[] = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~";
-        constexpr char ru[] = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ";
-        static_assert(sizeof(ru) == 2 * sizeof(en) - 1);
-        if (const auto *pos = strchr(en, code))
-            return std::string(ru + (pos - en) * 2, 2);
-    }
-    return std::string(1, char(code));
+    return typedKey(code, c.russian);
 }
 
 bool edit(Mesh &mesh, uint32_t code)

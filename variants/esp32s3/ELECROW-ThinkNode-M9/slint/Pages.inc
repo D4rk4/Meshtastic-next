@@ -36,6 +36,20 @@ bool renderPage()
         f.mode = slint::Chat;
         const auto *history = mesh.history(recipient);
         const size_t total = history ? history->size() : 0;
+        const uint32_t tail = total ? history->at(total - 1).packetId : 0;
+        if (messageOffset && historySize && (tail != historyTail || total != historySize)) {
+            size_t added = total > historySize ? total - historySize : 0;
+            if (historyTail) {
+                for (size_t i = total; i; --i)
+                    if (history->at(i - 1).packetId == historyTail) {
+                        added = total - i;
+                        break;
+                    }
+            }
+            messageOffset = std::min(messageOffset + added, total ? total - 1 : 0);
+        }
+        historyTail = tail;
+        historySize = total;
         const size_t end = total ? total - std::min(messageOffset, total - 1) : 0;
         const auto heading = std::string(tr(recipient < CHANNELS ? "> Channel / " : "> Chat / ")) + name(recipient);
         const auto extra = format("%u / %u", unsigned(end), unsigned(total));
@@ -53,13 +67,21 @@ bool renderPage()
         }
         const auto &draft = mesh.editor.text;
         const auto visible = draft.empty() ? std::string(tr("Type a message...")) : draftLine(draft, mesh.editor.cursor);
-        const auto bytes = format("%u / 220", unsigned(draft.size()));
+        const auto bytes = format("%s  %u / %u", russian ? "RU" : "EN", unsigned(draft.size()),
+                                  unsigned(mesh.messageLimit(recipient)));
         f.name = visible.c_str();
         f.radio = bytes.c_str();
         f.buttons[1] = tr("Preset");
-        f.buttons[2] = tr("Hold: Read");
+        const auto *selected = end ? &history->at(end - 1) : nullptr;
+        f.buttons[2] = selected && selected->sent &&
+                               (selected->status == LogMessage::eFailed || selected->status == LogMessage::eNoResponse)
+                           ? tr("Hold Del: Retry")
+                           : tr("Hold: Read");
         f.buttons[3] = tr("Send");
-        return present(f, s);
+        const bool shown = present(f, s);
+        if (shown && history && messageOffset == 0)
+            mesh.chatSeen(recipient, *history);
+        return shown;
     }
     if (page == Page::Reader) {
         f.mode = slint::Reader;
@@ -75,7 +97,7 @@ bool renderPage()
     }
     if (page == Page::Detail) {
         f.mode = slint::Detail;
-        f.heading = tr("> Node   /   Down sensors");
+        f.heading = tr("> Node   /   U options");
         f.historyCaption = tr("RSSI / HISTORY");
         f.emptyCaption = tr("Waiting for data");
         f.buttons[1] = tr("Map");
@@ -86,7 +108,7 @@ bool renderPage()
             f.name = tr("Node no longer available");
             return present(f, s);
         }
-        const auto extra = age(s.now, node->lastHeard);
+        const auto extra = std::string(tr("Packet")) + " " + age(s.now, node->lastHeard);
         const auto label = shortName(*node) + "   " + node->user.long_name;
         f.extra = extra.c_str();
         f.name = label.c_str();
@@ -100,7 +122,17 @@ bool renderPage()
         return present(f, s);
     }
     slint::ListFrame rows(f, rowIcons, listStorage, language());
-    if (page == Page::Find) {
+    if (page == Page::QuickEdit) {
+        f.mode = slint::Work;
+        rows.title(tr("Edit reply"), russian ? "RU" : "EN");
+        const auto text = draftLine(replyEditor.text, replyEditor.cursor);
+        rows.text(10, 58, 300, text.empty() ? "|" : text, 16, INK, Align::Start, 85);
+        rows.text(10, 160, 300, tr("Empty deletes; Diacritic: RU / EN"), 12, INK, Align::Start);
+        rows.footer("Cancel", "< Cursor", "Cursor >", "Save");
+    } else if (page == Page::WaypointPanel && waypointForm) {
+        drawWaypointPanel(rows,s);
+    } else if (navigationPanel(rows, s)) {
+    } else if (page == Page::Find) {
         findPanel(rows);
     } else if(page==Page::MapHome) {
         mapHomePanel(rows);
@@ -123,11 +155,11 @@ bool renderPage()
                 rows.row(37,30,false,icons::Detector,tr("Air quality"),m.air?format("IAQ %u",m.iaq):"--");
                 rows.row(67,30,false,icons::Power,tr("Sensor voltage"),m.environmentPower?format("%.2f V",m.sensorVolts):"--");
                 rows.row(97,30,false,icons::Bolt,tr("Sensor current"),m.current?format("%.1f mA",m.milliamps):"--");
-                rows.row(127,30,false,icons::Map,"GPS",pos.satellites?format(tr("%u sats"),pos.satellites):"--");
-                rows.row(157,30,false,icons::Channel,tr("Channel"),name(node->channel));
+                rows.row(127,30,false,icons::Map,tr("Position age"),pos.hasCoordinates()?age(s.now,pos.timestamp):tr("No coordinates"));
+                rows.row(157,30,false,icons::Channel,tr("Last packet"),age(s.now,node->lastHeard));
                 rows.row(187,30,false,icons::Node,"ID",format("!%08x",selectedNode));
             } else {
-                rows.row(37,30,false,icons::Map,pos.hasCoordinates()?format("%.5f, %.5f",pos.latitude/1e7,pos.longitude/1e7):tr("Position unavailable"));
+                rows.row(37,30,false,icons::Map,pos.hasCoordinates()?format("%.5f, %.5f",pos.latitude/1e7,pos.longitude/1e7):tr("No coordinates"), self?"":tr("U update"));
                 rows.row(67,30,false,icons::Peak,tr("Altitude"),m.position?(us?format("%.0f ft",m.altitude*3.28084):format("%d m",m.altitude)):"--");
                 rows.row(97,30,false,icons::Power,tr("Voltage"),m.power?format("%.2f V",m.volts):"--");
                 rows.row(127,30,false,icons::Temperature,tr("Temperature"),m.temperature?(us?format("%.1f F",m.celsius*1.8+32):format("%.1f C",m.celsius)):"--");
@@ -135,7 +167,7 @@ bool renderPage()
                 rows.row(187,30,false,icons::Speed,tr("Pressure"),m.pressure?(us?format("%.2f inHg",m.hpa*.02952998):format("%.1f hPa",m.hpa)):"--");
             }
         }
-        rows.footer("Back","Map",self?"Up / Dn":"F Star","Close");
+        rows.footer("Back","Map",self?"Up / Dn":"U Options","Close");
     } else if (page == Page::Setup && setup)
         setup->draw(rows);
     else if (instrument())

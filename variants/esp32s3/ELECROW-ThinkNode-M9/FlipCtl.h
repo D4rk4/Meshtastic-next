@@ -6,13 +6,16 @@
 #include "slint/Behavior.h"
 #include "slint/Connection.h"
 #include "slint/GeoView.h"
+#include "slint/Invite.h"
 #include "slint/Language.h"
 #include "slint/MapTransfer.h"
 #include "slint/MqttProfile.h"
+#include "slint/Navigation.h"
 #include "slint/RadioProfile.h"
 #include "slint/RadioSettings.h"
 #include "slint/Raster.h"
 #include "slint/ScreenLock.h"
+#include "slint/Standalone.h"
 #include "slint/ToolActions.h"
 #include "slint/ToolData.h"
 #include "slint/ToolSignal.h"
@@ -41,6 +44,9 @@ enum class DeviceOp : uint8_t {
     Import,
     DeleteChat,
     Favorite,
+    Ignore,
+    Unignore,
+    RemoveNode,
     Backlight,
     Language,
     Theme,
@@ -61,7 +67,12 @@ enum class DeviceOp : uint8_t {
     RoutingProfile,
     RadioProfileMenu,
     SmartProfile,
-    FileServer
+    FileServer,
+    InviteChannel,
+    PowerPolicyMenu,
+    HistoryStatus,
+    SaveUiProfile,
+    LoadUiProfile
 };
 enum class Panel { Home, Chat, Map };
 enum class Action {
@@ -103,6 +114,23 @@ struct Status {
     bool localFix = false;
 };
 
+struct Waypoint {
+    uint32_t id = 0, expire = 0;
+    int32_t lat = 0, lon = 0;
+    bool located = false;
+    std::string name;
+    std::string description{};
+    uint32_t icon = 0, owner = 0, lockedTo = 0;
+    uint64_t revision = 0;
+    bool operator==(const Waypoint &) const = default;
+};
+
+enum class WaypointAction { Save, Channel, Direct, Delete };
+
+struct WaypointNotice {
+    uint32_t id = 0, sender = 0, at = 0;
+};
+
 class ShareQr;
 struct Mesh {
     virtual Status status() const = 0;
@@ -116,6 +144,12 @@ struct Mesh {
     virtual uint32_t chatAt(unsigned index) const = 0;
     virtual const ChatHistory *history(uint32_t id) const = 0;
     virtual const char *reply(unsigned index) const = 0;
+    virtual bool saveReply(unsigned, const std::string &) { return false; }
+    virtual size_t messageLimit(uint32_t) const { return Editor::limit; }
+    virtual const char *sendError() const { return "Send failed"; }
+    virtual uint32_t chatUnread(uint32_t) const { return 0; }
+    virtual void chatVisibility(uint32_t, bool) {}
+    virtual void chatSeen(uint32_t, const ChatHistory &) {}
     Editor editor;
     virtual bool send(uint32_t id, const std::string &text) = 0;
     virtual const char *mapTitle() const { return "> Garmin / OSM"; }
@@ -146,6 +180,26 @@ struct Mesh {
     virtual bool clearPacketLog() { return false; }
     virtual bool detectorPing() { return false; }
     virtual uint32_t requestPosition(uint32_t, uint8_t) { return 0; }
+    virtual uint32_t requestNode(uint32_t, RequestKind) { return 0; }
+    NodeRequest nodeRequest;
+    virtual unsigned ignoredCount() const { return 0; }
+    virtual NodeRecord ignoredAt(unsigned) const { return {}; }
+    virtual unsigned waypointCount() const { return 0; }
+    virtual Waypoint waypointAt(unsigned) const { return {}; }
+    WaypointNotice waypointNotice;
+    uint32_t lastWaypointId = 0;
+    virtual uint64_t waypointDestinationRevision(WaypointAction, uint32_t) const { return 0; }
+    virtual Waypoint waypointById(uint32_t id) const
+    {
+        const auto count = waypointCount();
+        for (unsigned i = 0; i < count; ++i) {
+            auto point = waypointAt(i);
+            if (point.id == id)
+                return point;
+        }
+        return {};
+    }
+    virtual const char *waypointAction(WaypointAction, const Waypoint &, uint32_t, uint32_t, uint64_t) { return "Unavailable"; }
     virtual unsigned routeHops() const { return 0; }
     virtual uint32_t routeHop(unsigned) const { return 0; }
     virtual bool routeReturning(unsigned) const { return false; }
@@ -167,9 +221,25 @@ struct Mesh {
     virtual Place homePosition() const { return {}; }
     virtual bool saveHome(Place) { return false; }
     virtual bool setFixed(Place) { return false; }
+    virtual Place fixedPosition() const { return {}; }
     virtual bool fixed() const { return false; }
     virtual bool imperial() const { return false; }
     virtual bool shareContact(ShareQr &) { return false; }
+    virtual invite::View inviteStatus() const { return {}; }
+    virtual uint64_t inviteRevision(unsigned) const { return 0; }
+    virtual bool inviteStart(unsigned, uint32_t, uint64_t) { return false; }
+    virtual bool inviteRespond(bool, uint64_t) { return false; }
+    virtual bool inviteFingerprints(uint32_t, std::string &, std::string &) const { return false; }
+    virtual bool inviteForget(uint32_t) { return false; }
+    virtual bool inviteVerified(uint32_t) const { return false; }
+    virtual bool inviteVerify(uint32_t, const std::string &, const std::string &) { return false; }
+    virtual RadioHealth radioHealth() const { return {}; }
+    virtual JournalHealth journalHealth() const { return JournalHealth::Saved; }
+    virtual bool cardReady() const { return false; }
+    virtual bool canRetryJournal() const { return true; }
+    virtual bool retryJournal() { return false; }
+    virtual PowerPolicy powerPolicy() const { return {}; }
+    virtual bool savePowerPolicy(const PowerPolicy &) { return false; }
     virtual bool shareChannel(unsigned, ShareQr &) { return false; }
     virtual bool generateChannelKey(unsigned) { return false; }
     struct RadioSample {

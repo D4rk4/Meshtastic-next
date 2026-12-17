@@ -56,6 +56,15 @@ void exerciseScreens(TestMesh &mesh, Step step, Save save, Idle idle, const char
     profileScreens(mesh, step, save);
     setupChaos(mesh, step);
     testActiveTools(mesh, step, save);
+    step(HOME_KEY);
+    step(REPLY_KEY);
+    step(Enter);
+    step(Right);
+    assert(lastScreen == Page::QuickEdit);
+    save("quick-reply-edit");
+    step(HOME_KEY);
+    navigationScenarios(mesh, step, save);
+    waypointScreens(mesh, step, save);
     mesh.pair = true;
     step();
     save("pairing");

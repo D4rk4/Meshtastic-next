@@ -35,6 +35,7 @@ class View
     bool centered = false;
     bool tracking = false;
     bool changed = true;
+    bool manualPan = false;
 
     double world() const { return double(256U << level); }
 
@@ -56,10 +57,12 @@ class View
         return redraw;
     }
     bool following() const { return tracking; }
+    bool panned() const { return manualPan; }
     void follow()
     {
         changed |= !tracking;
         tracking = true;
+        manualPan = false;
     }
     void fix(Point p)
     {
@@ -79,16 +82,19 @@ class View
         center = p;
         centered = changed = true;
         tracking = false;
+        manualPan = false;
     }
     void pan(int dx, int dy)
     {
         if (!dx && !dy)
             return;
+        const double x = center.x, y = center.y;
         tracking = false;
         centered = changed = true;
         center.x += dx / world();
         center.x -= std::floor(center.x);
         center.y = std::clamp(center.y + dy / world(), 0.0, 1.0);
+        manualPan |= std::remainder(center.x - x, 1.0) != 0 || center.y != y;
     }
     Pixel pixel(Point p) const
     {
