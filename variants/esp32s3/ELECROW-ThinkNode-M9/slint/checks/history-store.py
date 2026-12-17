@@ -13,6 +13,7 @@ end = source.index("} // namespace\n#endif", start) + len("} // namespace")
 body = source[start:end]
 prologue = r"""
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
