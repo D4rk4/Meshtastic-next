@@ -1,0 +1,64 @@
+// Pin language fallback, supported glyphs and separation of UI labels from user data.
+#include "../ListFrame.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+using namespace flipctl;
+static void verifyTable()
+{
+    static_assert(languages.size() == 22);
+    const char *expected[] = {"en", "az", "bg", "cs", "da", "de", "el", "es", "fr", "it", "hu", "nl", "no", "pl", "pt", "ru", "sl", "sr", "fi", "sv", "tr", "uk"};
+    for (unsigned i = 0; i < languages.size(); ++i) {
+        const auto lang = Language(i);
+        assert(std::strcmp(localeInfo(lang).code, expected[i]) == 0);
+        assert(languageFromWire(localeInfo(lang).wire) == lang);
+        const char *user = "Untouched node / Çığ / Щука";
+        assert(trStatic(lang, user) == user && trStatic(lang, nullptr) == nullptr);
+        for (size_t j = 0; j < std::size(translations); ++j) {
+            const auto &row = translations[j];
+            if (j)
+                assert(std::strcmp(translations[j - 1].english, row.english) < 0);
+            const auto *label = trStatic(lang, row.english);
+            assert(label && *label && label == (i ? row.localized[i - 1] : row.english));
+        }
+    }
+    assert(languageFromWire(30) == Language::English && languageFromWire(255) == Language::English);
+    assert(localeInfo(Language::Russian).wire == 11 && localeInfo(Language::German).wire == 2);
+    assert(std::strcmp(trStatic(Language::German, "Language"), "Sprache") == 0);
+    assert(std::strcmp(trStatic(Language::Serbian, "Language"), "Jezik") == 0);
+    assert(std::strcmp(trStatic(Language::Greek, "Language"), "Γλώσσα") == 0);
+}
+
+int main()
+{
+    assert(std::strcmp(trStatic(Language::Russian, "Nodes"), "Узлы") == 0);
+    assert(std::strcmp(trStatic(Language::Russian, "Settings"), "Настройки") == 0);
+    assert(std::strcmp(trStatic(Language::Russian, "Back"), "Назад") == 0);
+    const char *user = "Untranslated user message";
+    assert(trStatic(Language::English, user) == user && trStatic(Language::Russian, user) == user);
+    assert(!trStatic(Language::Russian, nullptr));
+    verifyTable();
+    slint::Frame frame{};
+    std::array<Icon, 6> icons{};
+    slint::ListFrame::Storage storage;
+    {
+        slint::ListFrame list(frame, icons, storage, Language::Russian);
+        list.title("Back", "user data");
+        list.row(37, 30, true, {}, "Back", "On", "Settings");
+        list.footer("Back", "Up", "Down", "Select");
+        list.text(0, 50, 100, "Nodes", 20);
+        list.text(0, 80, 100, "Узлы", 20);
+        list.text(0, 110, 100, "Ёлка", 12);
+        list.finish();
+        assert(std::strcmp(frame.heading, "> Back") == 0);
+        assert(std::strcmp(frame.titles[0], "Back") == 0);
+        assert(std::strcmp(frame.details[0], "On") == 0);
+        assert(std::strcmp(frame.subtitles[0], "Settings") == 0);
+        assert(std::strcmp(frame.buttons[0], "Назад") == 0);
+        assert(std::strcmp(frame.buttons[3], "Выбор") == 0);
+        assert(frame.blockCount == 3 && frame.blocks[0].font == 20 && frame.blocks[1].font == 14 && frame.blocks[2].font == 14);
+        assert(frame.blocks[1].height == 25 && std::strcmp(frame.blocks[1].label, "Узлы") == 0);
+    }
+    std::printf("%zu static translations; user content preserved\n", std::size(translations));
+}

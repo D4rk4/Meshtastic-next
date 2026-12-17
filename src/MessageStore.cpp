@@ -10,6 +10,10 @@
 #include "gps/RTC.h"
 #include "memory/MemAudit.h"
 #include <cstring> // memcpy
+#ifdef M9_SLINT
+#include "power/PowerHAL.h"
+#include <algorithm>
+#endif
 
 #ifndef MESSAGE_TEXT_POOL_SIZE
 #define MESSAGE_TEXT_POOL_SIZE (MAX_MESSAGES_SAVED * MAX_MESSAGE_SIZE)
@@ -23,6 +27,24 @@
 // Global message text pool and state
 static char *g_messagePool = nullptr;
 static size_t g_poolWritePos = 0;
+#ifdef M9_SLINT
+static constexpr size_t M9_TEXT_SLOTS = MAX_MESSAGES_SAVED + 1;
+static_assert(MESSAGE_TEXT_POOL_SIZE >= M9_TEXT_SLOTS * MAX_MESSAGE_SIZE, "M9 message pool needs one spare slot");
+static_assert(M9_TEXT_SLOTS * MAX_MESSAGE_SIZE <= UINT16_MAX, "M9 message offsets must fit uint16_t");
+static bool g_m9TextSlots[M9_TEXT_SLOTS]{};
+
+static void releaseM9TextSlot(const std::deque<StoredMessage> &messages, uint16_t offset)
+{
+    if (offset % MAX_MESSAGE_SIZE || offset >= M9_TEXT_SLOTS * MAX_MESSAGE_SIZE)
+        return;
+    for (const auto &message : messages)
+        if (message.textOffset == offset)
+            return;
+    g_m9TextSlots[offset / MAX_MESSAGE_SIZE] = false;
+    if (g_messagePool)
+        std::memset(g_messagePool + offset, 0, MAX_MESSAGE_SIZE);
+}
+#endif
 
 // Reset pool (called on boot or clear)
 static inline void resetMessagePool()
@@ -37,6 +59,9 @@ static inline void resetMessagePool()
         memaudit::set("msgstore", MESSAGE_TEXT_POOL_SIZE);
     }
     g_poolWritePos = 0;
+#ifdef M9_SLINT
+    std::fill(g_m9TextSlots, g_m9TextSlots + M9_TEXT_SLOTS, false);
+#endif
     memset(g_messagePool, 0, MESSAGE_TEXT_POOL_SIZE);
 }
 
@@ -45,12 +70,49 @@ static inline void resetMessagePool()
 static inline uint16_t storeTextInPool(const char *src, size_t len)
 {
     // Pool allocation can fail at boot; getTextFromPool() already maps offset 0 to "" in that case
-    if (!g_messagePool)
+    if (!g_messagePool) {
+#ifdef M9_SLINT
+        return UINT16_MAX;
+#else
         return 0;
+#endif
+    }
 
     if (len >= MAX_MESSAGE_SIZE)
         len = MAX_MESSAGE_SIZE - 1;
 
+#ifdef M9_SLINT
+    const size_t start = (g_poolWritePos / MAX_MESSAGE_SIZE) % M9_TEXT_SLOTS;
+    size_t chosen = M9_TEXT_SLOTS;
+    for (size_t i = 0; i < M9_TEXT_SLOTS; ++i) {
+        const auto candidate = (start + i) % M9_TEXT_SLOTS;
+        if (!g_m9TextSlots[candidate]) {
+            chosen = candidate;
+            break;
+        }
+    }
+    if (chosen == M9_TEXT_SLOTS) {
+        for (size_t i = 0; i < M9_TEXT_SLOTS; ++i) {
+            const auto candidate = (start + i) % M9_TEXT_SLOTS;
+            const auto offset = candidate * MAX_MESSAGE_SIZE;
+            bool live = false;
+            for (const auto &message : messageStore.getLiveMessages())
+                live |= message.textOffset == offset;
+            if (!live) {
+                chosen = candidate;
+                break;
+            }
+        }
+    }
+    if (chosen == M9_TEXT_SLOTS)
+        return UINT16_MAX;
+    const uint16_t offset = chosen * MAX_MESSAGE_SIZE;
+    g_m9TextSlots[chosen] = true;
+    g_poolWritePos = ((chosen + 1) % M9_TEXT_SLOTS) * MAX_MESSAGE_SIZE;
+    std::memmove(&g_messagePool[offset], src, len);
+    g_messagePool[offset + len] = '\0';
+    return offset;
+#else
     // Wrap pool if out of space
     if (g_poolWritePos + len + 1 >= MESSAGE_TEXT_POOL_SIZE) {
         g_poolWritePos = 0;
@@ -61,6 +123,7 @@ static inline uint16_t storeTextInPool(const char *src, size_t len)
     g_messagePool[g_poolWritePos + len] = '\0';
     g_poolWritePos += (len + 1);
     return offset;
+#endif
 }
 
 // Retrieve a const pointer to message text by offset
@@ -98,16 +161,32 @@ static inline void assignTimestamp(StoredMessage &sm)
 // Generic push with cap (used by live + persisted queues)
 template <typename T> static inline void pushWithLimit(std::deque<T> &queue, const T &msg)
 {
-    if (queue.size() >= MAX_MESSAGES_SAVED)
+    if (queue.size() >= MAX_MESSAGES_SAVED) {
+#ifdef M9_SLINT
+        const auto offset = queue.front().textOffset;
+#endif
         queue.pop_front();
-    queue.push_back(msg);
+        queue.push_back(msg);
+#ifdef M9_SLINT
+        releaseM9TextSlot(queue, offset);
+#endif
+    } else
+        queue.push_back(msg);
 }
 
 template <typename T> static inline void pushWithLimit(std::deque<T> &queue, T &&msg)
 {
-    if (queue.size() >= MAX_MESSAGES_SAVED)
+    if (queue.size() >= MAX_MESSAGES_SAVED) {
+#ifdef M9_SLINT
+        const auto offset = queue.front().textOffset;
+#endif
         queue.pop_front();
-    queue.emplace_back(std::move(msg));
+        queue.emplace_back(std::move(msg));
+#ifdef M9_SLINT
+        releaseM9TextSlot(queue, offset);
+#endif
+    } else
+        queue.emplace_back(std::move(msg));
 }
 
 MessageStore::MessageStore(const std::string &label)
@@ -119,11 +198,25 @@ MessageStore::MessageStore(const std::string &label)
 // Live message handling (RAM only)
 void MessageStore::addLiveMessage(StoredMessage &&msg)
 {
+#ifdef M9_SLINT
+    if (msg.textOffset == UINT16_MAX)
+        return;
+    if (!(msg.textOffset % MAX_MESSAGE_SIZE) && msg.textOffset < M9_TEXT_SLOTS * MAX_MESSAGE_SIZE)
+        g_m9TextSlots[msg.textOffset / MAX_MESSAGE_SIZE] = true;
+#endif
     pushWithLimit(liveMessages, std::move(msg));
+    changed();
 }
 void MessageStore::addLiveMessage(const StoredMessage &msg)
 {
+#ifdef M9_SLINT
+    if (msg.textOffset == UINT16_MAX)
+        return;
+    if (!(msg.textOffset % MAX_MESSAGE_SIZE) && msg.textOffset < M9_TEXT_SLOTS * MAX_MESSAGE_SIZE)
+        g_m9TextSlots[msg.textOffset / MAX_MESSAGE_SIZE] = true;
+#endif
     pushWithLimit(liveMessages, msg);
+    changed();
 }
 
 #if ENABLE_MESSAGE_PERSISTENCE
@@ -210,14 +303,34 @@ void MessageStore::applyM9Ack(uint32_t id, uint32_t from, bool failed)
 {
     for (auto &msg : liveMessages) {
         if (id && msg.packetId == id && msg.sender == nodeDB->getNodeNum() && msg.ackStatus != AckStatus::ACKED) {
-            msg.ackStatus = failed ? AckStatus::NACKED :
-                (msg.dest == from || msg.dest == NODENUM_BROADCAST) ? AckStatus::ACKED : AckStatus::RELAYED;
+            changed();
+            msg.ackStatus = failed                                                ? AckStatus::NACKED
+                            : (msg.dest == from || msg.dest == NODENUM_BROADCAST) ? AckStatus::ACKED
+                                                                                  : AckStatus::RELAYED;
 #if ENABLE_MESSAGE_PERSISTENCE
             markMessageStoreUnsaved();
 #endif
             return;
         }
     }
+}
+
+bool MessageStore::containsM9Message(const M9ImportedMessage &candidate) const
+{
+    if (!g_messagePool)
+        return false;
+    for (const auto &message : liveMessages) {
+        const bool broadcast =
+            (message.dest == 0 || message.dest == UINT32_MAX) && (candidate.dest == 0 || candidate.dest == UINT32_MAX);
+        if (message.timestamp == candidate.timestamp && message.sender == candidate.sender &&
+            (message.dest == candidate.dest || broadcast) && message.channelIndex == candidate.channel &&
+            message.textLength == candidate.text.size() && message.textOffset < MESSAGE_TEXT_POOL_SIZE &&
+            candidate.text.size() < MESSAGE_TEXT_POOL_SIZE - message.textOffset &&
+            !std::memcmp(g_messagePool + message.textOffset, candidate.text.data(), candidate.text.size()) &&
+            g_messagePool[message.textOffset + candidate.text.size()] == '\0')
+            return true;
+    }
+    return false;
 }
 #endif
 
@@ -244,6 +357,10 @@ const StoredMessage *MessageStore::tryAddFromPacket(const meshtastic_MeshPacket 
         avail = MAX_MESSAGE_SIZE - 1;
     size_t len = strnlen(payload, avail);
     sm.textOffset = storeTextInPool(payload, len);
+#ifdef M9_SLINT
+    if (sm.textOffset == UINT16_MAX)
+        return nullptr;
+#endif
     sm.textLength = len;
 
     // Determine sender
@@ -328,9 +445,149 @@ static inline bool readMessageRecord(File &f, StoredMessage &m)
     // 💡 Re-store text into pool and update offset
     m.textLength = strnlen(rec.text, MAX_MESSAGE_SIZE - 1);
     m.textOffset = storeTextInPool(rec.text, m.textLength);
+#ifdef M9_SLINT
+    if (m.textOffset == UINT16_MAX)
+        return false;
+#endif
 
     return true;
 }
+
+#ifdef M9_SLINT
+bool MessageStore::importM9Messages(const std::vector<M9ImportedMessage> &messages)
+{
+#ifdef FSCom
+    if (!g_messagePool || !nodeDB || messages.size() > MAX_MESSAGES_SAVED)
+        return false;
+    const auto own = nodeDB->getNodeNum();
+    std::vector<const M9ImportedMessage *> selected;
+    const size_t free = MAX_MESSAGES_SAVED - std::min<size_t>(liveMessages.size(), MAX_MESSAGES_SAVED);
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        const auto &entry = *it;
+        const bool direct = entry.dest != 0 && entry.dest != UINT32_MAX;
+        if (!entry.sender || entry.sender == UINT32_MAX || entry.channel >= 8 || entry.status > 7 || entry.status == 6 ||
+            entry.text.empty() || entry.text.size() >= MAX_MESSAGE_SIZE || entry.text.find('\0') != std::string::npos ||
+            (direct && entry.sender != own && entry.dest != own))
+            return false;
+        if (containsM9Message(entry))
+            continue;
+        StoredMessage probe;
+        probe.sender = entry.sender;
+        probe.dest = entry.dest;
+        probe.channelIndex = entry.channel;
+        probe.type = direct ? MessageType::DM_TO_US : MessageType::BROADCAST;
+        if (!isMessageVisible(probe))
+            continue;
+        bool duplicate = false;
+        for (const auto *other : selected)
+            duplicate |= entry.timestamp == other->timestamp && entry.sender == other->sender && entry.dest == other->dest &&
+                         entry.channel == other->channel && entry.text == other->text;
+        if (duplicate)
+            continue;
+        if (selected.size() == free) {
+            if (!free)
+                return false;
+            break;
+        }
+        selected.push_back(&entry);
+    }
+    if (selected.empty())
+        return true;
+    if (!powerHAL_isPowerLevelSafe())
+        return false;
+    std::reverse(selected.begin(), selected.end());
+
+    struct Staged {
+        StoredMessage message;
+        std::string text;
+    };
+    std::vector<Staged> staged;
+    staged.reserve(selected.size() + liveMessages.size());
+    for (const auto *entry : selected) {
+        StoredMessage message;
+        message.timestamp = entry->timestamp;
+        message.sender = entry->sender;
+        message.dest = entry->dest;
+        message.channelIndex = entry->channel;
+        message.type = entry->dest == 0 || entry->dest == UINT32_MAX ? MessageType::BROADCAST : MessageType::DM_TO_US;
+        message.isBootRelative = false;
+        if (entry->sender == own) {
+            message.ackStatus = entry->status == 2   ? AckStatus::RELAYED
+                                : entry->status == 3 ? AckStatus::TIMEOUT
+                                : entry->status == 4 ? AckStatus::ACKED
+                                : entry->status == 5 ? AckStatus::NACKED
+                                                     : AckStatus::NONE;
+        } else {
+            message.ackStatus = AckStatus::ACKED;
+        }
+        staged.push_back({message, entry->text});
+    }
+    for (const auto &message : liveMessages) {
+        if (message.textOffset >= MESSAGE_TEXT_POOL_SIZE)
+            return false;
+        const size_t available = MESSAGE_TEXT_POOL_SIZE - message.textOffset;
+        const auto *text = g_messagePool + message.textOffset;
+        const size_t length = strnlen(text, std::min<size_t>(available, MAX_MESSAGE_SIZE));
+        if (length != message.textLength || length >= MAX_MESSAGE_SIZE)
+            return false;
+        staged.push_back({message, std::string(text, length)});
+    }
+
+    std::deque<StoredMessage> replacement;
+    if (staged.size() > UINT8_MAX)
+        return false;
+    size_t position = 0;
+    for (auto &entry : staged) {
+        if (position > UINT16_MAX || position + MAX_MESSAGE_SIZE > MESSAGE_TEXT_POOL_SIZE)
+            return false;
+        entry.message.textOffset = uint16_t(position);
+        entry.message.textLength = uint16_t(entry.text.size());
+        position += MAX_MESSAGE_SIZE;
+        replacement.push_back(entry.message);
+    }
+
+    SafeFile file(filename.c_str(), true);
+    bool written = true;
+    {
+        concurrency::LockGuard guard(spiLock);
+        const uint8_t count = staged.size();
+        written = file.write(&count, 1) == 1;
+        for (const auto &entry : staged) {
+            StoredMessageRecord record{};
+            record.timestamp = entry.message.timestamp;
+            record.sender = entry.message.sender;
+            record.channelIndex = entry.message.channelIndex;
+            record.dest = entry.message.dest;
+            record.isBootRelative = entry.message.isBootRelative;
+            record.ackStatus = uint8_t(entry.message.ackStatus);
+            record.type = uint8_t(entry.message.type);
+            record.xeddsaSigned = entry.message.xeddsaSigned;
+            record.textLength = entry.message.textLength;
+            std::memcpy(record.text, entry.text.data(), entry.text.size());
+            written &= file.write(reinterpret_cast<const uint8_t *>(&record), sizeof(record)) == sizeof(record);
+        }
+    }
+    if (!written || !file.close())
+        return false;
+    std::memset(g_messagePool, 0, MESSAGE_TEXT_POOL_SIZE);
+    std::fill(g_m9TextSlots, g_m9TextSlots + M9_TEXT_SLOTS, false);
+    for (const auto &entry : staged) {
+        std::memcpy(g_messagePool + entry.message.textOffset, entry.text.data(), entry.text.size());
+        g_messagePool[entry.message.textOffset + entry.text.size()] = '\0';
+        g_m9TextSlots[entry.message.textOffset / MAX_MESSAGE_SIZE] = true;
+    }
+    g_poolWritePos = position;
+    liveMessages.swap(replacement);
+    changed();
+    g_messageStoreHasUnsavedChanges = false;
+    g_lastAutoSaveMs = Time::getMillis();
+    return true;
+#else
+    (void)messages;
+    return false;
+#endif
+}
+#endif
 
 void MessageStore::saveToFlash()
 {
@@ -364,6 +621,7 @@ void MessageStore::saveToFlash()
 void MessageStore::loadFromFlash()
 {
     std::deque<StoredMessage>().swap(liveMessages);
+    changed();
     resetMessagePool(); // reset pool when loading
 
 #ifdef FSCom
@@ -404,12 +662,19 @@ void MessageStore::loadFromFlash()
 // If persistence is disabled, these functions become no-ops
 void MessageStore::saveToFlash() {}
 void MessageStore::loadFromFlash() {}
+#ifdef M9_SLINT
+bool MessageStore::importM9Messages(const std::vector<M9ImportedMessage> &)
+{
+    return false;
+}
+#endif
 #endif
 
 // Clear all messages (RAM + persisted queue)
 void MessageStore::clearAllMessages()
 {
     std::deque<StoredMessage>().swap(liveMessages);
+    changed();
     resetMessagePool();
 
 #ifdef FSCom
@@ -437,23 +702,62 @@ template <typename Predicate> static bool eraseFirstMatch(std::deque<StoredMessa
 {
     for (auto it = deque.begin(); it != deque.end(); ++it) {
         if (pred(*it)) {
+#ifdef M9_SLINT
+            const auto offset = it->textOffset;
+#endif
             deque.erase(it);
+#ifdef M9_SLINT
+            releaseM9TextSlot(deque, offset);
+#endif
             return true;
         }
     }
     return false;
 }
 
+#ifdef M9_SLINT
+template <typename Predicate> static size_t eraseAllM9(std::deque<StoredMessage> &messages, Predicate pred)
+{
+    size_t count = 0;
+    for (auto it = messages.begin(); it != messages.end();) {
+        if (pred(*it)) {
+            const auto offset = it->textOffset;
+            it = messages.erase(it);
+            releaseM9TextSlot(messages, offset);
+            ++count;
+        } else {
+            ++it;
+        }
+    }
+    return count;
+}
+#endif
+
 bool MessageStore::pruneHiddenMessages()
 {
-    return std::erase_if(liveMessages, [&](const StoredMessage &m) { return !isMessageVisible(m); }) > 0;
+    const auto hidden = [&](const StoredMessage &m) { return !isMessageVisible(m); };
+#ifdef M9_SLINT
+    if (!eraseAllM9(liveMessages, hidden))
+#else
+    if (!std::erase_if(liveMessages, hidden))
+#endif
+        return false;
+    changed();
+    return true;
 }
 
 // Delete oldest message (RAM + persisted queue)
 void MessageStore::deleteOldestMessage()
 {
     if (!liveMessages.empty()) {
+#ifdef M9_SLINT
+        const auto offset = liveMessages.front().textOffset;
+#endif
         liveMessages.pop_front();
+#ifdef M9_SLINT
+        releaseM9TextSlot(liveMessages, offset);
+#endif
+        changed();
     }
     saveToFlash();
 }
@@ -463,13 +767,19 @@ void MessageStore::deleteOldestMessageInChannel(uint8_t channel)
 {
     auto pred = [channel](const StoredMessage &m) { return m.type == MessageType::BROADCAST && m.channelIndex == channel; };
     eraseFirstMatch(liveMessages, pred);
+    changed();
     saveToFlash();
 }
 
 void MessageStore::deleteAllMessagesInChannel(uint8_t channel)
 {
     auto pred = [channel](const StoredMessage &m) { return m.type == MessageType::BROADCAST && m.channelIndex == channel; };
+#ifdef M9_SLINT
+    eraseAllM9(liveMessages, pred);
+#else
     std::erase_if(liveMessages, pred);
+#endif
+    changed();
     saveToFlash();
 }
 
@@ -482,7 +792,12 @@ void MessageStore::deleteAllMessagesWithPeer(uint32_t peer)
         uint32_t other = (m.sender == local) ? m.dest : m.sender;
         return other == peer;
     };
+#ifdef M9_SLINT
+    eraseAllM9(liveMessages, pred);
+#else
     std::erase_if(liveMessages, pred);
+#endif
+    changed();
     saveToFlash();
 }
 
@@ -496,7 +811,12 @@ void MessageStore::deleteAllMessagesFromNode(uint32_t nodeNum)
             return false;
         return m.sender == local ? m.dest == nodeNum : m.sender == nodeNum;
     };
+#ifdef M9_SLINT
+    eraseAllM9(liveMessages, pred);
+#else
     std::erase_if(liveMessages, pred);
+#endif
+    changed();
     saveToFlash();
 }
 
@@ -510,6 +830,7 @@ void MessageStore::deleteOldestMessageWithPeer(uint32_t peer)
         return other == peer;
     };
     eraseFirstMatch(liveMessages, pred);
+    changed();
     saveToFlash();
 }
 
@@ -561,6 +882,7 @@ void MessageStore::upgradeBootRelativeTimestamps()
                 uint32_t bootOffset = nowSecs - bootNow;
                 m.timestamp += bootOffset;
                 m.isBootRelative = false;
+                changed();
             }
         }
     };

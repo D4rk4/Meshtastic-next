@@ -1,0 +1,48 @@
+#include "../Raster.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace flipctl;
+
+int main()
+{
+    Raster r{};
+    MapPixels a{}, b{};
+    r.map = &b;
+    unsigned bytes = 0, calls = 0;
+    auto collect = [&](unsigned x, unsigned y, unsigned w, unsigned h) {
+        assert(x + w <= 320 && y + h <= 240 && w && h && h <= 8 && !(w % 8));
+        bytes += 2 * w * h;
+        ++calls;
+    };
+    r.begin();
+    r.compareMap(a);
+    r.strips(collect);
+    assert(!calls);
+    b.put(0, 0, MapPixels::Water);
+    b.put(319, 0, MapPixels::Lake);
+    b.put(319, 180, MapPixels::Park);
+    r.compareMap(a);
+    r.strips(collect);
+    assert(calls == 3 && bytes == 48);
+    r.begin();
+    r.compareMap(a);
+    r.strips([](auto...) { assert(false); });
+    r.damage(-4, 0, 9, 2);
+    r.damage(318, -8, 327, 1);
+    bytes = calls = 0;
+    r.strips(collect);
+    assert(calls == 2 && bytes == 96);
+    r.begin(true);
+    bytes = calls = 0;
+    r.strips(collect);
+    assert(bytes == 320 * 240 * 2 && calls == 30);
+    uint16_t row[320];
+    for (unsigned x = 0; x < 320; ++x)
+        b.put(x, 0, x % 16);
+    for (unsigned start = 0; start < 320; ++start) {
+        r.expand(36, row, start, 320-start);
+        for (unsigned x = start; x < 320; ++x)
+            assert(row[x-start] == b.pixel(x, 0));
+    }
+}

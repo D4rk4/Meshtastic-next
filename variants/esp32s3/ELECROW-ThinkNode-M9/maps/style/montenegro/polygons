@@ -1,2 +1,13 @@
 feature=water_major [0x3c resolution 16]
+feature=water_narrow [0x3c resolution 24]
+feature=grass_overview [0x1c resolution 20-22]
+feature=grass_detail [0x1c resolution 24]
+feature=scrub_overview [0x4f resolution 18-22]
+feature=scrub_detail [0x4f resolution 24]
+feature=farm_overview [0x4e resolution 20-22]
+feature=farm_detail [0x4e resolution 24]
+feature=forest_overview [0x50 resolution 18-22]
+feature=forest_detail [0x50 resolution 24]
+feature=park_overview [0x17 resolution 20-22]
+feature=park_detail [0x17 resolution 24]
 include "../polygons";

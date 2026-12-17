@@ -1,9 +1,9 @@
 #![cfg_attr(target_os = "none", no_std)]
 
 extern crate alloc;
-use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc};
 use core::{ffi::{c_char, CStr}, time::Duration};
-use slint::{ComponentHandle, PhysicalSize, SharedString, VecModel};
+use slint::{ComponentHandle, Model, PhysicalSize, SharedString, VecModel};
 use slint::platform::{self, Platform, PlatformError, WindowAdapter};
 use slint::platform::software_renderer::{LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 
@@ -51,6 +51,12 @@ impl Platform for Panel {
 pub struct Display {
     window: Rc<MinimalSoftwareWindow>,
     ui: M9Window,
+    items: Rc<VecModel<MenuEntry>>,
+    buttons: Rc<VecModel<SharedString>>,
+    signal: Rc<VecModel<i32>>,
+    blocks: Rc<VecModel<WorkBlock>>,
+    target: *mut core::ffi::c_void,
+    writer: usize,
 }
 
 #[repr(C)]
@@ -106,26 +112,37 @@ pub struct Frame {
     block_count: u32,
     blocks: *const Block,
     notice: *const c_char,
+    history_caption: *const c_char,
+    empty_caption: *const c_char,
+    language: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Marker>() == 12);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Frame>() == 708);
+const _: () = assert!(core::mem::size_of::<Frame>() == 720);
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Frame>() == 840);
+const _: () = assert!(core::mem::size_of::<Frame>() == 864);
 
 // Owned by the display task for the lifetime of the firmware.
 #[no_mangle]
 pub extern "C" fn m9_create() -> *mut Display {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
     if platform::set_platform(Box::new(Panel(window.clone()))).is_err() {
         return core::ptr::null_mut();
     }
     let Ok(ui) = M9Window::new() else { return core::ptr::null_mut() };
+    let items = Rc::new(VecModel::default());
+    let buttons = Rc::new(VecModel::default());
+    let signal = Rc::new(VecModel::default());
+    let blocks = Rc::new(VecModel::default());
+    ui.set_items(items.clone().into());
+    ui.set_buttons(buttons.clone().into());
+    ui.set_signal(signal.clone().into());
+    ui.set_blocks(blocks.clone().into());
     window.set_size(PhysicalSize::new(320, 240));
     if ui.show().is_err() { return core::ptr::null_mut(); }
-    Box::into_raw(Box::new(Display { window, ui }))
+    Box::into_raw(Box::new(Display { window, ui, items, buttons, signal, blocks, target: core::ptr::null_mut(), writer: 0 }))
 }
 
 type Writer = unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, *const Rgb565Pixel, u32);
@@ -145,6 +162,151 @@ impl LineBufferProvider for Scanlines {
     }
 }
 
+unsafe fn text<'a>(p: *const c_char) -> &'a str {
+    if p.is_null() { "" } else { CStr::from_ptr(p).to_str().unwrap_or("?") }
+}
+
+fn assign<T: PartialEq>(current: &mut T, value: T) -> bool {
+    if *current == value { return false; }
+    *current = value;
+    true
+}
+
+fn assign_text(current: &mut SharedString, value: &str) -> bool {
+    if current.as_str() == value { return false; }
+    *current = value.into();
+    true
+}
+
+fn update_row<T: Clone + Default + 'static>(model: &VecModel<T>, index: usize, edit: impl FnOnce(&mut T) -> bool) -> bool {
+    if let Some(mut row) = model.row_data(index) {
+        if !edit(&mut row) { return false; }
+        model.set_row_data(index, row);
+    } else {
+        let mut row = T::default();
+        edit(&mut row);
+        model.push(row);
+    }
+    true
+}
+
+fn truncate<T: Clone + 'static>(model: &VecModel<T>, len: usize) -> bool {
+    let mut changed = false;
+    while model.row_count() > len {
+        model.remove(model.row_count() - 1);
+        changed = true;
+    }
+    changed
+}
+
+fn signal_height(rssi: i32, empty_zero: bool) -> i32 {
+    if empty_zero && rssi == 0 { 0 } else { ((rssi + 135) / 5).clamp(2, 18) }
+}
+
+unsafe fn update_models(display: &Display, f: &Frame) -> bool {
+    let mut changed = false;
+    let node_list = f.mode == 3 && matches!(f.grid_x, 1 | 2);
+    let samples = (f.samples as usize).min(f.signal.len());
+    for (i, &button) in f.buttons.iter().enumerate() {
+        changed |= update_row(&display.buttons, i, |row| assign_text(row, text(button)));
+    }
+    let mut count = 0;
+    for (i, &title) in f.titles.iter().enumerate() {
+        if title.is_null() { break; }
+        let title = text(title);
+        changed |= update_row(&display.items, i, |row| {
+            let mut dirty = assign_text(&mut row.title, title);
+            dirty |= assign_text(&mut row.detail, text(f.details[i]));
+            dirty |= assign_text(&mut row.subtitle, text(f.subtitles[i]));
+            dirty |= assign(&mut row.sent, f.sent_mask & (1 << i) != 0);
+            dirty |= assign(&mut row.ascii_title, title.is_ascii());
+            dirty |= assign(&mut row.strength, if node_list && i < samples { signal_height(f.signal[i], true) } else { 0 });
+            dirty
+        });
+        count += 1;
+    }
+    changed |= truncate(&display.items, count);
+    for (i, &rssi) in f.signal.iter().take(samples).enumerate() {
+        changed |= update_row(&display.signal, i, |row| assign(row, signal_height(rssi, node_list)));
+    }
+    changed |= truncate(&display.signal, samples);
+    changed | update_blocks(display, f)
+}
+
+unsafe fn update_blocks(display: &Display, f: &Frame) -> bool {
+    let mut changed = false;
+    let blocks = if f.block_count == 0 { &[][..] } else { core::slice::from_raw_parts(f.blocks, f.block_count as usize) };
+    for (i, b) in blocks.iter().enumerate() {
+        changed |= update_row(&display.blocks, i, |row| {
+            let mut dirty = assign(&mut row.px, b.x);
+            dirty |= assign(&mut row.py, b.y);
+            dirty |= assign(&mut row.w, b.width);
+            dirty |= assign(&mut row.h, b.height);
+            dirty |= assign(&mut row.ink, slint::Color::from_argb_encoded(0xff000000 | b.color));
+            dirty |= assign(&mut row.radius, b.radius);
+            dirty |= assign(&mut row.border, b.border);
+            dirty |= assign(&mut row.align, b.align);
+            dirty |= assign(&mut row.face, b.font);
+            dirty |= assign(&mut row.multiline, b.wrap != 0);
+            dirty |= assign_text(&mut row.label, text(b.label));
+            dirty
+        });
+    }
+    changed | truncate(&display.blocks, blocks.len())
+}
+
+unsafe fn update_properties(ui: &M9Window, f: &Frame) -> bool {
+    let mut changed = false;
+    macro_rules! prop {
+        ($get:ident, $set:ident, $value:expr) => {{
+            let value = $value;
+            if ui.$get() != value { ui.$set(value); changed = true; }
+        }};
+    }
+    macro_rules! string_prop {
+        ($get:ident, $set:ident, $value:expr) => {{
+            let value = text($value);
+            if ui.$get().as_str() != value { ui.$set(value.into()); changed = true; }
+        }};
+    }
+    string_prop!(get_region, set_region, f.region);
+    string_prop!(get_indicator, set_indicator, f.indicator);
+    string_prop!(get_clock, set_clock, f.clock);
+    string_prop!(get_messages, set_messages, f.messages);
+    string_prop!(get_battery, set_battery, f.battery);
+    string_prop!(get_notice, set_notice, f.notice);
+    string_prop!(get_heading, set_heading, f.heading);
+    string_prop!(get_extra, set_extra, f.extra);
+    string_prop!(get_name, set_name, f.name);
+    string_prop!(get_radio, set_radio, f.radio);
+    prop!(get_battery_level, set_battery_level, f.battery_level);
+    prop!(get_charging, set_charging, f.charging != 0);
+    prop!(get_international, set_international, f.language != 0);
+    string_prop!(get_history_caption, set_history_caption, f.history_caption);
+    string_prop!(get_empty_caption, set_empty_caption, f.empty_caption);
+    prop!(get_mode, set_mode, f.mode);
+    prop!(get_row_top, set_row_top, f.row_top);
+    prop!(get_row_height, set_row_height, f.row_height);
+    prop!(get_selected, set_selected, f.selected);
+    prop!(get_grid_x, set_grid_x, f.grid_x);
+    prop!(get_grid_y, set_grid_y, f.grid_y);
+    changed
+}
+
+fn force_full_redraw(display: &Display, f: &Frame, target: *mut core::ffi::c_void, write: Writer) -> bool {
+    // On icon-bearing pages, count signals that the external icon base must be repainted.
+    display.ui.get_mode() != f.mode || display.target != target || display.writer != write as usize ||
+        (matches!(f.mode, 0 | 3 | 4) && f.count != 0)
+}
+
+fn paint(display: &Display, f: &Frame, target: *mut core::ffi::c_void, write: Writer, force: bool) {
+    display.window.draw_if_needed(|renderer| {
+        if force { renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer); }
+        renderer.render_by_line(Scanlines { target, write, external_map: f.mode == 1 });
+        if force { renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer); }
+    });
+}
+
 /// # Safety
 /// Caller owns one non-reentrant display task. Frame strings are NUL-terminated
 /// and the blocks array, target and synchronous writer live through this call.
@@ -153,73 +315,329 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, t
     if display.is_null() || frame.is_null() || target.is_null() { return false; }
     let display = &mut *display;
     let f = &*frame;
+    if f.block_count > 0 && f.blocks.is_null() { return false; }
     let ui = &display.ui;
-    let text = |p: *const c_char| -> SharedString {
-        if p.is_null() { return SharedString::default(); }
-        CStr::from_ptr(p).to_str().unwrap_or("?").into()
-    };
+    let force = force_full_redraw(display, f, target, write);
     platform::update_timers_and_animations();
-    ui.set_region(text(f.region));
-    ui.set_indicator(text(f.indicator));
-    ui.set_clock(text(f.clock));
-    ui.set_messages(text(f.messages));
-    ui.set_battery(text(f.battery));
-    ui.set_battery_level(f.battery_level);
-    ui.set_charging(f.charging != 0);
-    ui.set_notice(text(f.notice));
-    ui.set_mode(f.mode);
-    ui.set_row_top(f.row_top);
-    ui.set_row_height(f.row_height);
-    let mut blocks = Vec::new();
-    if f.block_count > 0 {
-        if f.blocks.is_null() { return false; }
-        for b in core::slice::from_raw_parts(f.blocks, f.block_count as usize) {
-            blocks.push(WorkBlock {
-                px: b.x, py: b.y, w: b.width, h: b.height,
-                ink: slint::Color::from_argb_encoded(0xff000000 | b.color),
-                radius: b.radius, border: b.border, align: b.align,
-                face: b.font, multiline: b.wrap != 0, label: text(b.label),
-            });
-        }
+    let changed = update_models(display, f) | update_properties(ui, f);
+    if changed || force {
+        display.window.request_redraw();
     }
-    ui.set_blocks(Rc::new(VecModel::from(blocks)).into());
-    ui.set_selected(f.selected);
-    ui.set_heading(text(f.heading));
-    ui.set_extra(text(f.extra));
-    ui.set_name(text(f.name));
-    ui.set_radio(text(f.radio));
-    ui.set_grid_x(f.grid_x);
-    ui.set_grid_y(f.grid_y);
-    ui.set_buttons(Rc::new(VecModel::from(f.buttons.map(text).to_vec())).into());
-    let mut rows = Vec::new();
-    for (i, title) in f.titles.iter().enumerate() {
-        if title.is_null() { break; }
-        let title = text(*title);
-        rows.push(MenuEntry {
-            // The active and bold faces omit Cyrillic. Retain Busy9px for those rows.
-            ascii_title: title.is_ascii(),
-            title,
-            detail: text(f.details[i]),
-            subtitle: text(f.subtitles[i]),
-            sent: f.sent_mask & (1 << i) != 0,
-        });
-    }
-    let bars: Vec<i32> = f.signal.iter().take(f.samples as usize)
-        .map(|&rssi| ((rssi + 135) / 5).clamp(2, 18)).collect();
-    ui.set_signal(Rc::new(VecModel::from(bars)).into());
-    ui.set_items(Rc::new(VecModel::from(rows)).into());
-    display.window.request_redraw();
-    display.window.draw_if_needed(|renderer| {
-        renderer.render_by_line(Scanlines { target, write, external_map: f.mode == 1 });
-    })
+    display.target = target;
+    display.writer = write as usize;
+    paint(display, f, target, write, force);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn copy_line(target: *mut core::ffi::c_void, y: u32, x: u32, src: *const Rgb565Pixel, len: u32) {
         assert!(y < 240 && x + len <= 320);
+        WRITES.fetch_add(1, Ordering::Relaxed);
         core::ptr::copy_nonoverlapping(src, target.cast::<Rgb565Pixel>().add((320*y+x) as usize), len as usize);
+    }
+
+    fn icon(pixels: &mut [Rgb565Pixel], y: usize, shape: usize) {
+        for dy in 0..12 {
+            for dx in 0..12 {
+                if (dx + shape * dy) % 3 == 0 {
+                    pixels[(y + dy) * 320 + 11 + dx] = Rgb565Pixel(0x1234);
+                }
+            }
+        }
+    }
+
+    unsafe fn compare_full(display: *mut Display, frame: &mut Frame, pixels: &mut [Rgb565Pixel], image: Option<(usize, usize)>) {
+        let expected = pixels.to_vec();
+        frame.count = 1;
+        assert!(m9_render(display, frame, pixels.as_mut_ptr().cast(), copy_line));
+        if let Some((y, shape)) = image { icon(pixels, y, shape); }
+        frame.count = 0;
+        assert_eq!(pixels, expected);
+    }
+
+    struct Random(u64);
+    impl Random {
+        fn next(&mut self, bound: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % u64::from(bound)) as u32
+        }
+    }
+
+    fn phrase(random: &mut Random) -> *const c_char {
+        let words = [c"", c"Back", c"Nodes", c"Ready", c"12:34", c"Sending...", c"Встречаемся у моста",
+                     c"Север", c"Южный", c"Long text that wraps across the available space", c"99 / 220"];
+        words[random.next(words.len() as u32) as usize].as_ptr()
+    }
+
+    fn rows(frame: &mut Frame, count: usize, random: &mut Random) {
+        frame.titles.fill(core::ptr::null());
+        frame.details.fill(core::ptr::null());
+        frame.subtitles.fill(core::ptr::null());
+        for i in 0..count {
+            frame.titles[i] = phrase(random);
+            frame.details[i] = phrase(random);
+            frame.subtitles[i] = phrase(random);
+        }
+    }
+
+    fn frame_for(mode: i32, blocks: &[Block; 6], random: &mut Random) -> Frame {
+        let mut frame: Frame = unsafe { core::mem::zeroed() };
+        frame.mode = mode;
+        frame.heading = phrase(random);
+        frame.extra = phrase(random);
+        frame.name = phrase(random);
+        frame.radio = phrase(random);
+        frame.region = c"EU_868".as_ptr();
+        frame.indicator = c"RX".as_ptr();
+        frame.clock = c"12:34".as_ptr();
+        frame.messages = c"MSG 3".as_ptr();
+        frame.battery = c"78%".as_ptr();
+        frame.battery_level = 78;
+        frame.buttons = [c"Back".as_ptr(), c"Map".as_ptr(), c"Next".as_ptr(), c"Open".as_ptr()];
+        frame.row_top = 37;
+        frame.row_height = 30;
+        frame.selected = 0;
+        let count = match mode { 0 | 5 => 6, 3 => 4, 4 | 6 => 2, _ => 0 };
+        rows(&mut frame, count, random);
+        if mode == 4 {
+            frame.blocks = blocks.as_ptr();
+            frame.block_count = blocks.len() as u32;
+        }
+        if mode == 5 {
+            frame.samples = 12;
+            frame.signal.fill(-90);
+        }
+        frame
+    }
+
+    unsafe fn check_chaos_frame(display: *mut Display, frame: &Frame, pixels: &mut [Rgb565Pixel],
+                                reference: &mut [Rgb565Pixel], image: Option<(usize, usize)>,
+                                seed: u64, step: usize) {
+        reference.fill(Rgb565Pixel(0x5a5a));
+        let external_map = frame.mode == 1;
+        if external_map {
+            reference[36 * 320..217 * 320].copy_from_slice(&pixels[36 * 320..217 * 320]);
+        }
+        let window = &(*display).window;
+        window.request_redraw();
+        assert!(window.draw_if_needed(|renderer| {
+            renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            renderer.render_by_line(Scanlines { target: reference.as_mut_ptr().cast(), write: copy_line, external_map });
+            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+        }));
+        if let Some((y, shape)) = image { icon(reference, y, shape); }
+        if let Some((i, (actual, expected))) = pixels.iter().zip(reference.iter()).enumerate().find(|(_, (a, b))| a != b) {
+            panic!("seed={seed:#x} mode={} step={step} pixel=({}, {}) partial={actual:?} full={expected:?}",
+                   frame.mode, i % 320, i / 320);
+        }
+
+        // Rebuild Slint's partial cache after the reference repaint for the next action.
+        window.request_redraw();
+        assert!(window.draw_if_needed(|renderer| {
+            renderer.render_by_line(Scanlines { target: pixels.as_mut_ptr().cast(), write: copy_line, external_map });
+        }));
+        if let Some((y, shape)) = image { icon(pixels, y, shape); }
+        assert!(pixels == reference, "cache warm-up changed pixels: seed={seed:#x} mode={} step={step}", frame.mode);
+    }
+
+    unsafe fn chaos_tick(display: *mut Display, frame: &Frame, pixels: &mut [Rgb565Pixel],
+                         reference: &mut [Rgb565Pixel], image: Option<(usize, usize)>, seed: u64, step: usize) -> usize {
+        let map = if frame.mode == 1 { Some(pixels[36 * 320..217 * 320].to_vec()) } else { None };
+        WRITES.store(0, Ordering::Relaxed);
+        assert!(m9_render(display, frame, pixels.as_mut_ptr().cast(), copy_line));
+        let writes = WRITES.load(Ordering::Relaxed);
+        if let Some(map) = map {
+            assert!(pixels[36 * 320..217 * 320] == map, "chart changed external map: seed={seed:#x} step={step}");
+        }
+        if let Some((y, shape)) = image { icon(pixels, y, shape); }
+        check_chaos_frame(display, frame, pixels, reference, image, seed, step);
+        writes
+    }
+
+    unsafe fn randomized_screens(display: *mut Display, pixels: &mut [Rgb565Pixel]) {
+        const SEEDS: [u64; 4] = [0x51_17_2026, 0xdec0_de01, 0xa5a5_1234, 0x9e37_79b9_7f4a_7c15];
+        let mut reference = vec![Rgb565Pixel::default(); 320 * 240];
+        let mut blocks: [Block; 6] = core::array::from_fn(|i| Block {
+            x: 12, y: 40 + i as i32 * 25, width: 110, height: 18,
+            color: 0, radius: 0, border: 0, align: 0, font: if i % 2 == 0 { 14 } else { 0 },
+            wrap: 0, label: c"Progress".as_ptr(),
+        });
+        for seed in SEEDS {
+            let mut random = Random(seed);
+            let mut step = 0;
+            for mode in 0..8 {
+                let mut frame = frame_for(mode, &blocks, &mut random);
+                let mut image = if matches!(mode, 0 | 3 | 4) { Some((43, 1)) } else { None };
+                let mut saw_partial = false;
+                chaos_tick(display, &frame, pixels, &mut reference, image, seed, step);
+                for action in 0..48 {
+                    step += 1;
+                    frame.count = 0;
+                    let cycle = action / 12;
+                    match action % 12 {
+                        0 => {
+                            frame.clock = [c"00:00", c"06:30", c"12:34", c"23:59"][cycle].as_ptr();
+                            frame.region = phrase(&mut random);
+                            frame.indicator = [c"RX", c"GPS", c""][random.next(3) as usize].as_ptr();
+                            frame.messages = phrase(&mut random);
+                            frame.battery = phrase(&mut random);
+                            frame.battery_level = random.next(101) as i32;
+                            frame.charging = random.next(2);
+                        }
+                        1 => { frame.heading = phrase(&mut random); frame.extra = phrase(&mut random); }
+                        2 => { frame.buttons[cycle] = [c"Close", c"Prev", c"Send", c"Save"][cycle].as_ptr(); }
+                        3 => { frame.notice = if action % 24 == 3 { c"Saved".as_ptr() } else { core::ptr::null() }; }
+                        4 => { frame.name = phrase(&mut random); frame.radio = phrase(&mut random); }
+                        5 if matches!(mode, 0 | 3 | 4 | 5 | 6) => {
+                            let max: usize = if mode == 6 { 2 } else { 6 };
+                            rows(&mut frame, [0, max, max / 2, 1][cycle], &mut random);
+                        }
+                        6 if matches!(mode, 0 | 3 | 4) => { frame.selected = [-1, 0, 5, 2][cycle]; }
+                        7 if mode == 5 => {
+                            frame.samples = [0, 1, 18, 36][cycle];
+                            for sample in &mut frame.signal { *sample = -120 + random.next(81) as i32; }
+                        }
+                        7 if mode == 6 => { frame.sent_mask = [0, 1, 2, 3][cycle]; }
+                        8 if mode == 4 => {
+                            let block = &mut blocks[random.next(6) as usize];
+                            block.width = 12 + random.next(220) as i32;
+                            block.height = 10 + random.next(25) as i32;
+                            block.color = [0, 0xffffff, 0xe57500][random.next(3) as usize];
+                            block.border = random.next(3) as i32;
+                            block.radius = random.next(6) as i32;
+                            block.align = random.next(3) as i32;
+                            block.font = [0, 12, 14, 20][random.next(4) as usize];
+                            block.wrap = random.next(2) as i32;
+                            block.label = phrase(&mut random);
+                            frame.blocks = blocks.as_ptr();
+                            frame.block_count = [0, 1, 3, 6][cycle];
+                        }
+                        9 if mode == 2 => { frame.grid_x = random.next(32) as i32; frame.grid_y = random.next(32) as i32; }
+                        9 if mode == 3 => {
+                            frame.grid_x = [0, 1, 2, 3][cycle];
+                            frame.row_top = [37, 40, 43, 37][cycle];
+                            frame.row_height = [24, 36, 36, 30][cycle];
+                            frame.samples = if frame.grid_x == 1 || frame.grid_x == 2 { 5 } else { 0 };
+                            frame.signal[..5].copy_from_slice(&[-55, -85, 0, -118, -67]);
+                        }
+                        10 if matches!(mode, 0 | 3 | 4) => {
+                            image = [None, Some((43, 1)), Some((96, 2)), None][cycle];
+                            frame.count = 1;
+                        }
+                        _ => {}
+                    }
+                    if mode == 1 {
+                        for _ in 0..16 {
+                            let at = (36 + random.next(181) as usize) * 320 + random.next(320) as usize;
+                            pixels[at] = Rgb565Pixel(random.next(65536) as u16);
+                        }
+                    }
+                    let writes = chaos_tick(display, &frame, pixels, &mut reference, image, seed, step);
+                    saw_partial |= writes > 0 && writes < if mode == 1 { 59 } else { 240 };
+                    if action % 12 == 11 {
+                        assert_eq!(writes, 0, "unchanged frame repainted: seed={seed:#x} mode={mode} step={step}");
+                    }
+                }
+                assert!(saw_partial, "no partial repaint exercised: seed={seed:#x} mode={mode}");
+            }
+            for from in 0..8 {
+                for to in 0..8 {
+                    let frame = frame_for(from, &blocks, &mut random);
+                    let image = if matches!(from, 0 | 3 | 4) { Some((43, 1)) } else { None };
+                    step += 1;
+                    chaos_tick(display, &frame, pixels, &mut reference, image, seed, step);
+                    let frame = frame_for(to, &blocks, &mut random);
+                    let image = if matches!(to, 0 | 3 | 4) { Some((43, 1)) } else { None };
+                    step += 1;
+                    chaos_tick(display, &frame, pixels, &mut reference, image, seed, step);
+                }
+            }
+        }
+    }
+
+    unsafe fn signal_views(display: *mut Display, pixels: &mut [Rgb565Pixel]) {
+        let mut frame: Frame = core::mem::zeroed();
+        frame.mode = 3;
+        frame.grid_x = 1;
+        frame.row_top = 37;
+        frame.row_height = 36;
+        frame.selected = 0;
+        frame.titles[..3].copy_from_slice(&[c"BRDG Long node name".as_ptr(), c"Север".as_ptr(), c"Unknown".as_ptr()]);
+        frame.details[..2].copy_from_slice(&[c"-120 dBm".as_ptr(), c"-80 dBm".as_ptr()]);
+        frame.subtitles[..3].fill(c"1.5 km / 1 hop / 2m".as_ptr());
+        frame.samples = 3;
+        frame.signal[..3].copy_from_slice(&[-120, -80, 0]);
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        let ink = Rgb565Pixel(0x0840);
+        let orange = Rgb565Pixel(0xfc00);
+        assert_eq!(pixels[50 * 320 + 268], orange);
+        assert_eq!(pixels[48 * 320 + 275], ink);
+        assert_eq!(pixels[82 * 320 + 282], ink);
+        assert_eq!(pixels[80 * 320 + 289], orange);
+        for bar in 0..5 {
+            let x = 268 + 7 * bar;
+            let y = 109 + 17 - (4 + 2 * bar);
+            assert_eq!(pixels[y * 320 + x], orange);
+        }
+        let nodes = pixels.to_vec();
+        frame.grid_x = 2;
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        assert!(pixels == nodes);
+        frame.signal[0] = -50;
+        WRITES.store(0, Ordering::Relaxed);
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        assert!(WRITES.load(Ordering::Relaxed) > 0);
+        assert_eq!(pixels[42 * 320 + 296], orange);
+        frame.signal[0] = 0;
+        frame.details[0] = core::ptr::null();
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        assert_eq!(pixels[50 * 320 + 268], ink);
+
+        frame.grid_x = 0;
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        let ordinary = pixels.to_vec();
+        frame.signal[0] = -50;
+        assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+        assert!(pixels == ordinary);
+        frame.grid_x = 3;
+        frame.row_height = 30;
+        frame.subtitles[0] = c"Find nearby mesh nodes".as_ptr();
+        let mut reference = vec![Rgb565Pixel::default(); 320 * 240];
+        chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 1);
+        frame.subtitles[0] = c"Live received signal strength".as_ptr();
+        chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 2);
+
+        frame = core::mem::zeroed();
+        frame.mode = 5;
+        frame.titles[0] = c"RSSI".as_ptr();
+        chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 3);
+        let empty = pixels.to_vec();
+        let legend = |pixels: &[Rgb565Pixel]| -> Vec<Rgb565Pixel> {
+            (120..136).flat_map(|y| pixels[y * 320 + 188..y * 320 + 307].iter().copied()).collect()
+        };
+        let zero = legend(pixels);
+        frame.samples = 1;
+        frame.signal[0] = -120;
+        chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 4);
+        let one = legend(pixels);
+        assert_ne!(zero, one);
+        frame.samples = 36;
+        for (i, sample) in frame.signal.iter_mut().enumerate() { *sample = -120 + (i % 16) as i32 * 5; }
+        chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 5);
+        assert!(pixels != empty);
+        assert_ne!(one, legend(pixels));
+        for (i, (rssi, y)) in [(-120, 188), (-80, 164), (-40, 143)].into_iter().enumerate() {
+            frame.signal[35] = rssi;
+            chaos_tick(display, &frame, pixels, &mut reference, None, 0x52535349, 6 + i);
+            assert_eq!(pixels[y * 320 + 300], orange);
+            assert_eq!(pixels[(y - 1) * 320 + 300], ink);
+        }
     }
 
     #[test]
@@ -230,6 +648,18 @@ mod tests {
         let mut frame: Frame = unsafe { core::mem::zeroed() };
         let mut pixels = vec![Rgb565Pixel::default(); 320 * 240];
         unsafe {
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(!(*display).ui.get_international());
+            frame.language = 21;
+            frame.history_caption = c"Історія".as_ptr();
+            frame.empty_caption = c"Немає даних".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!((*display).ui.get_international());
+            assert_eq!((*display).ui.get_history_caption().as_str(), "Історія");
+            assert_eq!((*display).ui.get_empty_caption().as_str(), "Немає даних");
+            frame.language = 0;
+            frame.history_caption = core::ptr::null();
+            frame.empty_caption = core::ptr::null();
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
             let home = pixels.clone();
             frame.mode = 2;
@@ -259,7 +689,7 @@ mod tests {
             frame.samples = 36;
             frame.signal.fill(-90);
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
-            assert_ne!(pixels[210 * 320 + 302], pixels[210 * 320 + 307]);
+            assert_ne!(pixels[180 * 320 + 300], pixels[180 * 320 + 304]);
             frame.mode = 6;
             frame.sent_mask = 1;
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
@@ -268,6 +698,166 @@ mod tests {
             frame.name = c"Встречаемся у моста".as_ptr();
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
             assert_eq!(pixels[120 * 320 + 305], pixels[120 * 320 + 20]);
+
+            frame = core::mem::zeroed();
+            frame.mode = 1;
+            frame.heading = c"> Map".as_ptr();
+            pixels[36 * 320..217 * 320].fill(Rgb565Pixel(0x1234));
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(WRITES.load(Ordering::Relaxed) > 0);
+            assert!(pixels[36 * 320..217 * 320].iter().all(|p| *p == Rgb565Pixel(0x1234)));
+            let chart = pixels.clone();
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+            assert_eq!(pixels, chart);
+            frame.extra = c"Follow".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(WRITES.load(Ordering::Relaxed) > 0);
+            assert!(pixels[36 * 320..217 * 320].iter().all(|p| *p == Rgb565Pixel(0x1234)));
+            let mut other = vec![Rgb565Pixel(0x1234); 320 * 240];
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, other.as_mut_ptr().cast(), copy_line));
+            assert!(WRITES.load(Ordering::Relaxed) > 0);
+            assert_eq!(pixels, other);
+
+            frame = core::mem::zeroed();
+            frame.mode = 0;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+            frame.count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(WRITES.load(Ordering::Relaxed) > 0);
+
+            frame = core::mem::zeroed();
+            frame.mode = 4;
+            let mut block = Block { x: 10, y: 80, width: 20, height: 10, color: 0,
+                                    radius: 0, border: 0, align: 0, font: 0, wrap: 0, label: core::ptr::null() };
+            frame.blocks = &block;
+            frame.block_count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            let before = pixels[85 * 320 + 80];
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+            block.width = 100;
+            frame.blocks = &block;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_ne!(pixels[85 * 320 + 80], before);
+            let progress = pixels.clone();
+            frame.notice = c"Saved".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_ne!(pixels, progress);
+            frame.notice = core::ptr::null();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels, progress);
+            frame.block_count = 0;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels[85 * 320 + 80], before);
+
+            frame.block_count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            block.width = 70;
+            frame.blocks = &block;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            block.width = 90;
+            frame.blocks = &block;
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(WRITES.load(Ordering::Relaxed) < 240);
+            let mut reference = vec![Rgb565Pixel::default(); 320 * 240];
+            assert!(m9_render(display, &frame, reference.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels, reference);
+
+            frame = core::mem::zeroed();
+            frame.mode = 3;
+            frame.row_top = 37;
+            frame.row_height = 36;
+            frame.titles[0] = c"Nodes".as_ptr();
+            frame.titles[1] = c"Other".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.titles[0] = c"Devices".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.titles[1] = core::ptr::null();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(m9_render(display, &frame, reference.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels, reference);
+
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.extra = c"One".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            let icon_pixel = 45 * 320 + 16;
+            let base = pixels[icon_pixel];
+            pixels[icon_pixel] = Rgb565Pixel(base.0 ^ 0xffff);
+            frame.extra = c"Two".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_ne!(pixels[icon_pixel], base);
+            frame.count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels[icon_pixel], base);
+
+            frame.count = 0;
+            frame.clock = c"12:00".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 8, 1);
+            frame.clock = c"12:01".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 8, 1);
+            compare_full(display, &mut frame, &mut pixels, Some((8, 1)));
+
+            frame.row_top = 210;
+            frame.row_height = 24;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 218, 1);
+            frame.notice = c"Saved".as_ptr();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 218, 1);
+            compare_full(display, &mut frame, &mut pixels, Some((218, 1)));
+            frame.notice = core::ptr::null();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 218, 1);
+            compare_full(display, &mut frame, &mut pixels, Some((218, 1)));
+
+            frame.count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            icon(&mut pixels, 218, 2);
+            compare_full(display, &mut frame, &mut pixels, Some((218, 2)));
+            frame.count = 1;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            compare_full(display, &mut frame, &mut pixels, None);
+
+            frame = core::mem::zeroed();
+            assert!(!m9_render(core::ptr::null_mut(), &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert!(!m9_render(display, core::ptr::null(), pixels.as_mut_ptr().cast(), copy_line));
+            assert!(!m9_render(display, &frame, core::ptr::null_mut(), copy_line));
+            frame.mode = 4;
+            frame.block_count = 1;
+            let before_invalid = pixels.clone();
+            assert!(!m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(pixels, before_invalid);
+            frame.block_count = 0;
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.mode = 7;
+            frame.name = b"\xff\0".as_ptr().cast();
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.name = c"?".as_ptr();
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+            frame.mode = 5;
+            frame.samples = u32::MAX;
+            frame.signal.fill(-90);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            frame.samples = 36;
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+
+            signal_views(display, &mut pixels);
+            randomized_screens(display, &mut pixels);
         }
     }
 }

@@ -102,7 +102,7 @@ void atlasKey(Key key)
     case 'd':
     case 'D':
         if (!atlas.target || atlas.target == own || !find(atlas.target))
-            return notify("N selects a peer");
+            return notify(tr("N selects a peer"));
         selectedNode = atlas.target;
         samples = 0;
         push(Page::Detail);
@@ -140,6 +140,7 @@ bool present(slint::Frame &f, const Status &s)
     f.batteryLevel = std::clamp(atoi(f.battery), 0, 100);
     f.charging = s.charging;
     f.notice = notice;
+    f.language = unsigned(language());
     return display.render(f);
 }
 
@@ -169,39 +170,39 @@ bool renderSlint()
         }
         for (unsigned i = 0; i < CHANNELS; ++i)
             channels += mesh.channelName(i) != nullptr;
-        const auto radio = value(s.preset) + (last ? format("   %d dBm   SNR %.1f", last->rssi, last->snr) : "   No signal");
+        const auto radio = value(s.preset) + (last ? format("   %d dBm   SNR %.1f", last->rssi, last->snr) : std::string("   ") + tr("No signal"));
         f.radio = radio.c_str();
         const auto *self = find(s.own);
-        const std::string info[] = {s.locked ? "Locked" : meshwork::summary(),
-                                    s.restored ? format("%u new", s.unread) : "Syncing",
-                                    format("%u / %u online", nearby, peers), format("%u / 8", channels),
-                                    !s.gps ? "GPS off" : self && self->position.satellites
-                                        ? format("%u sats", self->position.satellites) : "GPS",
-                                    s.locked ? "Locked" : "Tools"};
+        const std::string info[] = {s.locked ? tr("Locked") : tr(meshwork::summary()),
+                                    s.restored ? format(tr("%u new"), s.unread) : tr("Syncing"),
+                                    format(tr("%u / %u online"), nearby, peers), format("%u / 8", channels),
+                                    !s.gps ? tr("GPS off") : self && self->position.satellites
+                                        ? format(tr("%u sats"), self->position.satellites) : "GPS",
+                                    s.locked ? tr("Locked") : tr("Tools")};
         static_assert(std::size(MENU) == std::size(f.titles) && std::size(info) == std::size(MENU));
         for (unsigned i = 0; i < std::size(MENU); ++i) {
-            f.titles[i] = MENU[i];
+            f.titles[i] = tr(MENU[i]);
             f.details[i] = info[i].c_str();
         }
-        f.buttons[0] = "Chats";
-        f.buttons[1] = "M Map";
-        f.buttons[2] = "Preset";
-        f.buttons[3] = "Open";
+        f.buttons[0] = tr("Chats");
+        f.buttons[1] = tr("M Map");
+        f.buttons[2] = tr("Preset");
+        f.buttons[3] = tr("Open");
         return present(f, s);
     }
-    f.buttons[0] = "Esc Back";
+    f.buttons[0] = tr("Esc Back");
     if (page == Page::Map) {
         f.mode = slint::Chart;
         const bool following = mesh.mapView().following();
         const auto *node = find(mapNode ? mapNode : s.own);
         const auto *local = find(s.own);
         const bool fixed = s.gps && s.localFix && local && geo::Atlas::located(*local);
-        f.buttons[0] = !following ? "C Follow" : fixed ? "Follow GPS" : "GPS wait";
+        f.buttons[0] = !following ? tr("C Follow") : fixed ? tr("Follow GPS") : tr("GPS wait");
         const bool moving = node && node->motion.moving(ticks(), node->id == s.own);
         const bool stopped = node && node->motion.stopped && node->motion.fresh(ticks(), node->id == s.own);
         auto heading = node && (mapNode || moving || stopped)
                                  ? format("> %s  Z%d / %s", node->id == s.own ? "M9" : shortName(*node).c_str(),
-                                          s.zoom, zoom ? "Zoom" : following ? "Follow" : "Pan")
+                                          s.zoom, zoom ? tr("Zoom") : following ? tr("Follow") : tr("Pan"))
                                  : std::string(mesh.mapTitle());
         if (moving && node->id == s.own && display.roadIndex()) {
             const auto &view = mesh.mapView();
@@ -216,24 +217,24 @@ bool renderSlint()
                                           int(node->motion.course), unsigned(node->motion.speed))
                            : stopped ? std::string("Stopped")
                            : mapNode && node ? age(s.now, node->lastHeard)
-                                             : format("Z%d / %s", s.zoom, zoom ? "Zoom" : following ? "Follow" : "Pan");
+                                             : format("Z%d / %s", s.zoom, zoom ? tr("Zoom") : following ? tr("Follow") : tr("Pan"));
         f.extra = extra.c_str();
-        f.buttons[1] = "N Fleet";
-        f.buttons[2] = "T Nodes";
-        f.buttons[3] = zoom ? "Enter Pan" : "L Legend";
+        f.buttons[1] = tr("N Fleet");
+        f.buttons[2] = tr("T Nodes");
+        f.buttons[3] = zoom ? tr("Enter Pan") : tr("L Legend");
         return present(f, s);
     }
     f.mode = slint::Atlas;
-    f.heading = "> Map / Nodes";
+    f.heading = tr("> Map / Nodes");
     if (trackSelf(atlas.view, s)) {
         atlas.target = s.own;
-        f.buttons[0] = "Follow GPS";
+        f.buttons[0] = tr("Follow GPS");
     } else if (atlas.view.following()) {
         if (!atlas.view.ready() && atlas.next(mesh.nodes(), s.own))
             atlas.view.follow();
-        f.buttons[0] = "GPS wait";
+        f.buttons[0] = tr("GPS wait");
     } else {
-        f.buttons[0] = "C Follow";
+        f.buttons[0] = tr("C Follow");
     }
     const auto *peer = find(atlas.target);
     if (!peer || !geo::Atlas::located(*peer)) {
@@ -243,17 +244,17 @@ bool renderSlint()
     const unsigned visible = atlas.markers(mesh.nodes(), s.own, f);
     f.gridX = atlas.view.gridX();
     f.gridY = atlas.view.gridY();
-    const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? "Zoom" : atlas.view.following() ? "Follow" : "Pan", f.count, visible);
+    const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? tr("Zoom") : atlas.view.following() ? tr("Follow") : tr("Pan"), f.count, visible);
     f.extra = extra.c_str();
     const double m = atlas.view.metersPerPixel() * 32;
     const auto scale = m >= 1000 ? format("%.1f km", m / 1000) : format("%.0f m", m);
     f.radio = scale.c_str();
-    const auto label = !peer ? (visible ? "N selects a peer" : "No positions in view")
+    const auto label = !peer ? (visible ? tr("N selects a peer") : tr("No positions in view"))
                        : peer->id == s.own ? "Me / " + shortName(*peer)
                                            : shortName(*peer) + "   " + distance(find(s.own), *peer) + "   " + age(s.now, peer->lastHeard);
     f.name = label.c_str();
-    f.buttons[1] = "N Next";
-    f.buttons[2] = "D Details";
-    f.buttons[3] = "T Map";
+    f.buttons[1] = tr("N Next");
+    f.buttons[2] = tr("D Details");
+    f.buttons[3] = tr("T Map");
     return present(f, s);
 }

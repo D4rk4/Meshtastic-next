@@ -1,0 +1,69 @@
+// Pin packet-driven sampling, bounded history, animated dirty regions and
+// unchanged-frame suppression for the actual 1-bit instrument renderer.
+#include "../Scope.h"
+#include "chaos.h"
+#include <cassert>
+#include <deque>
+
+using namespace flipctl;
+
+int main()
+{
+    tools::SignalTrace trace;
+    trace.sample(11, 1, -96);
+    trace.sample(11, 1, -80);
+    assert(trace.size == 1 && trace.samples[0] == -96);
+    trace.sample(13, 1, -101);
+    assert(trace.size == 1 && trace.samples[0] == -101);
+    trace.sample(13, 2, 0);
+    assert(trace.size == 1);
+    Raster frame{};
+    auto unchanged = [](auto...) { assert(false); };
+    for (unsigned phase = 0; phase < 48; ++phase) {
+        frame.begin();
+        tools::beacon(frame, phase);
+        frame.strips([](unsigned x, unsigned y, unsigned w, unsigned h) {
+            assert(x >= 8 && x + w <= 136 && y >= 49 && y + h <= 161);
+        });
+        frame.begin();
+        tools::beacon(frame, phase);
+        frame.strips(unchanged);
+    }
+    for (unsigned phase = 0; phase < 24; ++phase) {
+        frame.begin();
+        tools::routeLink(frame, phase, true);
+        frame.strips([](unsigned x, unsigned y, unsigned w, unsigned h) {
+            assert(x >= 16 && x + w <= 304 && y >= 49 && y + h <= 89);
+        });
+    }
+    trace = {};
+    std::deque<int> expected;
+    Chaos test(Chaos::setting("M9_CHAOS_SEED", 19769));
+    uint32_t seq = UINT32_MAX - 100, id = 11;
+    for (; test.step < 4000; ++test.step) {
+        if (!test.pick(80)) {
+            ++id;
+            expected.clear();
+        }
+        const int value = -int(1 + test.pick(180));
+        const bool changed = test.pick(4);
+        seq += changed;
+        if (changed || expected.empty()) {
+            if (expected.size() == 36)
+                expected.pop_front();
+            expected.push_back(value);
+        }
+        trace.sample(id, seq, value);
+        test.check(trace.size == expected.size() && std::equal(expected.begin(), expected.end(), trace.samples),
+                   "RSSI window differs");
+        frame.begin();
+        trace.paint(frame);
+        frame.strips([](unsigned x, unsigned y, unsigned w, unsigned h) {
+            assert(x >= 16 && x + w <= 304 && y >= 95 && y + h <= 143);
+        });
+        frame.begin();
+        trace.paint(frame);
+        frame.strips(unchanged);
+    }
+    printf("RSSI chaos seed=%u steps=%u passed\n", test.seed, test.step);
+}

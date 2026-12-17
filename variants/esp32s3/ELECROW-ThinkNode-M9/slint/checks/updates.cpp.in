@@ -1,0 +1,21 @@
+#include "../NodeUpdates.h"
+#include <cassert>
+
+int main()
+{
+    // A burst of positions for one peer costs a single refresh. Overflow
+    // must switch to a complete reconciliation without losing the last peer.
+    flipctl::NodeUpdates updates;
+    for (unsigned i = 0; i < 100; ++i)
+        updates.note(7);
+    updates.note(8);
+    assert(updates.count == 2 && !updates.full);
+    assert(updates.ids[0] == 7 && updates.ids[1] == 8);
+    for (unsigned i = 1; i < 40; ++i)
+        updates.note(i);
+    assert(updates.full);
+    updates.clear();
+    assert(!updates.full && !updates.count);
+    updates.note(43);
+    assert(updates.count == 1 && updates.ids[0] == 43);
+}

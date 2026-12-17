@@ -7,14 +7,22 @@ depend on LVGL or meshtastic-device-ui.
 
 [Native.cpp](../Native.cpp) connects the firmware NodeDB, MessageStore, channels,
 MeshService, MeshWork, GPS and keyboard to the controller. Slint and the editor run
-on the cooperative firmware thread. The display writes strips of at most 12 rows
-to the ST7789 on the shared SPI bus, releasing the bus between strips.
+on the cooperative firmware thread. The display prepares strips of up to eight rows before acquiring the shared SPI
+bus. Each ST7789 write releases the bus before the next strip is prepared.
 
-| Pixel storage | Bytes |
-| --- | ---: |
-| 320 × 240 monochrome UI | 9,600 |
-| 320 × 181 16-color map, while open | 28,960 |
-| One 320-pixel RGB565 transfer line | 640 |
+| Pixel storage                                                    |  Bytes |
+| ---------------------------------------------------------------- | -----: |
+| 320 × 240 monochrome UI                                          |  9,600 |
+| 320 × 181 16-color map, while open                               | 28,960 |
+| Previous vector map for changed-region detection, when available | 28,960 |
+| Terrain cache for manual panning, when available                 | 28,960 |
+| RGB565 SPI staging buffer                                        |  5,120 |
+
+The two optional map buffers use PSRAM. Without a shadow buffer the M9
+transfers the full chart on a background change. Manual panning can reuse
+overlapping polygon fills when the projection is unchanged. Street-scale
+vertical pans redraw terrain because the projection varies with latitude.
+Follow GPS releases the terrain cache.
 
 These figures exclude display metadata, temporary renderer allocations, the
 firmware heap and task stacks. The IMG reader can use an additional 64 KiB of
@@ -45,34 +53,34 @@ selection, radio configuration and options absent from the local settings menu.
 
 ## Controls
 
-| Key | Action |
-| --- | --- |
-| Right on Nodes | Choose a filter |
-| Enter on a node | Show details, then Enter to chat |
-| Right on Chats | Choose a channel |
-| Up / Down in chat | Select an older or newer message |
-| Hold Enter in chat | Read the selected message, then use arrows to change pages |
-| Enter in chat | Send the draft |
-| D on MeshWork home | Toggle the local demo |
-| M on Home | Open the node map without SD or network access |
+| Key                      | Action                                                                        |
+| ------------------------ | ----------------------------------------------------------------------------- |
+| Right on Nodes           | Choose a filter                                                               |
+| Enter on a node          | Show details, then Enter to chat                                              |
+| Right on Chats           | Choose a channel                                                              |
+| Up / Down in chat        | Select an older or newer message                                              |
+| Hold Enter in chat       | Read the selected message, then use arrows to change pages                    |
+| Enter in chat            | Send the draft                                                                |
+| D on MeshWork home       | Toggle the local demo                                                         |
+| M on Home                | Open the node map without SD or network access                                |
 | Map key or Map menu item | Open the built-in world map with automatic microSD detail at 20 km and closer |
-| L on either map | Open or close the map legend |
-| T or Map on a map | Switch between the node map and vector map |
-| N on vector map | Select the next visible peer and display its motion data |
-| M on vector map | Restore your own readings without recentering |
-| N on node map | Center the next positioned peer in numeric node ID order |
-| D on node map | Open the focused peer's details. Enter there opens chat |
-| C | Recenter and resume Follow GPS |
-| Arrows, + and - | Pan and change zoom |
-| Enter on map | Toggle up/down between panning and zoom |
-| Esc | Return |
-| Hold Enter on Home | Open the offline node map |
+| L on either map          | Open or close the map legend                                                  |
+| T or Map on a map        | Switch between the node map and vector map                                    |
+| N on vector map          | Select the next visible peer and display its motion data                      |
+| M on vector map          | Restore your own readings without recentering                                 |
+| N on node map            | Center the next positioned peer in numeric node ID order                      |
+| D on node map            | Open the focused peer's details. Enter there opens chat                       |
+| C                        | Recenter and resume Follow GPS                                                |
+| Arrows, + and -          | Pan and change zoom                                                           |
+| Enter on map             | Toggle up/down between panning and zoom                                       |
+| Esc                      | Return                                                                        |
+| Hold Enter on Home       | Open the offline node map                                                     |
 
 Opening a map for your own location starts Follow GPS. A manual pan pauses
 tracking. Zooming preserves the current mode. If GPS loses its fix, the map
 holds the last center until a valid fix arrives.
 
-The node view uses Web Mercator with wrapped longitude and zoom levels 1–19.
+The node view uses Web Mercator with wrapped longitude and zoom levels 1-19.
 Both maps keep north up and display up to 32 targets, reserving room for the
 local and selected positions. A black triangle with a white edge marks the M9.
 Green triangles mark moving peers and magenta highlights the selected peer.
@@ -91,16 +99,47 @@ The replay uses synthetic positions every second. Live update rates depend
 on the GNSS and mesh reporting intervals.
 See [building a Montenegro, Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
 
+## Tools
+
+Open **Settings > Tools**. Mesh detector lists direct peers and cycles through
+groups of four with Up and Down. Its rings indicate activity on the screen,
+not a measured direction. Signal scanner shows the last 36 received RSSI samples
+for one peer. Use Up and Down to change peers. Missing RSSI does not add a sample.
+Neighbors filters the node list to direct peers. Open a node to see its signal history.
+
+Trace route opens the node list. Select a peer and press Right on its details
+page to send the request. The animation indicates a pending request. Use Up and
+Down for longer results or to switch between the two Statistics panels.
+Packet log lists the last six received packets, newest first. Enter or Esc closes
+the instrument.
+
 ## Checks
 
 From this directory run
 
 ```sh
 sh checks/run.sh
-cargo test --lib
+sh checks/run.sh /absolute/path/to/montenegro/gmapsupp.img
+cargo test --locked --lib
 sh checks/simulate.sh
 sh checks/simulate.sh /absolute/path/to/gmapsupp.img
 sh checks/fleet-gif.sh /absolute/path/to/gmapsupp.img
+sh checks/tools-gif.sh
+```
+
+The C++ checks compare cached terrain to a fresh render. Passing the full
+Montenegro map adds SD read failures, fallback and remount checks. The host
+simulator visits all controller pages, pairing and lock screens. It checks
+partial LCD updates against a full expansion after each input. The Rust suite
+compares incremental Slint rendering against forced repaints across all modes.
+
+To reproduce a seeded run, use the same IMG and set the variables before
+calling the checks and simulator. For example, use the following settings.
+
+```sh
+export M9_CHAOS_SEED=19769 M9_CHAOS_STEPS=4000 M9_MAP_STEPS=1500
+sh checks/run.sh /absolute/path/to/montenegro/gmapsupp.img
+sh checks/simulate.sh /absolute/path/to/montenegro/gmapsupp.img
 ```
 
 The simulator needs host Cargo, C++20 with ASan and UBSan, and the Crypto
@@ -110,12 +149,24 @@ optional IMG argument exercises the automatic switch between the built-in map
 and a Montenegro, Virpazar or Podgorica IMG. It checks zoom, pan and return to coverage.
 Set `M9_BASEMAP` to an absolute path to test a world IMG extracted from LittleFS.
 
+Set `M9_BENCH=1` for an optimized host simulator build without sanitizers.
+Route and fleet CPU timings cover the UI update and expansion of changed pixels.
+They exclude the reference-frame comparison, file output and real SPI transfers.
+The default build uses ASan and UBSan. The MeshWork checks also compare against
+a saved variant directory if you set `M9_BASE` to its absolute path.
+
 Run `sh checks/speed.sh /absolute/path/to/montenegro/gmapsupp.img` with the
 country profile to measure background rendering and reads on the host. The first
 draw includes opening the reader with an empty page cache. Subsequent timings
 exclude that draw. Host timings exclude the real SD bus and LCD transfer.
 
-The GIF script also requires FFmpeg. It generates 320 × 240 and 640 × 480
+The Tools GIF uses synthetic packet and RSSI samples. Run `sh checks/tools-gif.sh`
+to create `target/simulator/M9-Tools.gif`. The tests also exercise settings writes
+and rollback, role selection, lock state, unavailable GPS, route requests and
+packet ring wraparound with simulated device callbacks. Set `M9_TOOLS_STEPS` to
+control tool scenarios and `M9_MESHWORK_SEED` to replay a single MeshWork sequence.
+
+The GIF scripts also require FFmpeg. It generates 320 × 240 and 640 × 480
 loops in `target/simulator/`. The Virpazar replay follows M-2 and R-15. The Podgorica replay covers
 two bridges, two moving peers, a stop and target selection. It checks that 180 frames share one base map.
 

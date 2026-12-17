@@ -1,0 +1,97 @@
+// Pin editor input boundaries and reject malformed UTF-8, numeric values and
+// key encodings without printing any credential material.
+#include "../RadioSettings.h"
+#include "chaos.h"
+#include <cassert>
+#include <charconv>
+#include <string>
+#include <vector>
+
+using namespace flipctl;
+using namespace flipctl::radio_settings;
+
+static void checkText()
+{
+    assert(!text("", 4));
+    assert(text("", 4, true));
+    assert(text("M9", 4));
+    assert(text("ЖЖ", 4));
+    assert(!text("ЖЖЖ", 4));
+    assert(text(std::string(24, 'a'), 24));
+    assert(!text(std::string(25, 'a'), 24));
+    assert(!text(std::string("a\0b", 3), 24));
+    assert(!text("bad\nname", 24));
+    assert(!text(std::string(1, char(0xd0)), 24));
+    assert(!text(std::string("\xc0\x80", 2), 24));
+    assert(!text(std::string("\xed\xa0\x80", 3), 24));
+    assert(!text(std::string("\xf4\x90\x80\x80", 4), 24));
+    assert(text("Map 🌍", 24));
+}
+
+static void checkChoices()
+{
+    bool value = false;
+    assert(onOff("On", value) && value);
+    assert(onOff("Off", value) && !value);
+    assert(!onOff("on", value) && !value);
+    uint16_t number = 33;
+    assert(slot("0", 0, number) && number == 0);
+    assert(slot("25", 25, number) && number == 25);
+    assert(!slot("26", 25, number) && number == 25);
+    assert(!slot("-1", 65535, number) && number == 25);
+    assert(!slot("65536", UINT32_MAX, number) && number == 25);
+    assert(!slot("99999999999999999999", UINT32_MAX, number) && number == 25);
+    assert(slot("65535", UINT32_MAX, number) && number == 65535);
+}
+
+static void checkSecrets()
+{
+    Key key;
+    assert(channelKey("Default", true, key) && key.size == 1 && key.bytes[0] == 1);
+    assert(channelKey("Open", true, key) && key.size == 0);
+    assert(channelKey("Inherit", false, key) && key.size == 0);
+    assert(!channelKey("Open", false, key) && !channelKey("Inherit", true, key));
+    assert(channelKey(std::string(32, '0'), true, key) && key.size == 16);
+    assert(channelKey(std::string(64, 'f'), false, key) && key.size == 32);
+    const auto previous = key;
+    assert(!channelKey(std::string(63, 'f'), false, key));
+    assert(!channelKey(std::string(64, 'g'), false, key));
+    assert(key.size == previous.size && key.bytes == previous.bytes);
+    assert(wifiPassword("Open"));
+    assert(wifiPassword(std::string(8, 'x')) && wifiPassword(std::string(63, 'x')));
+    assert(wifiPassword(std::string(64, 'a')));
+    assert(!wifiPassword("") && !wifiPassword(std::string(7, 'x')) && !wifiPassword(std::string(65, 'x')));
+    assert(!wifiPassword(std::string(64, 'x')) && !wifiPassword(std::string("abc\n1234", 8)));
+}
+
+static void chaos()
+{
+    Chaos rng(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const unsigned steps = Chaos::setting("M9_RADIO_STEPS", 10000);
+    const std::string glyphs[] = {"a", " ", "Ж", "🌍"};
+    for (rng.step = 0; rng.step < steps; ++rng.step) {
+        std::string value;
+        const unsigned glyphCount = rng.pick(20);
+        for (unsigned i = 0; i < glyphCount; ++i)
+            value += glyphs[rng.pick(std::size(glyphs))];
+        const unsigned max = rng.pick(33);
+        rng.check(text(value, max, true) == (value.size() <= max), "valid UTF-8 byte limit");
+
+        const uint32_t limit = rng.pick(70000);
+        const uint32_t proposed = rng.pick(80000);
+        const auto input = std::to_string(proposed);
+        uint16_t parsed = 123;
+        const bool ok = slot(input, limit, parsed);
+        const bool expected = proposed <= limit && proposed <= UINT16_MAX;
+        rng.check(ok == expected && (!ok || parsed == proposed), "frequency slot bounds");
+    }
+    std::printf("Radio settings validation seed=%u steps=%u passed\n", rng.seed, steps);
+}
+
+int main()
+{
+    checkText();
+    checkChoices();
+    checkSecrets();
+    chaos();
+}

@@ -10,15 +10,28 @@ class MapSet
     Source &world, &detail;
     PageCache pages;
     ImgIndex worldIndex, detailIndex;
+    TerrainCache terrain;
+    std::unique_ptr<Garmin> reader;
     Garmin::Bounds coverage{};
     bool available = false, hasWorld = false, usingDetail = false;
 
-    bool drawWorld(C &pixels, const geo::View &view, Roads *roads)
+    Garmin *prepare(const geo::View &view, ImgIndex &index)
+    {
+        if (!reader)
+            reader.reset(new (std::nothrow) Garmin(pages, view, &index));
+        else {
+            reader->~Garmin();
+            new (reader.get()) Garmin(pages, view, &index);
+        }
+        return reader.get();
+    }
+
+    bool drawWorld(C &pixels, const geo::View &view, Roads *roads, TerrainCache *cache = nullptr)
     {
         if (!hasWorld)
             return false;
         pages.bind(world);
-        hasWorld = renderCached(pages, pixels, view, roads, Background::Ocean, &worldIndex);
+        hasWorld = prepare(view, worldIndex) && reader->render(pixels, roads, Background::Ocean, cache);
         return hasWorld;
     }
 
@@ -28,13 +41,15 @@ class MapSet
     bool open(const geo::View &view)
     {
         if (detail.size()) {
-            std::unique_ptr<Garmin> img(new (std::nothrow) Garmin(pages, view, &detailIndex));
-            available = img && img->bounds(coverage);
+            available = prepare(view, detailIndex) && reader->bounds(coverage);
         }
         hasWorld = world.size() != 0;
         return available || hasWorld;
     }
 
+    unsigned reusedPans() const { return terrain.reused; }
+    uint32_t requests() const { return pages.requests(); }
+    uint32_t hits() const { return pages.cacheHits(); }
     bool detailed() const { return usingDetail; }
     const char *title() const { return usingDetail ? "> Garmin / microSD" : "> World / M9"; }
 
@@ -57,7 +72,11 @@ class MapSet
         usingDetail = false;
         using GarminCoverage = Garmin::Bounds::Coverage;
         const auto area = available && scaleMeters(view) <= 20000 ? coverage.coverage(view) : GarminCoverage::None;
-        if (area == GarminCoverage::None && drawWorld(pixels, view, roads))
+        const bool manual = !view.following() && area != GarminCoverage::Partial;
+        if (!manual)
+            terrain.reset();
+        auto *cache = manual ? &terrain : nullptr;
+        if (area == GarminCoverage::None && drawWorld(pixels, view, roads, cache))
             return true;
         if (!available)
             return false;
@@ -65,7 +84,8 @@ class MapSet
         // Only read a second file when an edge of the regional map is visible.
         const bool overlay = area == GarminCoverage::Partial && drawWorld(pixels, view, roads);
         pages.bind(detail);
-        if (renderCached(pages, pixels, view, roads, overlay ? Background::Overlay : Background::Land, &detailIndex)) {
+        const auto background = overlay ? Background::Overlay : Background::Land;
+        if (prepare(view, detailIndex) && reader->render(pixels, roads, background, cache)) {
             usingDetail = true;
             return true;
         }

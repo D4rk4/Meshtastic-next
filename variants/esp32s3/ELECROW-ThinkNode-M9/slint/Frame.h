@@ -31,14 +31,16 @@ struct Frame {
     uint32_t charging, sentMask;
     int32_t signal[36];
     uint32_t samples;
-    uint32_t count;
+    uint32_t count; // Atlas marker count, or force icon background refresh for lists
     Marker markers[32];
     int32_t rowTop, rowHeight;
     uint32_t blockCount;
     const Block *blocks;
     const char *notice;
+    const char *historyCaption, *emptyCaption;
+    uint32_t language;
 };
-static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 708 : 840));
+static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 720 : 864));
 
 extern "C" void *m9_create();
 using LineWriter = void (*)(void *, unsigned, unsigned, const uint16_t *, unsigned);

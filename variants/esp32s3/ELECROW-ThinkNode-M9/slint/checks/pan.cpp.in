@@ -1,0 +1,44 @@
+// Compare incrementally scrolled terrain with a cold render. Labels, road
+// indexes and overlay selection still have to follow the current viewport.
+#include "file-source.h"
+#include <cstdio>
+
+using namespace flipctl;
+int main(int argc, char **argv)
+{
+    FileSource world("../../maps/world/gmapbmap.img");
+    FileSource card;
+    if (argc > 1)
+        card = FileSource(argv[1]);
+    geo::View camera;
+    carto::MapSet maps(world, card);
+    assert(maps.open(camera));
+    for (int z : {4, 6, 8, 12, 14, 15, 17}) {
+        camera.setZoom(z);
+        camera.focus(geo::project(422462724, 190906057));
+        for (auto delta : {geo::Pixel{0,0}, {32,0}, {32,0}, {-32,0}, {0,32}, {0,-32}, {-32,0}, {0,0}}) {
+            camera.pan(delta.x, delta.y);
+            carto::MapSet cold(world, card);
+            assert(cold.open(camera));
+            MapPixels expected{}, actual{};
+            carto::Roads roads;
+            assert(cold.render(expected, camera, &roads));
+            assert(maps.render(actual, camera, &roads));
+            assert(!memcmp(&actual, &expected, sizeof(actual)));
+        }
+    }
+    for (int z : {4, 6, 8}) {
+        geo::View tied;
+        tied.setZoom(z);
+        tied.focus({0.5 + (z == 6 ? 9.0 : -80.0) / 360, 0.5 + 0.5 / (256U << z)});
+        MapPixels warm{}, expected{};
+        assert(maps.render(warm, tied, nullptr));
+        tied.pan(0, -32);
+        carto::MapSet cold(world, card);
+        assert(cold.open(tied) && cold.render(expected, tied, nullptr));
+        assert(maps.render(warm, tied, nullptr));
+        assert(!memcmp(&warm, &expected, sizeof(warm)));
+    }
+    assert(maps.reusedPans() >= 16);
+    printf("%u pans reused terrain and matched a cold render\n", maps.reusedPans());
+}

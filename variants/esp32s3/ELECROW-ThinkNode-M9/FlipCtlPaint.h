@@ -12,21 +12,27 @@ constexpr uint32_t SHADE = 0xe57500;
 constexpr uint32_t MUTED = 0x4e2900;
 enum class Align { Start, Center, End };
 
-inline int advance(const std::string &text, size_t i)
+inline int advance(std::string_view text, size_t i)
 {
 #include "fonts/advances.inc"
     const auto c = uint8_t(text[i]);
     if (c >= 32 && c <= 126)
         return latin[c - 32];
-    if ((c == 0xd0 || c == 0xd1) && i + 1 < text.size()) {
-        const unsigned glyph = (c - 0xd0) * 64 + (uint8_t(text[i + 1]) & 63);
-        if (glyph < std::size(cyrillic))
-            return cyrillic[glyph];
+    if (c >= 0xc2 && c <= 0xd2 && i + 1 < text.size()) {
+        const unsigned cp = (c & 31) * 64 + (uint8_t(text[i + 1]) & 63);
+        if (cp - 0x400 < std::size(cyrillic))
+            return cyrillic[cp - 0x400];
+        if (cp - 0xa0 < std::size(extended))
+            return extended[cp - 0xa0];
+        if (cp - 0x380 < std::size(greek))
+            return greek[cp - 0x380];
+        if (cp == 0x18f || cp == 0x259)
+            return cp == 0x18f ? 7 : 6;
     }
     return 10;
 }
 
-inline int measure(const std::string &text)
+inline int measure(std::string_view text)
 {
     int width = 0;
     for (size_t i = 0; i < text.size(); i = nextChar(text, i))
@@ -36,7 +42,7 @@ inline int measure(const std::string &text)
 
 // Respect explicit line breaks and split only at UTF-8 boundaries. The same
 // limit is used to navigate MeshWork results and to render the selected page.
-inline size_t wrappedPrefix(const std::string &text, int width, int height)
+inline size_t wrappedPrefix(std::string_view text, int width, int height)
 {
     int lines = std::max(1, height / 17);
     int used = 0;

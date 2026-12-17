@@ -1,0 +1,702 @@
+// Exercise reader, composer and control-message paths with a host Mesh and a
+// controlled object store; the saved and current controllers must render alike.
+#include "MeshWork.cpp"
+#include "MeshWorkProtocol.cpp"
+#include <cassert>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+using namespace flipctl;
+using namespace flipctl::meshwork;
+
+static uint32_t now = 100;
+uint32_t flipctl::ticks() { return now; }
+
+namespace flipctl::meshwork::wire
+{
+bool cacheHit = false, repairable = false, beginResult = false;
+unsigned cacheCalls = 0, appendCalls = 0, repairCalls = 0, beginCalls = 0, retryCalls = 0, acceptCalls = 0;
+std::string cachedText, objectText;
+uint32_t objectTask = 0;
+uint8_t objectState = 0;
+Progress appendResult = Progress::Invalid;
+Objects::~Objects() = default;
+void Objects::clear() {}
+size_t Objects::cacheBytes() const { return 0; }
+bool Objects::begin(const Frame &plain, Frame &out, const Frame *retry)
+{
+    ++beginCalls;
+    retryCalls += retry != nullptr;
+    if (beginResult)
+        out = retry ? *retry : plain;
+    return beginResult;
+}
+Progress Objects::append(const uint8_t *, size_t) { ++appendCalls; return appendResult; }
+bool Objects::repair(Frame &, bool) { ++repairCalls; return repairable; }
+void Objects::accept() { ++acceptCalls; }
+void Objects::invalidate(uint32_t) {}
+bool Objects::cached(uint8_t, uint32_t, std::string &out)
+{
+    ++cacheCalls;
+    if (cacheHit)
+        out = cachedText;
+    return cacheHit;
+}
+uint32_t Objects::task() const { return objectTask; }
+uint8_t Objects::state() const { return objectState; }
+const uint8_t *Objects::data() const { return reinterpret_cast<const uint8_t *>(objectText.data()); }
+size_t Objects::size() const { return objectText.size(); }
+} // namespace flipctl::meshwork::wire
+
+struct TestMesh final : Mesh {
+    NodeStore::Records peers;
+    geo::View camera;
+    bool tx = true, locked = false;
+    Status status() const override
+    {
+        return {"EU_868", "LongFast", "CLIENT", "83%", "M9", 10, 0, 0, 70, 60, 12,
+                true, true, tx, locked, true, false, false};
+    }
+    Panel panel() const override { return Panel::Home; }
+    const NodeStore::Records &nodes() const override { return peers; }
+    const char *channelName(uint32_t) const override { return ""; }
+    ChannelKey channelKey(uint32_t) const override { return ChannelKey::None; }
+    uint32_t chatId() const override { return 0; }
+    unsigned chatCount() const override { return 0; }
+    uint32_t chatAt(unsigned) const override { return 0; }
+    const ChatHistory *history(uint32_t) const override { return nullptr; }
+    const char *reply(unsigned) const override { return nullptr; }
+    bool send(uint32_t, const std::string &) override { return false; }
+    geo::View &mapView() override { return camera; }
+    bool drawMap(MapPixels &, bool, carto::Roads *) override { return false; }
+    bool act(Action, uint32_t) override { return false; }
+};
+
+static std::vector<std::string> labels()
+{
+    slint::Frame result{};
+    std::array<Icon, 6> icons{};
+#ifdef M9_BASELINE
+    slint::ListFrame frame(result, icons);
+#else
+    slint::ListFrame::Storage storage;
+    slint::ListFrame frame(result, icons, storage);
+#endif
+    draw(frame);
+    frame.finish();
+    std::vector<std::string> out;
+    if (result.heading)
+        out.emplace_back(result.heading);
+    if (result.extra)
+        out.emplace_back(result.extra);
+    for (unsigned i = 0; i < result.blockCount; ++i)
+        if (result.blocks[i].label)
+            out.emplace_back(result.blocks[i].label);
+    return out;
+}
+
+static uint64_t labelHash(const std::vector<std::string> &values)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (const auto &value : values) {
+        for (unsigned char ch : value)
+            hash = (hash ^ ch) * 1099511628211ULL;
+        hash = (hash ^ 0xff) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+static int resultBoxHeight()
+{
+    slint::Frame result{};
+    std::array<Icon, 6> icons{};
+#ifdef M9_BASELINE
+    slint::ListFrame frame(result, icons);
+#else
+    slint::ListFrame::Storage storage;
+    slint::ListFrame frame(result, icons, storage);
+#endif
+    draw(frame);
+    frame.finish();
+    for (unsigned i = 0; i < result.blockCount; ++i)
+        if (result.blocks[i].x == 6 && result.blocks[i].y == 41 && result.blocks[i].width == 308)
+            return result.blocks[i].height;
+    return -1;
+}
+
+static std::string legacyPage(const std::string &text, int height, unsigned page, bool &next)
+{
+    size_t off = 0, len = 0;
+    do {
+        off += len;
+        len = wrappedPrefix(text.substr(off), 296, height);
+    } while (page-- && len && off + len < text.size());
+    next = off + len < text.size();
+    return text.substr(off, len);
+}
+
+static std::vector<uint8_t> packet(Op op, uint32_t id, uint8_t state, const std::string &body)
+{
+    std::vector<uint8_t> p(wire::PREFIX + 5 + body.size());
+    std::memcpy(p.data(), c.frame.bytes, wire::PREFIX);
+    p[3] = wire::CONTROL | op;
+    write32(p.data() + wire::PREFIX, id);
+    p[wire::PREFIX + 4] = state;
+    std::memcpy(p.data() + wire::PREFIX + 5, body.data(), body.size());
+    return p;
+}
+
+static void prepare(Op op)
+{
+    c = Client{};
+    c.own = 10;
+    c.gateway = 11;
+    c.task = 42;
+    c.op = op;
+    c.view = View::Wait;
+    c.frame.size = wire::HEADER;
+    c.frame.bytes[0] = 'M';
+    c.frame.bytes[1] = 'W';
+    c.frame.bytes[2] = wire::VERSION;
+    c.frame.bytes[3] = op;
+    for (unsigned i = 4; i < wire::PREFIX; ++i)
+        c.frame.bytes[i] = i;
+    write32(c.frame.bytes + wire::PREFIX, c.task);
+}
+
+#ifndef M9_BASELINE
+struct Screen {
+    std::string heading;
+    std::vector<std::string> content;
+};
+
+static Screen captureScreen()
+{
+    slint::Frame result{};
+    std::array<Icon, 6> icons{};
+    slint::ListFrame::Storage storage;
+    slint::ListFrame frame(result, icons, storage);
+    draw(frame);
+    frame.finish();
+    assert(result.mode == slint::Work);
+    assert(result.heading && *result.heading);
+    Screen screen{result.heading, {}};
+    const auto add = [&](const char *value) {
+        if (value && *value)
+            screen.content.emplace_back(value);
+    };
+    add(result.name);
+    add(result.radio);
+    for (unsigned i = 0; i < std::size(result.titles); ++i) {
+        add(result.titles[i]);
+        add(result.details[i]);
+        add(result.subtitles[i]);
+    }
+    for (unsigned i = 0; i < result.blockCount; ++i)
+        add(result.blocks[i].label);
+    return screen;
+}
+
+static bool contains(const Screen &screen, const char *part)
+{
+    return std::any_of(screen.content.begin(), screen.content.end(),
+                       [&](const auto &line) { return line.find(part) != std::string::npos; });
+}
+
+static void resetMocks()
+{
+    wire::cacheHit = wire::repairable = wire::beginResult = false;
+    wire::cacheCalls = wire::appendCalls = wire::repairCalls = wire::beginCalls = wire::retryCalls = wire::acceptCalls = 0;
+    wire::cachedText.clear();
+    wire::objectText.clear();
+    wire::objectTask = 0;
+    wire::objectState = 0;
+    wire::appendResult = wire::Progress::Invalid;
+    recovery = 0;
+}
+
+static void renderEveryView()
+{
+    struct Example {
+        View view;
+        const char *heading;
+        const char *visible;
+    };
+    const Example examples[] = {
+        {View::Main, "MeshWork", "MW3 GATEWAY"},
+        {View::Nodes, "Select gateway", "Item Alpha"},
+        {View::Pair, "Use this gateway?", "Gateway"},
+        {View::List, "Tasks", "Item Alpha"},
+        {View::Compose, "Reply", "Draft text_"},
+        {View::Wait, "MeshWork", "Radio"},
+        {View::Error, "MeshWork", "Network trouble"},
+        {View::Detail, "Project", "Question"},
+        {View::Review, "Approval", "Review request"},
+        {View::Confirm, "Stop task?", "Interrupt this task?"},
+        {View::Gateway, "Link and queue", "Sync overview"},
+        {View::Reader, "Task history", "Review request"},
+        {View::Result, "Result", "Review request"},
+        {View::Outbox, "Send queue", "Queued task"},
+    };
+    static_assert(std::size(examples) == 14);
+    std::vector<std::string> names;
+    for (unsigned index = 0; index < std::size(examples); ++index) {
+        const auto &example = examples[index];
+        const char *name = testView(index);
+        assert(name && *name && c.view == example.view);
+        assert(std::find(names.begin(), names.end(), name) == names.end());
+        names.emplace_back(name);
+        const auto screen = captureScreen();
+        assert(screen.heading.find(example.heading) != std::string::npos);
+        assert(!screen.content.empty() && contains(screen, example.visible));
+    }
+    const auto previous = c.view;
+    assert(!testView(std::size(examples)) && c.view == previous);
+    testClear();
+    assert(c.view == View::Main && !c.gateway && c.outbox.empty());
+    std::cout << "COVERAGE MeshWork views=14\n";
+}
+
+static void installPeer(TestMesh &mesh)
+{
+    NodeRecord peer{};
+    peer.id = 11;
+    peer.hasKey = true;
+    peer.user.publicKeySize = 32;
+    peer.user.publicKeyHash = 1234;
+    std::snprintf(peer.user.long_name, sizeof(peer.user.long_name), "%s", "Gateway");
+    mesh.peers.clear();
+    mesh.peers.emplace(peer.id, peer);
+}
+
+static void queueAndRecovery(TestMesh &mesh)
+{
+    resetMocks();
+    installPeer(mesh);
+    mesh.tx = false;
+    mesh.locked = false;
+    c = Client{};
+    c.own = 10;
+    c.gateway = 11;
+    c.keyHash = 1234;
+    c.target = {99, "Project", 0, ""};
+    request(mesh, Create, 99, 0, "Проверить очередь");
+    assert(c.view == View::Outbox && c.outbox.size() == 1 && !c.queued);
+    assert(c.outbox[0].frame.size <= sizeof(c.outbox[0].frame.bytes));
+
+    mesh.tx = true;
+    c.online = true;
+    c.lastSeen = now;
+    wire::beginResult = true;
+    wire::repairable = true;
+    key(mesh, Enter);
+    assert(c.view == View::Wait && c.queued && wire::beginCalls == 1 && wire::retryCalls == 0);
+    const auto sent = c.outbox[0].sent;
+    const auto sentId = c.frame.packetId;
+    assert(take() && !take());
+    delivery(11, sentId ^ 2U, true);
+    assert(!c.failed);
+    delivery(11, sentId, true);
+    assert(c.failed && !c.online);
+    key(mesh, Enter);
+    assert(c.view == View::Wait && c.queued && wire::retryCalls == 1);
+    assert(!std::memcmp(sent.bytes + 4, c.outbox[0].sent.bytes + 4, 8));
+
+    wire::appendResult = wire::Progress::Complete;
+    wire::objectTask = 77;
+    wire::objectState = 9;
+    wire::objectText.assign(1, char(0xd0));
+    auto response = packet(Create, 77, 9, "object");
+    receive(11, 10, true, response.data(), response.size());
+    assert(c.view == View::Wait && c.outbox.size() == 1 && wire::repairCalls == 1 && !wire::acceptCalls);
+    wire::objectText = "Готово";
+    receive(11, 10, true, response.data(), response.size());
+    assert(c.view == View::Result && c.task == 77 && c.outbox.empty() && wire::acceptCalls == 1);
+    assert(c.body == "Готово");
+
+    c.started = std::numeric_limits<uint32_t>::max() - 1000;
+    c.failed = false;
+    now = c.started + TIMEOUT_MS - 1;
+    assert(!expired());
+    ++now;
+    assert(expired());
+
+    resetMocks();
+    c = Client{};
+    c.own = 10;
+    c.gateway = 11;
+    c.keyHash = 1234;
+    c.target = {99, "Project", 0, ""};
+    mesh.tx = false;
+    for (unsigned i = 0; i < 5; ++i)
+        request(mesh, Create, 99, 0, "queued");
+    assert(c.view == View::Outbox && c.outbox.size() == 5);
+    request(mesh, Create, 99, 0, "overflow");
+    assert(c.view == View::Error && c.outbox.size() == 5 && c.error == "Queue full. Open Link and queue.");
+    mesh.tx = true;
+    std::cout << "CHAOS queue/retry, invalid object, timeout rollover and capacity passed\n";
+}
+
+struct ChaosRandom {
+    uint32_t state;
+    uint32_t next()
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return state;
+    }
+};
+
+static void checkChaos(bool condition, uint32_t seed, unsigned step, const char *what)
+{
+    if (!condition) {
+        std::cerr << "MeshWork chaos seed=" << seed << " step=" << step << ": " << what << '\n';
+        std::abort();
+    }
+}
+
+static std::vector<uint8_t> mockResponse(ChaosRandom &rng)
+{
+    std::vector<uint8_t> result(c.frame.bytes, c.frame.bytes + wire::PREFIX);
+    result[3] = wire::CONTROL | c.op;
+    if (c.object) {
+        result.push_back(1);
+    } else if (c.op == Overview) {
+        result.insert(result.end(), {1, 2, 3, 4});
+    } else if (wire::isList(c.op)) {
+        const auto page = c.frame.bytes[16];
+        result.push_back(page);
+        result.push_back(page < 255 && (rng.next() & 1));
+        const unsigned count = 1 + rng.next() % 3;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint32_t id = (c.op == Spaces ? 90 : 40) + i;
+            for (unsigned b = 0; b < 4; ++b)
+                result.push_back(id >> (8 * b));
+            result.push_back(c.op == Approvals ? 5 : uint8_t(1 + rng.next() % 10));
+            const std::string name = i % 2 ? "Тест / Mac" : "Example / Mac";
+            result.push_back(name.size());
+            result.insert(result.end(), name.begin(), name.end());
+        }
+    } else {
+        const auto id = read32(c.frame.bytes + wire::PREFIX);
+        for (unsigned b = 0; b < 4; ++b)
+            result.push_back(id >> (8 * b));
+        result.push_back(c.op == Approval ? 5 : uint8_t(1 + rng.next() % 10));
+        const std::string body = c.op == Approval ? "Разрешить?\nПроверить изменения" : "Prompt\nОтвет готов";
+        result.insert(result.end(), body.begin(), body.end());
+    }
+    assert(result.size() <= wire::MAX_PACKET);
+    return result;
+}
+
+static void mockReceive(ChaosRandom &rng, uint32_t seed, unsigned step)
+{
+    auto response = mockResponse(rng);
+    const unsigned fault = rng.next() % 8;
+    if (fault < 4) {
+        const auto beforeView = c.view;
+        const auto beforeBody = c.body;
+        const auto beforeDetail = c.detail;
+        const auto beforeQueue = c.outbox.size();
+        const auto beforeAppends = wire::appendCalls;
+        if (fault == 3)
+            response[4] ^= 0x80;
+        receive(fault == 0 ? 12 : 11, fault == 1 ? 12 : 10, fault != 2, response.data(), response.size());
+        checkChaos(c.view == beforeView && c.body == beforeBody && c.detail == beforeDetail &&
+                       c.outbox.size() == beforeQueue && wire::appendCalls == beforeAppends,
+                   seed, step, "unauthenticated or mismatched response changed state");
+        return;
+    }
+    if (fault == 4) {
+        response.resize(wire::PREFIX);
+        response[3] = wire::ERROR_REPLY;
+        const std::string error = "Mock error / ошибка";
+        response.insert(response.end(), error.begin(), error.end());
+    } else if (c.object) {
+        const auto pick = rng.next() % 3;
+        wire::appendResult = pick == 0 ? wire::Progress::Invalid : pick == 1 ? wire::Progress::Advanced
+                                                                              : wire::Progress::Complete;
+        wire::repairable = rng.next() & 1;
+        wire::objectTask = c.op == Create ? 77 : c.task;
+        wire::objectState = uint8_t(1 + rng.next() % 10);
+        wire::objectText = (rng.next() % 8 == 0) ? std::string(1, char(0xd0)) : "Mock result\nОтвет готов";
+    }
+    receive(11, 10, true, response.data(), response.size());
+}
+
+static void checkState(uint32_t seed, unsigned step)
+{
+    checkChaos(unsigned(c.view) <= unsigned(View::Outbox), seed, step, "unknown view");
+    checkChaos(c.frame.size <= sizeof(c.frame.bytes), seed, step, "oversized request frame");
+    checkChaos(c.outbox.size() <= 5 && c.drafts.size() <= 8, seed, step, "queue or draft bound");
+    for (const auto &item : c.drafts) {
+        checkChaos(item.name.size() <= MAX_TEXT, seed, step, "draft length");
+        checkChaos(validText(reinterpret_cast<const uint8_t *>(item.name.data()), item.name.size()),
+                   seed, step, "invalid UTF-8 draft");
+    }
+    if (c.view == View::Main)
+        checkChaos(c.index < 5, seed, step, "main selection");
+    else if (c.view == View::Gateway || c.view == View::Detail)
+        checkChaos(c.index < 3, seed, step, "menu selection");
+    else if ((c.view == View::List || c.view == View::Nodes) && !c.rows.empty())
+        checkChaos(c.index < c.rows.size(), seed, step, "list selection");
+    else if (c.view == View::Outbox && !c.outbox.empty())
+        checkChaos(c.index < c.outbox.size(), seed, step, "queue selection");
+    const auto screen = captureScreen();
+    checkChaos(!screen.heading.empty(), seed, step, "empty screen heading");
+}
+
+static void seededChaos(TestMesh &mesh, uint32_t seed)
+{
+    ChaosRandom rng{seed};
+    constexpr uint32_t keys[] = {Up, Down, Left, Right, Enter, Escape, Backspace, Diacritic,
+                                 'd', 'n', 'r', 'A', 'a', 'q', '?', ' '};
+    constexpr uint32_t elapsedTimes[] = {0, 1, 17, 1000, TIMEOUT_MS, 120001, 0xfffffff0U};
+    std::array<unsigned, 14> visited{};
+    uint64_t trace = 1469598103934665603ULL;
+    unsigned step = 0;
+    for (unsigned episode = 0; episode < 18; ++episode) {
+        testClear();
+        resetMocks();
+        installPeer(mesh);
+        mesh.tx = true;
+        mesh.locked = false;
+        now = 100 + episode;
+        c.own = 10;
+        c.gateway = 11;
+        c.keyHash = 1234;
+        c.initialized = c.online = c.tx = true;
+        c.lastSeen = now;
+        c.target = {99, "Project", 0, ""};
+        wire::beginResult = true;
+        wire::repairable = true;
+        switch (episode) {
+        case 0:
+            show(View::Main);
+            break;
+        case 1:
+            request(mesh, Spaces);
+            break;
+        case 2:
+            mesh.tx = false;
+            request(mesh, Create, 99, 0, "Офлайн очередь");
+            mesh.tx = true;
+            break;
+        case 3:
+            previewStart();
+            break;
+        default:
+            assert(testView(episode - 4));
+            break;
+        }
+        ++visited[unsigned(c.view)];
+        const unsigned steps = episode < 4 ? 500 : 250;
+        for (unsigned i = 0; i < steps; ++i, ++step) {
+            const auto action = rng.next() % 12;
+            if (action < 7) {
+                key(mesh, keys[rng.next() % std::size(keys)]);
+            } else if (action == 7) {
+                now += elapsedTimes[rng.next() % std::size(elapsedTimes)];
+            } else if (action == 8 && c.view == View::Wait && !c.demo) {
+                const auto id = c.frame.packetId;
+                if (rng.next() & 1)
+                    take();
+                delivery((rng.next() & 1) ? 11 : 12, (rng.next() & 1) ? id : id ^ 2U, rng.next() & 1);
+            } else if (action == 9 && c.view == View::Wait && !c.demo) {
+                mockReceive(rng, seed, step);
+            } else if (action == 10) {
+                mesh.tx = rng.next() & 1;
+                mesh.locked = rng.next() % 5 == 0;
+                mesh.peers.at(11).user.publicKeyHash = (rng.next() % 6 == 0) ? 4321 : 1234;
+            } else {
+                key(mesh, (rng.next() & 1) ? Enter : Escape);
+            }
+            checkState(seed, step);
+            ++visited[unsigned(c.view)];
+            for (const uint64_t value : {uint64_t(action), uint64_t(c.view), uint64_t(c.index), uint64_t(c.line),
+                                         uint64_t(c.outbox.size()), uint64_t(c.drafts.size()), uint64_t(c.body.size()),
+                                         uint64_t(now), uint64_t(c.failed), uint64_t(c.queued), uint64_t(c.demo)})
+                trace = (trace ^ value) * 1099511628211ULL;
+        }
+    }
+    unsigned count = 0;
+    for (auto value : visited)
+        count += value != 0;
+    checkChaos(count == std::size(visited), seed, step, "not all views visited");
+    std::cout << "CHAOS seed=" << seed << " steps=" << step << " visited=" << count << "/14 trace=" << trace << '\n';
+    testClear();
+}
+#endif
+
+int main()
+{
+    TestMesh mesh;
+    c = Client{};
+    c.session = {42, "Session", 2, "Project"};
+    c.detail = "Question\nAnswer with Кириллица";
+    c.taskState = 2;
+    c.task = 42;
+    c.op = History;
+    c.body.reserve(8192);
+    while (c.body.size() < 8192)
+        c.body += "A long task response has words and text. Ответ готов.\n";
+    size_t end = 8192;
+    while (end && (uint8_t(c.body[end]) & 192) == 128)
+        --end;
+    c.body.resize(end);
+    c.body.append(8192 - c.body.size(), '.');
+    show(View::Reader);
+    uint64_t readerHash = 1469598103934665603ULL;
+    for (unsigned i = 0; i < 10; ++i) {
+        bool more = false;
+        const auto expected = legacyPage(c.body, 158, c.line, more);
+        bool actualMore = false;
+        const auto actual = visible(c.body, 158, c.line, actualMore);
+        assert(actual == expected && actualMore == more);
+        readerHash ^= labelHash(labels());
+        key(mesh, Right);
+    }
+    for (unsigned i = 0; i < 5; ++i)
+        key(mesh, Left);
+    assert(c.line == 5);
+    key(mesh, Enter);
+    assert(c.view == View::Detail);
+    assert(c.detail == "Question\nAnswer with Кириллица");
+#ifndef M9_BASELINE
+    assert(c.body.empty() && c.body.capacity() >= 8192);
+#endif
+    const auto detail = labels();
+    assert(std::find(detail.begin(), detail.end(), "Question") != detail.end());
+    assert(std::find(detail.begin(), detail.end(), "Answer with Кириллица") != detail.end());
+    std::cout << "CHECK reader " << readerHash << ' ' << labelHash(detail) << '\n';
+
+    c.body.assign(4096, 'W');
+    c.op = History;
+    show(View::Reader);
+    bool unused = false;
+    visible(c.body, 158, 10, unused);
+    const auto *sameAllocation = c.body.data();
+    c.body.assign(4096, 'i');
+    assert(c.body.data() == sameAllocation);
+    show(View::Reader);
+    bool expectedMore = false, actualMore = false;
+    const auto expectedPage = legacyPage(c.body, 158, 10, expectedMore);
+    assert(visible(c.body, 158, 10, actualMore) == expectedPage && actualMore == expectedMore);
+
+    c.op = Report;
+    c.body = "Finished.";
+    show(View::Result);
+    assert(resultBoxHeight() == 65);
+    auto shortResult = labels();
+    assert(std::find(shortResult.begin(), shortResult.end(), "Summary received") != shortResult.end());
+    c.body = "First line\nSecond line\nThird line\nFourth line";
+    show(View::Result);
+    assert(resultBoxHeight() == 135);
+    std::cout << "CHECK result " << labelHash(shortResult) << ' ' << labelHash(labels()) << '\n';
+
+    c.target = {7, "Project", 0, ""};
+    c.task = 0;
+    c.drafts.clear();
+    draft() = std::string(120, 'W') + "Русский текст";
+    show(View::Compose);
+    std::string composer = draft() + '_';
+    while (wrappedPrefix(composer, 292, 94) < composer.size())
+        composer.erase(0, nextChar(composer, 0));
+    auto composed = labels();
+    assert(std::find(composed.begin(), composed.end(), composer) != composed.end());
+    const auto before = draft();
+    key(mesh, Backspace);
+    assert(draft().size() == before.size() - 2);
+    composed = labels();
+    std::cout << "CHECK composer " << labelHash(composed) << '\n';
+
+    prepare(Read);
+    c.body = "unchanged";
+    c.detail = "old detail";
+    auto response = packet(Read, 42, 2, "Prompt\nResult");
+    receive(11, 10, false, response.data(), response.size());
+    receive(12, 10, true, response.data(), response.size());
+    receive(11, 12, true, response.data(), response.size());
+    auto badNonce = response;
+    badNonce[4] ^= 1;
+    receive(11, 10, true, badNonce.data(), badNonce.size());
+    auto badId = packet(Read, 43, 2, "other task");
+    receive(11, 10, true, badId.data(), badId.size());
+    auto badText = packet(Read, 42, 2, std::string(1, char(0xd0)));
+    receive(11, 10, true, badText.data(), badText.size());
+    assert(c.view == View::Wait && c.body == "unchanged" && c.detail == "old detail");
+    receive(11, 10, true, response.data(), response.size());
+    assert(c.view == View::Detail && c.detail == "Prompt\nResult");
+    std::cout << "CHECK read " << labelHash(labels()) << '\n';
+
+    prepare(Approval);
+    c.detail = "previous\nresponse";
+    response = packet(Approval, 42, 5, "Approve?\nPlease review");
+    receive(11, 10, true, response.data(), response.size());
+    assert(c.view == View::Review && c.body == "Approve?\nPlease review");
+    std::cout << "CHECK approval " << labelHash(labels()) << '\n';
+    key(mesh, Escape);
+    assert(c.view == View::Detail && c.detail == "previous\nresponse");
+
+    prepare(Approval);
+    response = packet(Approval, 42, 5, "Permission\nOne\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen");
+    receive(11, 10, true, response.data(), response.size());
+    assert(c.view == View::Review);
+    key(mesh, Right);
+    assert(c.line == 1 && !c.yes);
+    key(mesh, Right);
+    assert(c.yes);
+    std::cout << "CHECK approval pages " << labelHash(labels()) << '\n';
+    key(mesh, Left);
+    assert(!c.yes && c.line == 1);
+    key(mesh, Left);
+    assert(!c.yes && c.line == 0);
+
+    NodeRecord peer{};
+    peer.id = 11;
+    peer.hasKey = true;
+    peer.user.publicKeySize = 32;
+    peer.user.publicKeyHash = 1234;
+    mesh.peers.emplace(peer.id, peer);
+    c = Client{};
+    c.own = 10;
+    c.gateway = 11;
+    c.keyHash = 1234;
+    c.task = 42;
+    wire::cacheHit = true;
+    wire::cachedText = "Cached task result";
+    wire::cacheCalls = 0;
+    request(mesh, History, 42);
+    assert(wire::cacheCalls == 1 && c.cached && c.object && c.body == wire::cachedText && c.view == View::Reader);
+    std::cout << "CHECK cache " << labelHash(labels()) << '\n';
+    mesh.peers.at(11).user.publicKeyHash = 4321;
+    request(mesh, History, 42);
+    assert(wire::cacheCalls == 1 && c.view == View::Error && c.error == "Check TX and gateway key");
+
+    prepare(Report);
+    c.object = true;
+    wire::appendCalls = wire::repairCalls = 0;
+    wire::repairable = true;
+    response = packet(Report, 42, 9, "bad object");
+    receive(11, 10, false, response.data(), response.size());
+    assert(!wire::appendCalls && !wire::repairCalls);
+    receive(11, 10, true, response.data(), response.size());
+    assert(wire::appendCalls == 1 && wire::repairCalls == 1 && recovery == 1 && c.queued && c.view == View::Wait);
+    std::cout << "CHECK gates and recovery passed\n";
+#ifndef M9_BASELINE
+    renderEveryView();
+    queueAndRecovery(mesh);
+    const char *seedText = std::getenv("M9_MESHWORK_SEED");
+    if (seedText && *seedText) {
+        const auto seed = uint32_t(std::strtoul(seedText, nullptr, 0));
+        assert(seed);
+        seededChaos(mesh, seed);
+    } else {
+        for (uint32_t seed : {1U, 0x5eedU, 0xc0ffeeU, 0xdeadbeefU})
+            seededChaos(mesh, seed);
+    }
+#endif
+}

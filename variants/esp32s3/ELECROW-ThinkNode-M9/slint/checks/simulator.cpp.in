@@ -1,6 +1,7 @@
 // Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
 #include "../../FlipCtl.cpp"
 #include "file-source.h"
+#include "../Tools.h"
 #include "zeta-route.h"
 #include <cassert>
 #include <fstream>
@@ -19,11 +20,80 @@ struct TestMesh final : Mesh {
     bool mapDirty = true, virpazar = false, country = false;
     unsigned mapDraws = 0;
     geo::View &mapView() override { return camera; }
+    uint32_t revision = 1;
+    uint32_t nodeRevision() const override { return revision; }
+    void clearPeers()
+    {
+        peers.clear();
+        ++revision;
+    }
     bool localFix = true;
     uint32_t clock = 1700000000;
     Panel current = Panel::Home;
     uint32_t peer = 0;
-    bool locked = false;
+    bool locked = false, settingsLocked = false, pair = false, stress = false;
+    bool pairing() const override { return pair; }
+    std::string pairingCode() const override { return "123456"; }
+#include "config-sim.inc"
+    bool unlock(const std::string &value) override
+    {
+        if (testCode ? !gate.verify(value, testCode, now, false) : value != "1234")
+            return false;
+        settingsLocked = false;
+        return true;
+    }
+    struct Settings {
+        uint8_t screen_brightness = 179;
+        uint16_t screen_timeout = 60;
+        bool alert_enabled = true;
+    } settings;
+    unsigned role = 0, saves = 0, pings = 0;
+    uint32_t routeTarget = 0;
+    bool tracing = false;
+    bool gpsEnabled = true, tx = true, saveOk = true, gpsAvailable = true, routeAvailable = true;
+    tools::PacketLog packets;
+    mutable Action lastInfo = Action::Home;
+    tools::ActiveTools active;
+    unsigned detectorPings = 0, requests = 0;
+    bool clearToolStats() override { packets.clearStatistics(); return true; }
+    bool clearPacketLog() override { packets.clearLog(); return true; }
+    tools::ActiveTools *activeTools() override { return &active; }
+    bool detectorPing() override { ++detectorPings; return true; }
+    bool requestPosition(uint32_t, uint8_t) override { ++requests; return true; }
+    bool ping() { ++pings; return true; }
+    bool toggleGps()
+    {
+        if (gpsAvailable)
+            gpsEnabled = !gpsEnabled;
+        return gpsAvailable;
+    }
+    bool selectRole(unsigned id) { role = id; return true; }
+    bool saveSettings() { ++saves; return saveOk; }
+    bool startRoute(uint32_t id)
+    {
+        if (routeAvailable)
+            routeTarget = id;
+        return routeAvailable;
+    }
+    const tools::PacketLog *packetLog() const override { return &packets; }
+    tools::Stats toolStats() const override
+    {
+        return {packets.count(), unsigned(peers.size()), 300, 900, 250, 100, 742, mapDraws, 983, 1000, 15372, 61200, 6400};
+    }
+    std::string info(Action a) const override
+    {
+        lastInfo = a;
+        if (a == Action::Statistics)
+            return tools::Stats{packets.count(), unsigned(peers.size()), 300, 900, 250, 100, 742, mapDraws,
+                                983, 1000, 15372, 61200, 6400}.text();
+        if (a == Action::Packets)
+            return packets.text();
+        if (a == Action::Route)
+            return tracing ? "Tracing BRDG" : "Route to BRDG\nM9 > BRDG";
+        if (a == Action::Detector || a == Action::Scanner)
+            return tools::signals(a, status().own, peers);
+        return tools::deviceInfo(status(), peers.size(), packets.count(), 120, 6400);
+    }
     NodeStore::Records peers;
     ChatHistory chat;
     TestMesh()
@@ -51,12 +121,14 @@ struct TestMesh final : Mesh {
     }
     Status status() const override
     {
-        return {"EU_868", "LongFast", "CLIENT", "83%", "Podgorica M9", 10, clock, 2, 70, 60, camera.zoom(),
-                true, true, true, false, true, false, localFix};
+        constexpr const char *roles[] = {"CLIENT", "CLIENT_MUTE", "TRACKER", "LOST_AND_FOUND", "SENSOR", "TAK", "CLIENT_HIDDEN", "TAK_TRACKER"};
+        return {"EU_868", "LongFast", roles[role], "83%", "Podgorica M9", 10, clock, 2,
+                int(tools::brightnessPercent(settings.screen_brightness)), settings.screen_timeout, camera.zoom(),
+                gpsEnabled, settings.alert_enabled, tx, settingsLocked, true, false, localFix};
     }
     Panel panel() const override { return current; }
     const NodeStore::Records &nodes() const override { return peers; }
-    const char *channelName(uint32_t id) const override { return id == 0 ? "LongFast" : id == 3 ? "Team" : nullptr; }
+    const char *channelName(uint32_t id) const override { return id < names.size() && !names[id].empty() ? names[id].c_str() : nullptr; }
     ChannelKey channelKey(uint32_t id) const override { return id == 0 ? ChannelKey::Default : ChannelKey::Custom; }
     uint32_t chatId() const override { return peer; }
     unsigned chatCount() const override { return 1; }
@@ -81,12 +153,14 @@ struct TestMesh final : Mesh {
             assert(maps->open(camera));
         }
         assert(maps->render(pixels, camera, roads));
-        assert(file->reads <= (country ? 80u : 40u));
+        if (!stress)
+            assert(file->reads <= (country ? 80u : 40u));
         totalReads += file->reads + world.reads;
         totalBytes += file->bytes + world.bytes;
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-        printf("%s Z%d: %u reads, %u bytes, %lld us (host)\n", maps->title(), camera.zoom(),
-               file->reads + world.reads, file->bytes + world.bytes, (long long)us.count());
+        if (!stress)
+            printf("%s Z%d: %u reads, %u bytes, %lld us (host)\n", maps->title(), camera.zoom(),
+                   file->reads + world.reads, file->bytes + world.bytes, (long long)us.count());
         carto::legend(pixels, camera);
         return true;
     }
@@ -106,11 +180,17 @@ struct TestMesh final : Mesh {
         } else if (action == Action::Home) {
             maps.reset();
             current = Panel::Home;
-        } else
-            return false;
+        } else {
+            if (!tools::activate(action, id, status(), settings, *this))
+                return false;
+            lastInfo = action;
+        }
         return true;
     }
 };
+
+#include "screen-chaos.h"
+#include "tool-replay.h"
 
 int main(int argc, char **argv)
 {
@@ -118,14 +198,22 @@ int main(int argc, char **argv)
     std::filesystem::create_directories(argv[1]);
     TestMesh mesh;
     std::array<uint16_t, 320 * 240> pixels{};
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point started;
+    unsigned windows = 0;
+    uint64_t renderNs = 0, expandNs = 0;
     auto transfer = [&](const Raster &frame) {
+        const auto rendered = Clock::now();
+        renderNs += std::chrono::duration_cast<std::chrono::nanoseconds>(rendered - started).count();
         unsigned bytes = 0;
         frame.strips([&](unsigned x, unsigned y, unsigned w, unsigned h) {
+            ++windows;
             assert(w && h && x + w <= 320 && y + h <= 240 && h <= 12);
             for (unsigned j = y; j < y + h; ++j)
                 frame.expand(j, pixels.data() + 320 * j + x, x, w);
             bytes += w * h * 2;
         });
+        expandNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - rendered).count();
         // A simulated map background is solid blue under the dynamic markers.
         if (!mesh.file && mesh.panel() == Panel::Map && frame.map) {
             for (int y = 0; y < 181; ++y)
@@ -142,6 +230,7 @@ int main(int argc, char **argv)
     };
     auto step = [&](uint32_t key = 0, bool held = false) {
         now += 50;
+        started = Clock::now();
         const auto *frame = update(mesh, {key, held}, true);
         assert(frame);
         return transfer(*frame);
@@ -163,6 +252,7 @@ int main(int argc, char **argv)
     unsigned largest = 0;
     for (unsigned i = 0; i < 4; ++i) {
         now += 200;
+        started = Clock::now();
         if (const auto *frame = update(mesh))
             largest = std::max(largest, transfer(*frame));
     }
@@ -192,6 +282,35 @@ int main(int argc, char **argv)
     step(Down);
     step(Enter);
     save("nodes");
+    auto redraw = [&] {
+        started = Clock::now();
+        auto *frame = update(mesh, {}, true);
+        assert(frame);
+        return transfer(*frame);
+    };
+    {
+        const auto initial = pixels;
+        redraw();
+        assert(pixels == initial);
+        auto peer = mesh.peers.extract(12);
+        ++mesh.revision;
+        redraw();
+        assert(pixels != initial);
+        mesh.peers.insert(std::move(peer));
+        ++mesh.revision;
+        redraw();
+        assert(pixels == initial);
+        auto &heard = mesh.peers.at(12).lastHeard;
+        const auto original = heard;
+        heard = mesh.clock + 1;
+        ++mesh.revision;
+        redraw();
+        assert(pixels != initial);
+        heard = original;
+        ++mesh.revision;
+        redraw();
+        assert(pixels == initial);
+    }
     // The selector must follow the visible row after scrolling.
     const auto ink = pixels[0];
     assert(pixels[40 * 320 + 160] == ink && pixels[76 * 320 + 160] != ink);
@@ -202,6 +321,15 @@ int main(int argc, char **argv)
     save("filters");
     step(Down);
     step(Enter);
+    {
+        const auto online = pixels;
+        mesh.clock += 3661;
+        redraw();
+        assert(pixels != online);
+        mesh.clock -= 3661;
+        redraw();
+        assert(pixels == online);
+    }
     step(Enter);
     save("detail");
     step(Enter);
@@ -275,7 +403,7 @@ int main(int argc, char **argv)
     step(Enter);
     save("tools");
     step(HOME_KEY);
-    mesh.peers.clear();
+    mesh.clearPeers();
     step(Down);
     step(Down);
     step(Enter);
@@ -318,6 +446,8 @@ int main(int argc, char **argv)
         if (!mesh.country)
             assert(std::abs(center.x - city.x) < 0.0005 && std::abs(center.y - city.y) < 0.0005);
         auto place = [&](unsigned id, int lat, int lon) {
+            if (!mesh.peers.count(id))
+                ++mesh.revision;
             auto &n = mesh.peers[id];
             n.id = id;
             n.position = {lat, lon, 9};
@@ -367,7 +497,7 @@ int main(int argc, char **argv)
             save(((mesh.virpazar ? "virpazar" : "podgorica") + std::to_string(z)).c_str());
         }
 
-        mesh.peers.clear();
+        mesh.clearPeers();
         auto sample = [&](const char *name, int lat, int lon, int zoom) {
             mesh.camera.focus(geo::project(lat, lon));
             mesh.camera.setZoom(zoom);
@@ -384,6 +514,11 @@ int main(int argc, char **argv)
             sample("podgorica", 424417000, 192595000, 14);
             sample("zabljak", 431548000, 191215000, 13);
             sample("ulcinj", 419280000, 192040000, 13);
+            // Narrow water beside M-2 and the tip of a meadow near Zeta.
+            for (int z : {14, 15}) {
+                sample(z == 14 ? "zeta-water14" : "zeta-water15", 422865820, 191456460, z);
+                sample(z == 14 ? "zeta-meadow14" : "zeta-meadow15", 422989700, 191569600, z);
+            }
         }
         if (mesh.virpazar) {
             sample("skadar", 422699000, 191305000, 13);
@@ -402,6 +537,8 @@ int main(int argc, char **argv)
         const char *names[] = {"M9", "ECHO", "NOVA"};
         const auto draws = mesh.mapDraws;
         uint64_t bytes = 0;
+        windows = 0;
+        renderNs = expandNs = 0;
         for (int frame = 0; frame < 180; ++frame) {
             now += 950; // step() contributes the remaining 50 ms
             for (unsigned i = 0; i < std::size(demo::routes); ++i) {
@@ -426,6 +563,9 @@ int main(int argc, char **argv)
         assert(mesh.mapDraws == draws + 1);
         printf("Fleet: 180 frames, 1 background, %llu average SPI pixel bytes after first frame\n",
                (unsigned long long)(bytes / 179));
+
+        printf("Fleet CPU: %llu us render, %llu us expand, %u windows\n",
+               (unsigned long long)(renderNs / 1000), (unsigned long long)(expandNs / 1000), windows);
 
         // A pending follow request must not jump to the center of the IMG.
         const auto manual = mesh.camera.origin();
@@ -455,12 +595,14 @@ int main(int argc, char **argv)
 
         if (mesh.virpazar) {
             step(HOME_KEY);
-            mesh.peers.clear();
+            mesh.clearPeers();
             mesh.camera.setZoom(14);
             const demo::ZetaRoute route;
             const auto renderStart = mesh.mapDraws;
             mesh.totalReads = mesh.totalBytes = 0;
             uint64_t pixelBytes = 0;
+            windows = 0;
+            renderNs = expandNs = 0;
             unsigned frozenDraws = 0;
             geo::Point frozen{};
             constexpr int pan = 108, resume = 134;
@@ -492,12 +634,26 @@ int main(int argc, char **argv)
                 save(name);
             }
             assert(mesh.totalBytes <= (mesh.country ? 131072u : 65536u));
+            if (mesh.country)
+                assert(pixelBytes < 25000000);
+            printf("IMG cache: %u hits / %u requests\n", mesh.maps->hits(), mesh.maps->requests());
             assert(mesh.mapDraws - renderStart <= route.frames - (resume - pan) + 1);
             printf("Follow GPS: %.0f m, %d fixes, %u redraws, %u reads (%u bytes), %llu LCD bytes\n",
                    route.distance.back(), route.frames, mesh.mapDraws - renderStart, mesh.totalReads, mesh.totalBytes,
                    (unsigned long long)pixelBytes);
+            printf("Route CPU: %llu us render, %llu us expand, %u windows\n",
+                   (unsigned long long)(renderNs / 1000), (unsigned long long)(expandNs / 1000), windows);
         }
         mesh.maps.reset();
         mesh.file = nullptr;
     }
+    auto idle = [&] {
+        started = Clock::now();
+        const auto *frame = update(mesh);
+        if (frame)
+            transfer(*frame);
+        return frame != nullptr;
+    };
+    exerciseScreens(mesh, step, save, idle, argc == 3 ? argv[2] : nullptr);
+    replayTools(mesh, step, save, idle);
 }

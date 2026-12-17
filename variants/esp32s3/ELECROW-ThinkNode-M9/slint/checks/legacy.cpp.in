@@ -1,0 +1,199 @@
+// Pin the ESP32 MUI log layout, deletion semantics and bounded import selection.
+#include "../LegacyLog.h"
+#include "chaos.h"
+#include <cassert>
+#include <vector>
+
+using namespace flipctl::legacy;
+
+struct Reader {
+    std::vector<uint8_t> bytes;
+    size_t pos = 0;
+    size_t read(uint8_t *dst, size_t count)
+    {
+        count = std::min(count, bytes.size() - pos);
+        std::memcpy(dst, bytes.data() + pos, count);
+        pos += count;
+        return count;
+    }
+};
+
+static void put32(std::vector<uint8_t> &out, size_t at, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        out[at + i] = value >> (8 * i);
+}
+
+static std::vector<uint8_t> encode(const Record &record)
+{
+    std::vector<uint8_t> out(HEADER + record.text.size(), 0xaa);
+    out[0] = record.text.size();
+    out[1] = record.text.size() >> 8;
+    put32(out, 4, record.timestamp);
+    put32(out, 8, 0);
+    put32(out, 12, record.from);
+    put32(out, 16, record.to);
+    out[20] = record.channel;
+    out[21] = record.status;
+    out[22] = record.trash;
+    std::memcpy(out.data() + HEADER, record.text.data(), record.text.size());
+    return out;
+}
+
+static void checkLayout()
+{
+    uint32_t number = 0;
+    assert(logNumber("/messages/log_000123.log", number) && number == 123);
+    assert(logNumber("log_1234567.log", number) && number == 1234567);
+    assert(!logNumber("log_1.log", number) && !logNumber("log_000000.log", number));
+    assert(!logNumber("log_4294967296.log", number) && !logNumber("log_000001.log.tmp", number));
+    Record input{123456, 0x12345678, UINT32_MAX, 3, 4, false, "Привет 🌍"};
+    Reader reader{encode(input)};
+    Record output;
+    assert(read(reader, output) == Read::Record);
+    assert(same(input, output) && output.status == 4 && !output.trash);
+    assert(read(reader, output) == Read::End);
+
+    auto shortHeader = encode(input);
+    shortHeader.resize(HEADER - 1);
+    Reader partialHeader{shortHeader};
+    assert(read(partialHeader, output) == Read::Invalid);
+    auto shortBody = encode(input);
+    shortBody.pop_back();
+    Reader partialBody{shortBody};
+    assert(read(partialBody, output) == Read::Invalid);
+    auto malformed = encode(input);
+    malformed[0] = 233;
+    malformed[1] = 0;
+    Reader tooLong{malformed};
+    assert(read(tooLong, output) == Read::Invalid);
+    malformed = encode(input);
+    malformed[20] = 8;
+    Reader badChannel{malformed};
+    assert(read(badChannel, output) == Read::Invalid);
+    malformed = encode(input);
+    malformed[21] = 8;
+    Reader badStatus{malformed};
+    assert(read(badStatus, output) == Read::Invalid);
+    malformed = encode(input);
+    malformed[22] = 1;
+    Reader badTombstone{malformed};
+    assert(read(badTombstone, output) == Read::Invalid);
+    malformed = encode(input);
+    malformed[HEADER] = 0xff;
+    Reader badUtf8{malformed};
+    assert(read(badUtf8, output) == Read::Invalid);
+
+    input.text = std::string(217, 'a') + "🌍" + "tail";
+    Reader longText{encode(input)};
+    assert(read(longText, output) == Read::Record);
+    assert(output.text == std::string(217, 'a'));
+}
+
+static std::vector<Record> collect(const std::vector<Record> &records)
+{
+    Collector collector(10);
+    for (unsigned i = 0; i < records.size(); ++i)
+        assert(collector.recordDeletion(records[i], i + 1));
+    for (unsigned i = 0; i < records.size(); ++i)
+        collector.recordMessage(records[i], i + 1, [](const Record &) { return false; });
+    return collector.messages();
+}
+
+static void checkDeletionAndBounds()
+{
+    const std::vector<Record> records = {
+        {1, 10, UINT32_MAX, 1, 1, false, "old channel"},
+        {2, 20, 10, 0, 1, false, "old dm"},
+        {3, 10, UINT32_MAX, 1, 1, true, ""},
+        {4, 10, 20, 0, 1, true, ""},
+        {5, 21, UINT32_MAX, 1, 1, false, "new channel"},
+        {6, 10, 20, 0, 1, false, "new dm"},
+        {7, 30, 40, 0, 1, false, "not ours"},
+        {8, 10, UINT32_MAX, 1, 6, false, "deleted entry"},
+        {6, 10, 20, 0, 1, false, "new dm"},
+    };
+    const auto messages = collect(records);
+    assert(messages.size() == 2 && messages[0].text == "new channel" && messages[1].text == "new dm");
+    auto cleared = records;
+    cleared.push_back({0, 0, 0, 0, 1, true, ""});
+    assert(collect(cleared).empty());
+
+    std::vector<Record> many;
+    for (unsigned i = 0; i < 30; ++i)
+        many.push_back({i + 1, 10, UINT32_MAX, 0, 1, false, std::to_string(i)});
+    const auto limited = collect(many);
+    assert(limited.size() == MAX_RECORDS && limited.front().text == "10" && limited.back().text == "29");
+    Collector collector(10);
+    for (unsigned i = 0; i < MAX_DELETIONS; ++i)
+        assert(collector.recordDeletion({0, 10, 100 + i, 0, 1, true, ""}, i + 1));
+    assert(!collector.recordDeletion({0, 10, 5000, 0, 1, true, ""}, MAX_DELETIONS + 1));
+}
+
+static void chaos()
+{
+    Chaos rng(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const auto steps = Chaos::setting("M9_LEGACY_STEPS", 10000);
+    std::vector<Record> records;
+    for (rng.step = 0; rng.step < steps; ++rng.step) {
+        const uint32_t peer = 20 + rng.pick(8);
+        const uint8_t channel = rng.pick(3);
+        const bool broadcast = rng.pick(2);
+        const bool deletion = rng.pick(8) == 0;
+        records.push_back(
+            {rng.step + 1, 10, broadcast ? UINT32_MAX : peer, channel, 1, deletion, deletion ? "" : std::to_string(rng.step)});
+    }
+    const auto actual = collect(records);
+    std::vector<Record> expected;
+    for (const auto &record : records) {
+        if (record.trash) {
+            const auto chat = conversation(record);
+            std::erase_if(expected, [&](const Record &old) { return same(conversation(old), chat); });
+        } else {
+            expected.push_back(record);
+        }
+    }
+    if (expected.size() > MAX_RECORDS)
+        expected.erase(expected.begin(), expected.end() - MAX_RECORDS);
+    rng.check(actual.size() == expected.size(), "surviving record count");
+    for (size_t i = 0; i < actual.size(); ++i)
+        rng.check(same(actual[i], expected[i]), "deletion ordering");
+    std::printf("Legacy log seed=%u records=%u passed\n", rng.seed, steps);
+}
+
+static void checkStream()
+{
+    Reader source;
+    for (unsigned i = 0; i < 950; ++i) {
+        auto encoded = encode({i, 42, UINT32_MAX, 0, 1, false, std::string(1 + i % 219, 'z')});
+        source.bytes.insert(source.bytes.end(), encoded.begin(), encoded.end());
+    }
+    Stream stream;
+    unsigned reads = 0, records = 0;
+    for (;;) {
+        const auto before = reads, previous = records;
+        auto state = stream.step(
+            source.bytes.size(),
+            [&](auto *dst, size_t n) {
+                ++reads;
+                return source.read(dst, n);
+            },
+            [&](const Record &r) { return r.timestamp == records++; });
+        assert(reads - before <= 1 && records - previous <= 32);
+        if (state == Stream::State::Complete)
+            break;
+        assert(state == Stream::State::Pending && records > previous);
+    }
+    assert(records == 950 && reads < 35);
+    Stream bad;
+    assert(bad.step(50, [](auto *, size_t) { return 0u; }, [](auto &) { return true; }) == Stream::State::Failed);
+    printf("Legacy stream: %u records in %u bounded reads\n", records, reads);
+}
+
+int main()
+{
+    checkStream();
+    checkLayout();
+    checkDeletionAndBounds();
+    chaos();
+}

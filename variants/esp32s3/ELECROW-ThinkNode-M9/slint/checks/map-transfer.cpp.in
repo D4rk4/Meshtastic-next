@@ -1,0 +1,540 @@
+// Pin the map-only transfer policy, authentication, deadlines and rollback rules.
+// This host test uses memory-only sockets/files and never opens a network connection.
+#include "../MapTransfer.h"
+#include "chaos.h"
+#include <cassert>
+#include <cerrno>
+#include <climits>
+#include <deque>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#define M9_MAP_TRANSFER_TEST
+namespace concurrency {
+struct Lock {};
+struct LockGuard { explicit LockGuard(Lock *) {} };
+}
+static concurrency::Lock fakeLock;
+static concurrency::Lock *spiLock = &fakeLock;
+struct IPAddress {
+    std::array<uint8_t, 4> bytes{};
+    IPAddress() = default;
+    IPAddress(unsigned a, unsigned b, unsigned c, unsigned d) : bytes{uint8_t(a), uint8_t(b), uint8_t(c), uint8_t(d)} {}
+    uint8_t operator[](unsigned i) const { return bytes[i]; }
+    bool operator==(const IPAddress &) const = default;
+};
+struct FakeSocket {
+    int id;
+    IPAddress remote;
+    std::vector<uint8_t> input;
+    size_t cursor = 0;
+    std::string output;
+    bool peerClosed = false, serverClosed = false;
+};
+static std::map<int, std::shared_ptr<FakeSocket>> sockets;
+static std::map<unsigned, std::deque<int>> incoming;
+static std::set<unsigned> listening;
+static unsigned maxReply = UINT_MAX;
+static int nextSocket = 10;
+static constexpr int MSG_DONTWAIT = 1, MSG_PEEK = 2;
+static int fake_send(int fd, const void *bytes, size_t count, int)
+{
+    const auto it = sockets.find(fd);
+    if (it == sockets.end() || it->second->serverClosed || it->second->peerClosed) { errno = EPIPE; return -1; }
+    const size_t n = std::min<size_t>(count, maxReply);
+    it->second->output.append(static_cast<const char *>(bytes), n);
+    return int(n);
+}
+static int fake_recv(int fd, void *bytes, size_t count, int flags)
+{
+    const auto it = sockets.find(fd);
+    if (it == sockets.end() || it->second->serverClosed) { errno = EBADF; return -1; }
+    auto &s = *it->second;
+    const size_t n = std::min(count, s.input.size() - s.cursor);
+    if (n) {
+        std::memcpy(bytes, s.input.data() + s.cursor, n);
+        if (!(flags & MSG_PEEK)) s.cursor += n;
+        return int(n);
+    }
+    if (s.peerClosed) return 0;
+    errno = EAGAIN;
+    return -1;
+}
+struct WiFiClient {
+    std::shared_ptr<FakeSocket> socket;
+    explicit operator bool() const { return socket && !socket->serverClosed; }
+    int fd() const { return socket ? socket->id : -1; }
+    IPAddress remoteIP() const { return socket ? socket->remote : IPAddress{}; }
+    void stop() { if (socket) socket->serverClosed = true; socket.reset(); }
+};
+struct WiFiServer {
+    unsigned port;
+    bool running = false;
+    WiFiServer(IPAddress, unsigned p, unsigned) : port(p) {}
+    void begin() { running = listening.insert(port).second; }
+    void stop() { if (running) listening.erase(port); running = false; }
+    explicit operator bool() const { return running; }
+    WiFiClient accept()
+    {
+        if (!running || incoming[port].empty()) return {};
+        const int id = incoming[port].front(); incoming[port].pop_front();
+        return {sockets.at(id)};
+    }
+};
+static constexpr int WL_CONNECTED = 1, CARD_NONE = 0;
+static constexpr const char *FILE_READ = "r", *FILE_WRITE = "w";
+struct FakeWiFi {
+    bool connected = true;
+    IPAddress ip{10, 0, 0, 2};
+    int status() const { return connected ? WL_CONNECTED : 0; }
+    IPAddress localIP() const { return ip; }
+} WiFi;
+static uint32_t esp_random() { return 123456789; }
+struct FakeSD;
+struct File {
+    FakeSD *store = nullptr;
+    std::string path;
+    size_t position = 0;
+    bool opened = false, error = false;
+    explicit operator bool() const { return opened; }
+    bool seek(uint32_t offset) { position = offset; return opened; }
+    size_t size() const;
+    size_t read(uint8_t *bytes, size_t count);
+    size_t write(const uint8_t *bytes, size_t count);
+    void flush() {}
+    int getWriteError() const { return error; }
+    void close() { opened = false; }
+};
+struct FakeSD {
+    std::map<std::string, std::vector<uint8_t>> files;
+    std::set<std::string> directories{"/Garmin"};
+    bool card = true, failedWrite = false, failedInstall = false, forbidden = false;
+    bool allowed(const char *p)
+    {
+        const bool ok = !std::strcmp(p, flipctl::MapFiles::directory) || !std::strcmp(p, flipctl::MapFiles::current) ||
+                        !std::strcmp(p, flipctl::MapFiles::staging) || !std::strcmp(p, flipctl::MapFiles::previous);
+        forbidden |= !ok;
+        return ok;
+    }
+    int cardType() const { return card ? 1 : CARD_NONE; }
+    bool exists(const char *p) { return allowed(p) && (files.count(p) || directories.count(p)); }
+    bool mkdir(const char *p) { return allowed(p) && directories.insert(p).second; }
+    bool remove(const char *p) { return allowed(p) && files.erase(p); }
+    bool rename(const char *from, const char *to)
+    {
+        if (!allowed(from) || !allowed(to) || !files.count(from) || files.count(to) ||
+            (failedInstall && !std::strcmp(from, flipctl::MapFiles::staging))) return false;
+        files[to] = files[from]; files.erase(from); return true;
+    }
+    File open(const char *path, const char *mode)
+    {
+        if (!allowed(path)) return {};
+        if (!std::strcmp(mode, FILE_WRITE)) files[path].clear();
+        if (!files.count(path)) return {};
+        return {this, path, 0, true, false};
+    }
+} SD;
+size_t File::size() const { return opened ? store->files[path].size() : 0; }
+size_t File::read(uint8_t *bytes, size_t count)
+{
+    if (!opened || position > store->files[path].size()) return 0;
+    const size_t n = std::min(count, store->files[path].size() - position);
+    std::memcpy(bytes, store->files[path].data() + position, n); position += n; return n;
+}
+size_t File::write(const uint8_t *bytes, size_t count)
+{
+    if (!opened || store->failedWrite) { error = true; return 0; }
+    auto &contents = store->files[path];
+    if (contents.size() < position + count) contents.resize(position + count);
+    std::memcpy(contents.data() + position, bytes, count); position += count; return count;
+}
+#define send fake_send
+#define recv fake_recv
+#include "../MapTransferNative.inc"
+#undef send
+#undef recv
+
+using namespace flipctl;
+static MapTransfer::Reply command(MapTransfer &service, const char *input, uint32_t now = 0)
+{
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s", input);
+    return service.command(line, now);
+}
+struct FakeStore {
+    std::map<std::string, std::string> files;
+    unsigned mutation = 0, failAt = 0;
+    bool touchedOther = false;
+    bool permitted(const char *p)
+    {
+        const bool ok = !std::strcmp(p, MapFiles::current) || !std::strcmp(p, MapFiles::staging) ||
+                        !std::strcmp(p, MapFiles::previous);
+        touchedOther |= !ok;
+        return ok;
+    }
+    bool exists(const char *p) { return permitted(p) && files.count(p); }
+    bool rename(const char *from, const char *to)
+    {
+        if (!permitted(from) || !permitted(to) || ++mutation == failAt || !files.count(from) || files.count(to))
+            return false;
+        files[to] = files[from];
+        files.erase(from);
+        return true;
+    }
+    bool remove(const char *p)
+    {
+        if (!permitted(p) || ++mutation == failAt || !files.count(p))
+            return false;
+        files.erase(p);
+        return true;
+    }
+};
+
+static void authAndPaths()
+{
+    MapTransfer service;
+    assert(!service.start(0, 0, "192.168.1.5"));
+    assert(service.start(100, 12345678, "192.168.1.5"));
+    auto state = service.status();
+    assert(state.active && !std::strcmp(state.pin, "12345678") && !std::strcmp(state.address, "192.168.1.5"));
+    service.connect(100);
+    assert(command(service, "STOR gmapsupp.img").code == 530);
+    assert(command(service, "USER map").code == 331);
+    assert(command(service, "PASS 12345678").code == 230);
+    assert(command(service, "SYST").code == 215 && command(service, "TYPE I").code == 200);
+    assert(command(service, "TYPE A").code == 504 && command(service, "PWD").code == 257);
+    assert(command(service, "CWD /Garmin").code == 250 && command(service, "CWD .").code == 250);
+    for (const char *bad : {"CWD /", "CWD ..", "CWD /keys", "CWD /Garmin/../keys"})
+        assert(command(service, bad).code == 550);
+    for (const char *bad : {"LIST", "NLST", "MLSD", "RETR gmapsupp.img", "DELE gmapsupp.img", "RNFR gmapsupp.img",
+                            "RNTO other", "PORT 1,2,3,4,0,1", "APPE gmapsupp.img", "REST 0", "SIZE gmapsupp.img"})
+        assert(command(service, bad).code == 502);
+    assert(command(service, "STOR gmapsupp.img").code == 425);
+    assert(command(service, "PASV").action == MapTransfer::Action::Passive);
+    for (const char *bad : {"STOR ../keys/secret", "STOR /keys/secret", "STOR .m9map.prev", "STOR .m9map.part",
+                            "STOR /Garmin/../keys/secret", "STOR gmapsupp.img/../x", "STOR Gmapsupp.img"})
+        assert(command(service, bad).code == 550);
+    assert(command(service, "STOR gmapsupp.img").action == MapTransfer::Action::Store);
+    service.beginData(200);
+    assert(command(service, "DELE /keys/private").code == 450);
+    assert(service.dataBytes(1024, 201) && service.status().bytes == 1024);
+    assert(!service.dataBytes(MapTransfer::maxBytes, 202));
+    service.finished(true);
+    assert(service.status().phase == MapTransferPhase::Complete);
+    assert(command(service, "EPSV").action == MapTransfer::Action::ExtendedPassive);
+    assert(command(service, "STOR /Garmin/gmapsupp.img").action == MapTransfer::Action::Store);
+    service.stop();
+    state = service.status();
+    assert(!state.active && !state.pin[0] && !state.address[0] && state.phase == MapTransferPhase::Stopped);
+}
+
+static void limits()
+{
+    MapTransfer service;
+    const uint32_t start = UINT32_MAX - 1000;
+    assert(service.start(start, 12345678, "10.0.0.2"));
+    service.connect(start);
+    assert(!service.controlExpired(start + MapTransfer::controlIdleMs - 1));
+    assert(service.controlExpired(start + MapTransfer::controlIdleMs));
+    assert(!service.serviceExpired(start + MapTransfer::serviceMs - 1));
+    assert(service.serviceExpired(start + MapTransfer::serviceMs));
+    assert(command(service, "USER map").code == 331);
+    assert(command(service, "PASS wrong").code == 530);
+    service.disconnect();
+    service.connect(5);
+    assert(command(service, "USER map").code == 331);
+    assert(command(service, "PASS wrong").code == 530);
+    assert(command(service, "USER map").code == 331);
+    assert(command(service, "PASS wrong").action == MapTransfer::Action::Stop);
+    assert(!service.active() && service.status().error == MapTransferError::Authentication && !service.status().pin[0]);
+    assert(service.start(10, 12345678, "10.0.0.2"));
+    service.connect(10);
+    assert(command(service, "USER map").code == 331 && command(service, "PASS 12345678").code == 230);
+    assert(command(service, "PASV").code == 227 && command(service, "STOR gmapsupp.img").code == 150);
+    service.beginData(UINT32_MAX - 500);
+    assert(!service.dataExpired(uint32_t(UINT32_MAX - 500 + MapTransfer::dataIdleMs - 1)));
+    assert(service.dataExpired(uint32_t(UINT32_MAX - 500 + MapTransfer::dataIdleMs)));
+    assert(service.dataBytes(MapTransfer::maxBytes, 0));
+    assert(!service.dataBytes(1, 0));
+}
+
+static void files()
+{
+    FakeStore fresh;
+    fresh.files[MapFiles::staging] = "new";
+    fresh.files["/keys/private"] = "untouched";
+    assert(MapFiles::commit(fresh) == MapFiles::Commit::Complete);
+    assert(fresh.files[MapFiles::current] == "new" && fresh.files["/keys/private"] == "untouched" && !fresh.touchedOther);
+    for (unsigned fail = 0; fail <= 4; ++fail) {
+        FakeStore store;
+        store.files[MapFiles::current] = "old";
+        store.files[MapFiles::staging] = "new";
+        store.files["/keys/private"] = "untouched";
+        store.failAt = fail;
+        const auto result = MapFiles::commit(store);
+        assert(store.files["/keys/private"] == "untouched" && !store.touchedOther);
+        if (result == MapFiles::Commit::Complete || result == MapFiles::Commit::PreviousRetained)
+            assert(store.files[MapFiles::current] == "new");
+        else
+            assert((store.files.count(MapFiles::current) && store.files[MapFiles::current] == "old") ||
+                   (store.files.count(MapFiles::previous) && store.files[MapFiles::previous] == "old"));
+    }
+    FakeStore recovery;
+    recovery.files[MapFiles::previous] = "old";
+    recovery.files[MapFiles::staging] = "partial";
+    assert(MapFiles::recover(recovery));
+    assert(recovery.files[MapFiles::current] == "old" && !recovery.files.count(MapFiles::previous) &&
+           !recovery.files.count(MapFiles::staging));
+    recovery.files[MapFiles::previous] = "older";
+    assert(!MapFiles::recover(recovery));
+    assert(recovery.files[MapFiles::current] == "old" && recovery.files[MapFiles::previous] == "older");
+}
+
+struct ImageSource {
+    std::vector<uint8_t> data;
+    unsigned reads = 0;
+    uint32_t size() const { return data.size(); }
+    bool read(uint32_t offset, uint8_t *out, size_t count)
+    {
+        ++reads;
+        if (offset > data.size() || count > data.size() - offset) return false;
+        std::memcpy(out, data.data() + offset, count);
+        return true;
+    }
+};
+
+static MapImageCheck::State validate(ImageSource &source)
+{
+    MapImageCheck check;
+    auto state = MapImageCheck::State::Pending;
+    for (unsigned i = 0; i < 4096 && state == MapImageCheck::State::Pending; ++i) {
+        const auto before = source.reads;
+        state = check.advance(source);
+        assert(source.reads - before <= 1);
+    }
+    return state;
+}
+
+static void images()
+{
+    const char *path = std::getenv("M9_BASEMAP");
+    if (!path) path = "../../maps/world/gmapbmap.img";
+    std::ifstream in(path, std::ios::binary);
+    assert(in);
+    ImageSource original;
+    original.data.assign(std::istreambuf_iterator<char>(in), {});
+    assert(validate(original) == MapImageCheck::State::Valid);
+    auto bad = original;
+    bad.data[16] ^= 1;
+    assert(validate(bad) == MapImageCheck::State::Invalid);
+    bad = original;
+    bad.data.resize(1000);
+    assert(validate(bad) == MapImageCheck::State::Invalid);
+    bad = original;
+    bad.data.resize(bad.data.size() - 4096);
+    assert(validate(bad) == MapImageCheck::State::Invalid);
+    bad = original;
+    const auto block = uint32_t(1) << (bad.data[97] + bad.data[98]);
+    size_t dir = bad.data[64] * 512;
+    while (dir + 512 <= bad.data.size() && std::memcmp(bad.data.data() + dir + 9, "TRE", 3)) dir += 512;
+    assert(dir + 512 <= bad.data.size());
+    const size_t tre = (bad.data[dir + 32] + 256 * bad.data[dir + 33]) * block;
+    const size_t levels = bad.data[tre + 33] | size_t(bad.data[tre + 34]) << 8 |
+                          size_t(bad.data[tre + 35]) << 16 | size_t(bad.data[tre + 36]) << 24;
+    bad.data[tre + levels + 1] = 11;
+    assert(validate(bad) == MapImageCheck::State::Invalid);
+}
+
+static std::shared_ptr<FakeSocket> connectFake(unsigned port, IPAddress remote = IPAddress(10, 0, 0, 3))
+{
+    auto peer = std::make_shared<FakeSocket>();
+    peer->id = nextSocket++;
+    peer->remote = remote;
+    sockets[peer->id] = peer;
+    incoming[port].push_back(peer->id);
+    return peer;
+}
+
+static void resetFake()
+{
+    sockets.clear(); incoming.clear(); listening.clear();
+    nextSocket = 10;
+    maxReply = 3;
+    WiFi = {};
+    SD = {};
+    SD.files["/keys/private"] = {1, 2, 3};
+}
+
+static void pollFake(MapTransferNative &server, uint32_t &now)
+{
+    now += 20;
+    server.poll(now);
+    assert(!SD.forbidden);
+    assert((SD.files["/keys/private"] == std::vector<uint8_t>{1, 2, 3}));
+}
+
+static void expectFake(MapTransferNative &server, uint32_t &now, const std::shared_ptr<FakeSocket> &control,
+                       const char *request, const char *response)
+{
+    const auto offset = control->output.size();
+    control->input.insert(control->input.end(), request, request + std::strlen(request));
+    for (unsigned i = 0; i < 1000 && control->output.find(response, offset) == std::string::npos; ++i)
+        pollFake(server, now);
+    assert(control->output.find(response, offset) != std::string::npos);
+}
+
+static std::shared_ptr<FakeSocket> loginFake(MapTransferNative &server, uint32_t &now)
+{
+    assert(server.start(now));
+    const auto pin = std::string(server.status().pin);
+    auto control = connectFake(MapTransfer::controlPort);
+    for (unsigned i = 0; i < 1000 && control->output.find("220 ") == std::string::npos; ++i)
+        pollFake(server, now);
+    assert(control->output.find("220 ") != std::string::npos);
+    expectFake(server, now, control, "USER map\r\n", "331 ");
+    const auto password = "PASS " + pin + "\r\n";
+    expectFake(server, now, control, password.c_str(), "230 ");
+    return control;
+}
+
+static std::vector<uint8_t> baseImage()
+{
+    const char *path = std::getenv("M9_BASEMAP");
+    if (!path) path = "../../maps/world/gmapbmap.img";
+    std::ifstream in(path, std::ios::binary);
+    assert(in);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+static void adapter()
+{
+    {
+        resetFake();
+        uint32_t now = 0;
+        MapTransferNative server;
+        SD.files[MapFiles::current] = {'o', 'l', 'd'};
+        auto control = loginFake(server, now);
+        expectFake(server, now, control, "PASV\r\n", "227 ");
+        auto foreign = connectFake(MapTransfer::passivePort, IPAddress(10, 0, 0, 4));
+        auto data = connectFake(MapTransfer::passivePort);
+        auto image = baseImage();
+        image.resize((image.size() + 16383) & ~size_t(16383));
+        data->input = image;
+        data->peerClosed = true;
+        expectFake(server, now, control, "STOR gmapsupp.img\r\n", "150 ");
+        uint32_t previous = server.status().bytes;
+        for (unsigned i = 0; i < 10000 && server.status().active; ++i) {
+            pollFake(server, now);
+            const auto bytes = server.status().bytes;
+            assert(bytes - previous <= 4 * 4096);
+            previous = bytes;
+        }
+        assert(foreign->serverClosed && data->serverClosed && control->serverClosed);
+        assert(!server.status().active && server.status().phase == MapTransferPhase::Complete);
+        assert(server.status().error == MapTransferError::None && server.status().bytes == image.size());
+        assert(!server.status().pin[0] && !server.status().address[0]);
+        assert(control->output.find("226 ") != std::string::npos && listening.empty());
+        assert(SD.files[MapFiles::current] == image && !SD.files.count(MapFiles::staging) && !SD.files.count(MapFiles::previous));
+        server.stop();
+    }
+    {
+        resetFake();
+        uint32_t now = 0;
+        MapTransferNative server;
+        assert(server.start(now));
+        auto control = connectFake(MapTransfer::controlPort);
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            expectFake(server, now, control, "USER map\r\n", "331 ");
+            if (attempt < 2) expectFake(server, now, control, "PASS 00000000\r\n", "530 ");
+            else {
+                const char *pass = "PASS 00000000\r\n";
+                control->input.insert(control->input.end(), pass, pass + std::strlen(pass));
+                for (unsigned i = 0; i < 1000 && server.status().active; ++i) pollFake(server, now);
+            }
+        }
+        assert(!server.status().active && server.status().error == MapTransferError::Authentication);
+        assert(control->serverClosed && listening.empty() && !server.status().pin[0]);
+    }
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        resetFake();
+        uint32_t now = 0;
+        MapTransferNative server;
+        SD.files[MapFiles::current] = {'o', 'l', 'd'};
+        auto control = loginFake(server, now);
+        expectFake(server, now, control, "PASV\r\n", "227 ");
+        std::shared_ptr<FakeSocket> data;
+        if (mode != 0) {
+            data = connectFake(MapTransfer::passivePort);
+            data->input = mode == 3 ? baseImage() : std::vector<uint8_t>{1, 2, 3};
+            data->peerClosed = mode != 1;
+        }
+        if (mode == 3) SD.failedInstall = true;
+        expectFake(server, now, control, "STOR /Garmin/gmapsupp.img\r\n", "150 ");
+        if (mode == 0) now += MapTransfer::dataIdleMs;
+        if (mode == 1) control->peerClosed = true;
+        for (unsigned i = 0; i < 10000; ++i) {
+            pollFake(server, now);
+            if ((mode == 1 && control->serverClosed) ||
+                (mode != 1 && server.status().phase == MapTransferPhase::Ready)) break;
+        }
+        if (mode == 0) assert(server.status().error == MapTransferError::Timeout);
+        if (mode == 1) assert(control->serverClosed);
+        if (mode == 2) assert(server.status().error == MapTransferError::InvalidMap);
+        if (mode == 3) assert(server.status().error == MapTransferError::Storage);
+        assert((SD.files[MapFiles::current] == std::vector<uint8_t>{'o', 'l', 'd'}));
+        assert(!SD.files.count(MapFiles::staging) && !SD.files.count(MapFiles::previous));
+        server.stop();
+        assert(listening.empty());
+    }
+    {
+        resetFake();
+        uint32_t now = 0;
+        SD.files[MapFiles::previous] = {'o', 'l', 'd'};
+        SD.files[MapFiles::staging] = {'b', 'a', 'd'};
+        MapTransferNative server;
+        assert(server.start(now));
+        assert((SD.files[MapFiles::current] == std::vector<uint8_t>{'o', 'l', 'd'}));
+        assert(!SD.files.count(MapFiles::previous) && !SD.files.count(MapFiles::staging));
+        WiFi.connected = false;
+        pollFake(server, now);
+        assert(!server.status().active && server.status().error == MapTransferError::Network && listening.empty());
+        assert(!server.status().pin[0] && !server.status().address[0]);
+    }
+    std::puts("Map transfer adapter passed (in-memory sockets and files)");
+}
+
+static void chaos()
+{
+    Chaos chaos(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    MapTransfer service;
+    assert(service.start(0, 12345678, "10.0.0.2"));
+    service.connect(0);
+    assert(command(service, "USER map").code == 331 && command(service, "PASS 12345678").code == 230);
+    for (chaos.step = 0; chaos.step < 10000; ++chaos.step) {
+        char line[128];
+        const unsigned n = chaos.pick(sizeof(line) - 1);
+        for (unsigned i = 0; i < n; ++i) line[i] = char(32 + chaos.pick(95));
+        line[n] = 0;
+        const auto result = service.command(line, chaos.step);
+        chaos.check(result.action != MapTransfer::Action::Store, "random command accepted a path");
+        if (!service.active()) break;
+    }
+    std::printf("Map transfer chaos seed=%u steps=%u passed\n", chaos.seed, chaos.step);
+}
+int main(int argc, char **argv)
+{
+    authAndPaths(); limits(); files(); images(); adapter(); chaos();
+    if (argc > 1) {
+        std::ifstream in(argv[1], std::ios::binary);
+        assert(in);
+        ImageSource image;
+        image.data.assign(std::istreambuf_iterator<char>(in), {});
+        assert(validate(image) == MapImageCheck::State::Valid);
+        std::printf("Detail IMG accepted (%u bytes)\n", image.size());
+    }
+}

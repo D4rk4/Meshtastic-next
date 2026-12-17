@@ -15,6 +15,11 @@ SLINT = {
     "Map": "keyboard_lang",
     "Settings": "settings_animated",
     "Tool": "apps_animated",
+    "Info": "info_icon",
+    "Wifi": "wifi",
+    "Card": "sdcard",
+    "Folder": "folder",
+    "Remove": "kill_app",
     "Screen": "display",
     "Power": "power_settings",
     "Alert": "haptics_leds",
@@ -25,6 +30,10 @@ SLINT = {
     "Bolt": "charging_status_bar",
 }
 APPS = {
+    "Tone": "tone-lab",
+    "Keyboard": "usb-keyboard-touchpad",
+    "Theme": "dither-test",
+    "Speed": "speedtest",
     "Chat": "hello",
     "Detector": "radio-detector",
     "Scanner": "wifi-scanner",

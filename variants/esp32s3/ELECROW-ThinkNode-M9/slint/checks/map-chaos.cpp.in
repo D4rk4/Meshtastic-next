@@ -1,0 +1,113 @@
+// Randomize camera motion and storage failures. Warm rendering, including
+// translated terrain, must match a fresh reader for every camera state.
+#include "file-source.h"
+#include "chaos.h"
+
+using namespace flipctl;
+
+struct Media final : carto::Source {
+    FileSource &file;
+    int remaining = -1;
+    unsigned failures = 0;
+    explicit Media(FileSource &source) : file(source) {}
+    uint32_t size() const override { return file.size(); }
+    bool read(uint32_t pos, uint8_t *dst, size_t count) override
+    {
+        if (!remaining) {
+            ++failures;
+            return false;
+        }
+        if (remaining > 0)
+            --remaining;
+        return file.read(pos, dst, count);
+    }
+};
+
+static void failures(Chaos &test, FileSource &world, FileSource &country)
+{
+    FileSource empty;
+    geo::View camera;
+    camera.focus(geo::project(422462724, 190906057));
+    camera.setZoom(14);
+    camera.follow();
+    MapPixels expected{}, out{};
+    carto::MapSet worldOnly(world, empty);
+    test.check(worldOnly.open(camera) && worldOnly.render(expected, camera, nullptr), "base unavailable");
+    Media base(world);
+    base.remaining = 0;
+    carto::MapSet noStorage(base, empty);
+    test.check(!noStorage.open(camera) || !noStorage.render(out, camera, nullptr), "missing media accepted");
+    base.remaining = -1;
+    carto::MapSet remounted(base, empty);
+    test.check(remounted.open(camera) && remounted.render(out, camera, nullptr), "base remount");
+    test.check(!memcmp(&expected, &out, sizeof(out)), "remount changed pixels");
+    if (!country.size())
+        return;
+    Media card(country);
+    carto::Roads roads;
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        card.remaining = attempt < 4 ? 0 : -1;
+        const auto prior = card.failures;
+        carto::MapSet maps(world, card);
+        test.check(maps.open(camera), "open fallback");
+        card.remaining = test.pick(8);
+        test.check(maps.render(out, camera, &roads), "read failure fallback");
+        test.check(card.failures > prior && !maps.detailed(), "SD failure not exercised");
+        test.check(!memcmp(&expected, &out, sizeof(out)), "partly painted SD on fallback");
+        test.check(camera.following() && camera.zoom() == 14, "lost tracking after I/O error");
+    }
+    card.remaining = -1;
+    carto::MapSet recovered(world, card);
+    test.check(recovered.open(camera) && recovered.render(out, camera, &roads) && recovered.detailed(), "SD remount");
+    printf("Storage: 16 SD failures, world fallback and remount passed\n");
+}
+
+int main(int argc, char **argv)
+{
+    FileSource world("../../maps/world/gmapbmap.img"), card;
+    if (argc > 1)
+        card = FileSource(argv[1]);
+    Chaos chaos(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const auto steps = Chaos::setting("M9_MAP_STEPS", 250);
+    std::fprintf(stderr, "Map chaos seed=%u steps=%u\n", chaos.seed, steps);
+    failures(chaos, world, card);
+    geo::View view;
+    carto::MapSet warm(world, card);
+    assert(warm.open(view));
+    carto::Roads roads;
+    MapPixels actual{}, expected{};
+    unsigned details = 0;
+    constexpr int sites[][2] = {{422462724,190906057}, {424417000,192595000}, {424345000,187667000},
+                               {431548000,191215000}, {419280000,192040000}, {0,1799999000},
+                               {-850511288,0}, {850511288,0}, {423000000,181600000}};
+    for (; chaos.step < steps; ++chaos.step) {
+        if (chaos.step < 19) {
+            view.focus(geo::project(sites[0][0], sites[0][1]));
+            view.setZoom(1 + chaos.step);
+        } else {
+            const auto &p = sites[chaos.pick(std::size(sites))];
+            const int delta = chaos.pick(2) ? -32 : 32;
+            switch (chaos.pick(10)) {
+            case 0: view.follow(); view.fix(geo::project(p[0], p[1])); break;
+            case 1: view.focus(geo::project(p[0], p[1])); break;
+            case 2: view.setZoom(int(chaos.pick(27)) - 3); break;
+            case 3: view.setZoom(7 + chaos.pick(3)); break;
+            case 4: view.pan(0, delta); break;
+            case 5: view.pan(delta, -delta); break;
+            case 6: view.pan(1, 0); break;
+            default: view.pan(delta, 0); break;
+            }
+        }
+        carto::MapSet cold(world, card);
+        chaos.check(cold.open(view), "fresh reader failed");
+        chaos.check(cold.render(expected, view, &roads), "fresh render failed");
+        chaos.check(warm.render(actual, view, &roads), "warm render failed");
+        chaos.check(cold.detailed() == warm.detailed(), "wrong source selected");
+        if (std::memcmp(&actual, &expected, sizeof(actual))) {
+            std::fprintf(stderr, "Z%d %.15f %.15f\n", view.zoom(), view.origin().x, view.origin().y);
+            chaos.check(false, "cached terrain differs");
+        }
+        details += warm.detailed();
+    }
+    printf("Map chaos: seed=%u frames=%u detailed=%u reused=%u\n", chaos.seed, steps, details, warm.reusedPans());
+}

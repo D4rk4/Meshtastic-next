@@ -6,7 +6,10 @@
 
 namespace flipctl
 {
-namespace carto { class Roads; }
+namespace carto
+{
+class Roads;
+}
 class VectorMap
 {
     struct Archive;
@@ -20,6 +23,7 @@ class VectorMap
     void release();
     const char *title() const;
     geo::View view;
+    uint32_t cacheHits = 0, cacheRequests = 0, redraws = 0;
     bool focus(const NodeStore::Records &nodes, uint32_t id);
     bool draw(MapPixels &pixels, bool reset, carto::Roads *roads);
 };

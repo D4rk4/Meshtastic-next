@@ -1,0 +1,100 @@
+// Exercise the real screen controller with a fake radio and a one-pixel Slint writer.
+// This host test never opens hardware or transmits packets.
+#define M9_SIM_TEST
+#include "../../FlipCtl.cpp"
+#include <cassert>
+#include <cstdio>
+
+using namespace flipctl;
+static uint32_t now;
+uint32_t flipctl::ticks() { return now; }
+
+namespace flipctl::meshwork
+{
+void open(Mesh &) {}
+void closeDemo() {}
+bool key(Mesh &, uint32_t) { return false; }
+void draw(slint::ListFrame &) {}
+const char *summary() { return "Ready"; }
+}
+extern "C" void *m9_create() { static int display; return &display; }
+extern "C" bool m9_render(void *, const slint::Frame *, void *target, slint::LineWriter write)
+{
+    const uint16_t pixel = 0xfc00;
+    write(target, 0, 0, &pixel, 1);
+    return true;
+}
+struct TestMesh final : Mesh {
+    NodeStore::Records peers;
+    geo::View camera;
+    Panel current = Panel::Home;
+    bool settingsLocked = false, locked = false, pair = false, tx = true;
+    unsigned protectionBits = 0, detectorPings = 0, requests = 0;
+    AccessGate gate;
+    tools::ActiveTools active;
+    tools::PacketLog packets;
+    uint32_t revision = 1;
+    mutable Action lastInfo = Action::Home;
+    TestMesh()
+    {
+        for (unsigned i = 0; i < 7; ++i) {
+            NodeRecord node{};
+            node.id = 10 + i;
+            std::snprintf(node.user.short_name, sizeof(node.user.short_name), "N%u", i);
+            node.rssi = -90 - int(i);
+            node.snr = 8;
+            node.hopsAway = i % 3;
+            node.lastHeard = 1700000000;
+            node.position = {424400000 + int(i) * 6500, 192600000, 9};
+            peers.emplace(node.id, node);
+        }
+    }
+    Status status() const override
+    {
+        return {"EU_868", "LongFast", "CLIENT", "83%", "M9", 10, 1700000000, 0,
+                70, 60, 13, true, true, tx, settingsLocked, true, false, true};
+    }
+    Panel panel() const override { return current; }
+    uint32_t nodeRevision() const override { return revision; }
+    const NodeStore::Records &nodes() const override { return peers; }
+    const char *channelName(uint32_t id) const override { return id == 0 ? "Primary" : nullptr; }
+    ChannelKey channelKey(uint32_t) const override { return ChannelKey::None; }
+    uint32_t chatId() const override { return 0; }
+    unsigned chatCount() const override { return 0; }
+    uint32_t chatAt(unsigned) const override { return UINT32_MAX; }
+    const ChatHistory *history(uint32_t) const override { return nullptr; }
+    const char *reply(unsigned) const override { return nullptr; }
+    bool send(uint32_t, const std::string &) override { assert(false); return false; }
+    geo::View &mapView() override { return camera; }
+    bool drawMap(MapPixels &, bool, carto::Roads *) override { return false; }
+    bool screenLocked() const override { return gate.screenLocked(protectionBits & 1); }
+    bool pairing() const override { return pair; }
+    std::string pairingCode() const override { return "123456"; }
+    bool redacted() const override { return locked; }
+    tools::ActiveTools *activeTools() override { return &active; }
+    bool detectorPing() override { ++detectorPings; return true; }
+    bool requestPosition(uint32_t, uint8_t) override { ++requests; return true; }
+    bool clearToolStats() override { packets.clearStatistics(); return true; }
+    bool clearPacketLog() override { packets.clearLog(); return true; }
+    const tools::PacketLog *packetLog() const override { return &packets; }
+    tools::Stats toolStats() const override { return {}; }
+    std::string info(Action action) const override { lastInfo = action; return {}; }
+    bool act(Action action, uint32_t = 0) override
+    {
+        if (action == Action::Home) current = Panel::Home;
+        else lastInfo = action;
+        return !settingsLocked;
+    }
+};
+#include "active-tools-ui.h"
+int main()
+{
+    TestMesh mesh;
+    auto step = [&](uint32_t key = 0, bool held = false) {
+        now += 50;
+        assert(update(mesh, {key, held}, true));
+        return 0u;
+    };
+    auto save = [](const char *) {};
+    testActiveTools(mesh, step, save);
+}

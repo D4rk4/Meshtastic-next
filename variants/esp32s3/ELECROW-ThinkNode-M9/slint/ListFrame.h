@@ -1,6 +1,9 @@
 #pragma once
 #include "../FlipCtlPaint.h"
 #include "Frame.h"
+#include "Translations.h"
+#include <algorithm>
+#include <string_view>
 #include <vector>
 
 namespace flipctl::slint
@@ -17,10 +20,27 @@ struct ListFrame {
     };
     Row data[6];
 
-    ListFrame(slint::Frame &f, std::array<Icon, 6> &symbols) : frame(f), icons(symbols)
+    struct Storage {
+        std::vector<Block> blocks;
+        std::vector<std::string> labels;
+    };
+    Storage &storage;
+    size_t labelCount = 0;
+    Language language;
+
+    ListFrame(slint::Frame &f, std::array<Icon, 6> &symbols, Storage &reusable, Language selected = Language::English)
+        : frame(f), icons(symbols), storage(reusable), language(selected)
     {
         frame.mode = slint::List;
+        frame.language = unsigned(language);
         frame.selected = -1;
+    }
+
+    ~ListFrame()
+    {
+        storage.blocks.clear();
+        for (size_t i = 0; i < labelCount; ++i)
+            storage.labels[i].clear();
     }
 
     void title(const std::string &name, const std::string &info)
@@ -58,33 +78,34 @@ struct ListFrame {
 
     void footer(const char *a, const char *b, const char *c, const char *d)
     {
-        frame.buttons[0] = a;
-        frame.buttons[1] = b;
-        frame.buttons[2] = c;
-        frame.buttons[3] = d;
+        frame.buttons[0] = trStatic(language, a);
+        frame.buttons[1] = trStatic(language, b);
+        frame.buttons[2] = trStatic(language, c);
+        frame.buttons[3] = trStatic(language, d);
     }
-
-    // Text may come from temporaries. Bind the C pointers only once all
-    // vectors have stopped growing, including small strings stored inline.
-    std::vector<Block> blocks;
-    std::vector<std::string> labels;
 
     void box(int x, int y, int w, int h, uint32_t color = INK, int radius = 0, int border = 0)
     {
-        blocks.push_back({x, y, w, h, color, radius, border, 0, 0, 0, nullptr});
+        storage.blocks.push_back({x, y, w, h, color, radius, border, 0, 0, 0, nullptr});
     }
 
-    void text(int x, int y, int w, std::string label, int size = 14, uint32_t color = INK,
-              Align align = Align::Start, int wrap = 0)
+    void text(int x, int y, int w, std::string_view label, int size = 14, uint32_t color = INK, Align align = Align::Start,
+              int wrap = 0)
     {
         const int alignment = align == Align::End ? 2 : align == Align::Center ? 1 : 0;
-        blocks.push_back({x, y, w, wrap ? wrap : (size == 20 ? 25 : 17), color, 0, 0, alignment, size, wrap, nullptr});
-        labels.push_back(std::move(label));
+        const bool nonAscii =
+            std::any_of(label.begin(), label.end(), [](char c) { return static_cast<unsigned char>(c) >= 128; });
+        const bool missingYo = label.find("Ё") != label.npos || label.find("ё") != label.npos;
+        const int face = (size == 20 && nonAscii) || (size == 12 && missingYo) ? 14 : size;
+        storage.blocks.push_back({x, y, w, wrap ? wrap : (size == 20 ? 25 : 17), color, 0, 0, alignment, face, wrap, nullptr});
+        if (labelCount == storage.labels.size())
+            storage.labels.emplace_back();
+        storage.labels[labelCount++].assign(label);
     }
 
-    void right(int end, int y, int w, std::string label, int size = 12, uint32_t color = INK)
+    void right(int end, int y, int w, std::string_view label, int size = 12, uint32_t color = INK)
     {
-        text(end - w, y, w, std::move(label), size, color, Align::End);
+        text(end - w, y, w, label, size, color, Align::End);
     }
 
     void icon(Icon image, int, int y)
@@ -95,14 +116,15 @@ struct ListFrame {
         frame.rowHeight = image.front().height;
     }
 
+    // Bind borrowed pointers after the vectors stop growing.
     void finish()
     {
         unsigned next = 0;
-        for (auto &block : blocks)
+        for (auto &block : storage.blocks)
             if (block.font)
-                block.label = labels[next++].c_str();
-        frame.blockCount = blocks.size();
-        frame.blocks = blocks.data();
+                block.label = storage.labels[next++].c_str();
+        frame.blockCount = storage.blocks.size();
+        frame.blocks = storage.blocks.data();
     }
 };
 } // namespace flipctl::slint

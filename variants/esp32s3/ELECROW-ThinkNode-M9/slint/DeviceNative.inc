@@ -1,0 +1,222 @@
+    NodeSensors sensors(uint32_t id) const override
+    {
+        NodeSensors result;
+        meshtastic_PositionLite pos{};
+        meshtastic_DeviceMetrics device{};
+        meshtastic_EnvironmentMetrics env{};
+        result.position = nodeDB->copyNodePosition(id, pos);
+        result.altitude = pos.altitude;
+        result.power = nodeDB->copyNodeTelemetry(id, device) && device.has_voltage;
+        result.volts = device.voltage;
+        if (nodeDB->copyNodeEnvironment(id, env)) {
+            result.temperature = env.has_temperature;
+            result.celsius = env.temperature;
+            result.humidity = env.has_relative_humidity;
+            result.percent = env.relative_humidity;
+            result.pressure = env.has_barometric_pressure;
+            result.hpa = env.barometric_pressure;
+        }
+        return result;
+    }
+
+    bool cardOperation(DeviceOp op)
+    {
+        map.release();
+        concurrency::LockGuard guard(spiLock);
+        if (op == DeviceOp::Eject) {
+            SD.end();
+            return true;
+        }
+        SD.end();
+        if (SD.begin(SDCARD_CS, SPI_HSPI, SD_SPI_FREQUENCY, "/sd", 5, false))
+            return op == DeviceOp::Mount;
+        return op == DeviceOp::Repair && SD.begin(SDCARD_CS, SPI_HSPI, SD_SPI_FREQUENCY, "/sd", 5, true);
+    }
+
+    bool identityFile(bool restore)
+    {
+#if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
+        if (!myNodeInfo.device_id.size || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
+            return false;
+        char path[44] = "/keys/";
+        for (unsigned i = 0; i < 16; ++i)
+            snprintf(path + 6 + 2 * i, 3, "%02x", myNodeInfo.device_id.bytes[i]);
+        strcat(path, ".yml");
+        IdentityFile file;
+        if (!restore) {
+            if (config.security.private_key.size != 32 || config.security.public_key.size != 32 ||
+                !file.make(config.security.private_key.bytes, config.security.public_key.bytes,
+                           [](uint8_t *out, const uint8_t *in) {
+                               size_t len = 0;
+                               return !mbedtls_base64_encode(out, 45, &len, in, 32) && len == 44;
+                           }))
+                return false;
+            concurrency::LockGuard guard(spiLock);
+            if (SD.cardType() == CARD_NONE || (!SD.exists("/keys") && !SD.mkdir("/keys")) || SD.exists(path))
+                return false;
+            const auto temp = std::string(path) + ".tmp";
+            if (SD.exists(temp.c_str()))
+                return false;
+            auto out = SD.open(temp.c_str(), FILE_WRITE);
+            if (!out)
+                return false;
+            const bool written = out.write(file.bytes, file.length) == file.length;
+            out.flush();
+            out.close();
+            IdentityFile check;
+            auto in = SD.open(temp.c_str(), FILE_READ);
+            const bool verified = written && in && in.size() == file.length && in.read(check.bytes, file.length) == file.length &&
+                                  !memcmp(file.bytes, check.bytes, file.length);
+            in.close();
+            if (verified && SD.rename(temp.c_str(), path))
+                return true;
+            SD.remove(temp.c_str());
+            return false;
+        }
+        {
+            concurrency::LockGuard guard(spiLock);
+            auto in = SD.open(path, FILE_READ);
+            if (!in || in.size() != file.length || in.read(file.bytes, file.length) != file.length)
+                return false;
+        }
+        if (!file.parse(file.length, [](uint8_t *out, const uint8_t *in) {
+                size_t len = 0;
+                return !mbedtls_base64_decode(out, 32, &len, in, 44) && len == 32;
+            }) || (file.secret[0] & 7) || (file.secret[31] & 0xc0) != 0x40)
+            return false;
+        meshtastic_Config_SecurityConfig_public_key_t derived{};
+        derived.size = 32;
+        if (!Curve25519::eval(derived.bytes, file.secret, nullptr) || memcmp(derived.bytes, file.pub, 32) ||
+            nodeDB->checkLowEntropyPublicKey(derived) || NodeDB::keyYieldsReservedNodeNum(derived))
+            return false;
+        // The normal boot path rebuilds owner, node number and caches from this single persisted config.
+        auto staged = std::unique_ptr<meshtastic_LocalConfig>(new (std::nothrow) meshtastic_LocalConfig(config));
+        if (!staged)
+            return false;
+        staged->has_security = true;
+        staged->security.public_key = derived;
+        staged->security.private_key.size = 32;
+        memcpy(staged->security.private_key.bytes, file.secret, 32);
+        const bool ok = nodeDB->saveProto(configFileName, meshtastic_LocalConfig_size, &meshtastic_LocalConfig_msg, staged.get());
+        meshtastic_security::secure_zero(staged.get(), sizeof(*staged));
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    static constexpr const char *tones[] = {"Bell:d=8,o=6,b=150:g,4c7", "Pulse:d=16,o=6,b=120:e,p,e", "Chirp:d=16,o=6,b=150:c,e,g"};
+    bool inverted() const override { return uiconfig.theme == meshtastic_Theme_LIGHT; }
+    Language uiLanguage() const override { return languageFromWire(uiconfig.language); }
+
+    std::string describe(DeviceOp op) const override
+    {
+        switch (op) {
+        case DeviceOp::Backlight: return uiconfig.keyboard_backlight == 1 ? "On" : uiconfig.keyboard_backlight == 2 ? "Auto" : "Off";
+        case DeviceOp::Theme: return uiconfig.theme == meshtastic_Theme_LIGHT ? "Inverted" : "Classic";
+        case DeviceOp::Language: return localeInfo(uiLanguage()).name;
+#if !MESHTASTIC_EXCLUDE_RTTTL
+        case DeviceOp::Ringtone:
+            for (const auto *tone : tones)
+                if (strcmp(rtttlConfig.ringtone, tone) == 0)
+                    return std::string(tone, strchr(tone, ':') - tone);
+            return "Custom";
+#endif
+        default: return {};
+        }
+    }
+
+    bool perform(DeviceOp op, uint32_t id = 0) override
+    {
+        if (!nodeDB || screenLocked() || status().locked || redacted() || config.security.is_managed ||
+            pairing() || rebootAtMsec || shutdownAtMsec)
+            return false;
+        switch (op) {
+        case DeviceOp::Language:
+        case DeviceOp::Backlight:
+        case DeviceOp::Theme: {
+            const auto previous = uiconfig;
+            if (op == DeviceOp::Language) {
+                if (id >= languages.size())
+                    return false;
+                uiconfig.language = static_cast<meshtastic_Language>(languages[id].wire);
+            } else if (op == DeviceOp::Backlight)
+                uiconfig.keyboard_backlight = static_cast<decltype(uiconfig.keyboard_backlight)>((uiconfig.keyboard_backlight + 1) % 3);
+            else
+                uiconfig.theme = uiconfig.theme == meshtastic_Theme_LIGHT ? meshtastic_Theme_DARK : meshtastic_Theme_LIGHT;
+            if (saveSettings())
+                return true;
+            uiconfig = previous;
+            return false;
+        }
+#if !MESHTASTIC_EXCLUDE_RTTTL
+        case DeviceOp::Ringtone: {
+            unsigned next = 0;
+            for (unsigned i = 0; i < std::size(tones); ++i)
+                if (!strcmp(rtttlConfig.ringtone, tones[i]))
+                    next = (i + 1) % std::size(tones);
+            meshtastic_RTTTLConfig tone{};
+            strlcpy(tone.ringtone, tones[next], sizeof(tone.ringtone));
+            if (!nodeDB->saveProto("/prefs/ringtone.proto", meshtastic_RTTTLConfig_size, &meshtastic_RTTTLConfig_msg, &tone))
+                return false;
+            rtttlConfig = tone;
+            return true;
+        }
+#endif
+        case DeviceOp::Mount:
+        case DeviceOp::Eject:
+        case DeviceOp::Repair: return cardOperation(op);
+        case DeviceOp::Backup: return identityFile(false);
+        case DeviceOp::Restore:
+            if (!identityFile(true))
+                return false;
+            break;
+        case DeviceOp::Import: return importHistory();
+        case DeviceOp::Favorite: {
+            auto it = peers.find(id);
+            if (it == peers.end() || id == nodeDB->getNodeNum() || !nodeDB->getMeshNode(id))
+                return false;
+            const bool wanted = !nodeDB->isFavorite(id);
+            if (!nodeDB->set_favorite(wanted, id) || nodeDB->isFavorite(id) != wanted)
+                return false;
+            it->second.favorite = wanted;
+            ++nodeVersion;
+            return true;
+        }
+        case DeviceOp::DeleteChat:
+            if (!chats.count(id))
+                return false;
+            if (id < 8)
+                messageStore.deleteAllMessagesInChannel(id);
+            else
+                messageStore.deleteAllMessagesWithPeer(id);
+            syncChats(true);
+            return !chats.count(id);
+        case DeviceOp::Program: {
+            auto next = std::unique_ptr<meshtastic_LocalConfig>(new (std::nothrow) meshtastic_LocalConfig(config));
+            if (!next)
+                return false;
+            next->has_network = next->has_bluetooth = true;
+            next->network.wifi_enabled = false;
+            next->bluetooth.enabled = true;
+            next->bluetooth.mode = meshtastic_Config_BluetoothConfig_PairingMode_RANDOM_PIN;
+            const bool ok = nodeDB->saveProto(configFileName, meshtastic_LocalConfig_size, &meshtastic_LocalConfig_msg, next.get());
+            meshtastic_security::secure_zero(next.get(), sizeof(*next));
+            if (!ok)
+                return false;
+            break;
+        }
+        case DeviceOp::ResetConfig:
+            if (!nodeDB->factoryReset(false))
+                return false;
+            break;
+        case DeviceOp::Shutdown:
+        case DeviceOp::Reboot: break;
+        default: return false;
+        }
+        active.stop();
+        if (op != DeviceOp::ResetConfig)
+            messageStore.saveToFlash();
+        (op == DeviceOp::Shutdown ? shutdownAtMsec : rebootAtMsec) = Time::timerEndsAtMillis(250);
+        return true;
+    }

@@ -2,9 +2,10 @@
 #include "MeshWork.h"
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
-#include "slint/ListFrame.h"
 #include "MeshWorkObjects.h"
+#include "MeshWorkPager.h"
 #include "MeshWorkProtocol.h"
+#include "slint/ListFrame.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -50,7 +51,7 @@ struct Client {
     uint8_t page = 0, state = 0;
     bool queued = false, delivered = false, failed = false, more = false, yes = false;
     bool demo = false;
-    bool object = false, cached = false;
+    bool object = false, cached = false, localError = false;
     bool initialized = false, russian = false, creating = false, haveStats = false, online = false, tx = false;
     uint8_t counts[4]{};
     uint32_t lastSeen = 0;
@@ -70,7 +71,8 @@ struct Client {
     uint32_t selectedHash = 0;
     std::vector<Item> rows, drafts;
     Item target{};
-    std::string body, error;
+    std::string body, error, composer;
+    TextPager pager;
 } c;
 
 uint32_t randomId()
@@ -127,12 +129,14 @@ void show(View view)
     c.view = view;
     c.line = c.index = 0;
     c.yes = false;
+    c.pager.reset();
 }
 
 void fail(const char *error)
 {
     show(View::Error);
     c.error = error;
+    c.localError = true;
 }
 
 bool expired()
@@ -257,7 +261,7 @@ void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::st
 void selectTask()
 {
     show(View::Detail);
-    c.body = c.detail;
+    c.body.clear();
     c.state = c.taskState;
     c.page = 0;
     c.more = false;
@@ -441,8 +445,13 @@ void move(uint32_t code, unsigned count)
         c.index = (c.index + 1) % count;
 }
 
-std::string visible(const std::string &text, int height, unsigned page, bool &next)
+std::string_view visible(std::string_view text, int height, unsigned page, bool &next)
 {
+    if (text.data() == c.body.data() && text.size() == c.body.size()) {
+        const auto result = c.pager.page(text, 296, height, page);
+        next = result.more;
+        return result.text;
+    }
     size_t off = 0, len = 0;
     do {
         off += len;
@@ -458,7 +467,7 @@ void paragraph(slint::ListFrame &p, const std::string &text, int height)
     const auto part = visible(text, height, c.line, more);
     p.text(12, 44, 296, part, 14, INK, Align::Start, height);
     if (more)
-        p.right(310, 44 + height, 96, "Right >");
+        p.right(310, 44 + height, 96, trStatic(p.language, "Right >"));
 }
 
 void chooseButton(slint::ListFrame &p, const char *no, const char *yes)
@@ -466,7 +475,7 @@ void chooseButton(slint::ListFrame &p, const char *no, const char *yes)
     for (int i = 0; i < 2; ++i) {
         const bool selected = c.yes == bool(i);
         p.box(9 + i * 154, 170, 148, 34, selected ? INK : SHADE, 5, selected);
-        p.text(12 + i * 154, 178, 142, i ? yes : no, 16, INK, Align::Center);
+        p.text(12 + i * 154, 178, 142, trStatic(p.language, i ? yes : no), 16, INK, Align::Center);
     }
     p.footer("Back", "Left", "Right", "Confirm");
 }
@@ -479,16 +488,16 @@ std::string count(unsigned i)
 void list(slint::ListFrame &p)
 {
     const bool nodes = c.view == View::Nodes;
-    p.title(nodes               ? "Select gateway"
-            : c.op == Spaces    ? "Projects"
-            : c.op == Approvals ? "Approvals"
-                                : "Tasks",
-            nodes ? "PKI" : "Page " + std::to_string(c.page + 1));
+    p.title(trStatic(p.language, nodes               ? "Select gateway"
+                                 : c.op == Spaces    ? "Projects"
+                                 : c.op == Approvals ? "Approvals"
+                                                     : "Tasks"),
+            nodes ? "PKI" : std::string(trStatic(p.language, "Page")) + " " + std::to_string(c.page + 1));
     if (c.rows.empty())
         paragraph(p,
-                  nodes               ? "No PKI peers. Exchange node information with the Mac radio first."
-                  : c.op == Approvals ? "No pending approvals."
-                                      : "Nothing here yet.",
+                  trStatic(p.language, nodes               ? "No PKI peers. Exchange node information with the Mac radio first."
+                                       : c.op == Approvals ? "No pending approvals."
+                                                           : "Nothing here yet."),
                   120);
     const unsigned start = c.index / 4 * 4;
     for (unsigned i = start; i < c.rows.size() && i < start + 4; ++i) {
@@ -498,7 +507,7 @@ void list(slint::ListFrame &p)
               : c.op == Spaces ? Icon{icons::Network}
               : r.state == 5   ? Icon{icons::Key}
                                : Icon{icons::Chat},
-              r.name, nodes ? nodeId(r.id) : STATES[r.state], r.subtitle);
+              r.name, nodes ? nodeId(r.id) : trStatic(p.language, STATES[r.state]), r.subtitle);
     }
     p.footer("Back", !nodes && c.page ? "< Prev" : "Up", !nodes && c.more ? "Next >" : nodes ? "Down" : "N New", "Open");
 }
@@ -549,20 +558,22 @@ void taskButtons(slint::ListFrame &p)
                            "Activity", active ? "Stop" : "Reply"};
     for (unsigned i = 0; i < 3; i++) {
         p.box(5 + i * 104, 180, 102, 31, i == c.index ? INK : SHADE, 5, i == c.index);
-        p.text(7 + i * 104, 187, 98, names[i], 14, INK, Align::Center);
+        p.text(7 + i * 104, 187, 98, trStatic(p.language, names[i]), 14, INK, Align::Center);
     }
     p.footer("Back", "Up Log", "Dn Sync", "Select");
 }
 
 void detail(slint::ListFrame &p)
 {
-    p.title(c.session.subtitle.empty() ? "Task" : c.session.subtitle, STATES[c.taskState]);
+    p.title(c.session.subtitle.empty() ? trStatic(p.language, "Task") : c.session.subtitle,
+            trStatic(p.language, STATES[c.taskState]));
     p.text(10, 39, 300, c.session.name, 14);
-    auto sep = c.detail.find('\n');
-    const auto prompt = sep == std::string::npos ? c.session.name : c.detail.substr(0, sep);
-    const auto answer = sep == std::string::npos ? c.detail : c.detail.substr(sep + 1);
+    const std::string_view content = c.detail;
+    const auto sep = content.find('\n');
+    const auto prompt = sep == std::string_view::npos ? std::string_view(c.session.name) : content.substr(0, sep);
+    const auto answer = sep == std::string_view::npos ? content : content.substr(sep + 1);
     p.box(6, 59, 308, 52, INK, 5);
-    p.text(13, 61, 290, "YOU", 12, AMBER);
+    p.text(13, 61, 290, trStatic(p.language, "YOU"), 12, AMBER);
     p.text(13, 75, 292, prompt.substr(0, wrappedPrefix(prompt, 292, 35)), 14, AMBER, Align::Start, 35);
     p.text(10, 113, 296, "MESHWORK", 12, MUTED);
     p.text(10, 127, 300, answer.substr(0, wrappedPrefix(answer, 300, 52)), 14, INK, Align::Start, 52);
@@ -668,6 +679,7 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
         if (wireSize > wire::PREFIX && validText(packet + wire::PREFIX, wireSize - wire::PREFIX)) {
             c.queued = false;
             c.error.assign(reinterpret_cast<const char *>(packet + wire::PREFIX), wireSize - wire::PREFIX);
+            c.localError = false;
             show(View::Error);
         }
         return;
@@ -708,8 +720,8 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
     } else {
         if (!validText(data, length) || (c.op != Approval && id != c.task))
             return;
-        c.body.assign(reinterpret_cast<const char *>(data), length);
         if (c.op == Approval) {
+            c.body.assign(reinterpret_cast<const char *>(data), length);
             c.approval = id;
             show(View::Review);
         } else {
@@ -723,7 +735,7 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
             if (c.op != Read || state != 9)
                 objects.invalidate(id);
             c.taskState = state;
-            c.detail = c.body;
+            c.detail.assign(reinterpret_cast<const char *>(data), length);
             selectTask();
         }
     }
@@ -1031,54 +1043,57 @@ void drawView(slint::ListFrame &p)
 {
     if (c.demo) {
         p.box(93, 0, 45, 16, INK);
-        p.text(96, 0, 42, "DEMO", 12, AMBER);
+        p.text(96, 0, 42, trStatic(p.language, "DEMO"), 12, AMBER);
     }
     switch (c.view) {
     case View::Main: {
         const char *status = !c.gateway ? "Setup" : connected() ? "Online" : "No reply";
         p.title("MeshWork", c.demo ? "DEMO / Mac" : "Mac / " + c.preset);
         p.box(5, 39, 310, 47, INK, 5);
-        p.text(13, 44, 114, c.demo ? "GO GATEWAY" : "MW3 GATEWAY", 12, AMBER);
-        p.text(13, 60, 114, status, 14, AMBER);
+        p.text(13, 44, 114, trStatic(p.language, c.demo ? "GO GATEWAY" : "MW3 GATEWAY"), 12, AMBER);
+        p.text(13, 60, 114, trStatic(p.language, status), 14, AMBER);
         const char *labels[] = {"Review", "Active", "Queue"};
         for (unsigned i = 0; i < 3; i++) {
             int x = 133 + i * 60;
             p.box(x, 46, 1, 33, MUTED);
             p.text(x + 1, 41, 58, i < 2 ? count(i) : std::to_string(c.outbox.size()), 20, AMBER, Align::Center);
-            p.text(x + 1, 67, 58, labels[i], 12, AMBER, Align::Center);
+            p.text(x + 1, 67, 58, trStatic(p.language, labels[i]), 12, AMBER, Align::Center);
         }
-        const std::string info[] = {count(0), count(2), "Create", count(3), status};
+        const std::string info[] = {count(0), count(2), trStatic(p.language, "Create"), count(3), trStatic(p.language, status)};
         for (unsigned i = 0; i < 5; i++)
-            p.row(89 + 25 * i, 25, c.index == i, ICONS[i], MENUS[i], info[i]);
+            p.row(89 + 25 * i, 25, c.index == i, ICONS[i], trStatic(p.language, MENUS[i]), info[i]);
         p.footer("Back", c.demo ? "D Exit" : "D Demo", "N New", "Open");
         break;
     }
     case View::Gateway: {
-        p.title("Link and queue", c.demo ? c.preset : "MW3 / " + c.preset);
+        p.title(trStatic(p.language, "Link and queue"), c.demo ? c.preset : "MW3 / " + c.preset);
         p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
         const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "DRE / PSRAM"};
-        const std::string info[] = {c.tx ? "Enabled" : "Off", connected() ? "Online" : "No recent reply",
-                                    std::to_string(c.outbox.size()) + " / 5",
-                                    c.demo ? "Demo" : std::to_string((objects.cacheBytes() + 1023) / 1024) + " / 128 KiB"};
+        const std::string info[] = {
+            trStatic(p.language, c.tx ? "Enabled" : "Off"), trStatic(p.language, connected() ? "Online" : "No recent reply"),
+            std::to_string(c.outbox.size()) + " / 5",
+            c.demo ? trStatic(p.language, "Demo") : std::to_string((objects.cacheBytes() + 1023) / 1024) + " / 128 KiB"};
         for (unsigned i = 0; i < 4; i++) {
             if (!(i % 2))
                 p.box(6, 66 + 20 * i, 308, 20, SHADE);
-            p.text(12, 68 + i * 20, 147, labels[i], 14);
+            p.text(12, 68 + i * 20, 147, trStatic(p.language, labels[i]), 14);
             p.right(305, 70 + i * 20, 141, info[i]);
         }
         const char *choices[] = {"Sync overview", "Open queue",
                                  c.demo ? (c.online ? "Go offline" : "Reconnect") : "Change gateway"};
-        p.row(157, 40, true, icons::Network, choices[c.index], c.demo ? "Demo" : nodeId(c.gateway));
+        p.row(157, 40, true, icons::Network, trStatic(p.language, choices[c.index]),
+              c.demo ? trStatic(p.language, "Demo") : nodeId(c.gateway));
         p.footer("Back", "Up / Dn", "", "Select");
         break;
     }
     case View::Outbox:
-        p.title("Send queue", std::to_string(c.outbox.size()) + " / 5");
+        p.title(trStatic(p.language, "Send queue"), std::to_string(c.outbox.size()) + " / 5");
         if (c.outbox.empty())
-            paragraph(p, "No queued commands.", 120);
+            paragraph(p, trStatic(p.language, "No queued commands."), 120);
         for (unsigned i = 0; i < c.outbox.size(); i++) {
             auto &q = c.outbox[i];
-            p.row(37 + 36 * i, 36, i == c.index, icons::Chat, q.title, q.frame.bytes[3] == Create ? "New" : "Reply",
+            p.row(37 + 36 * i, 36, i == c.index, icons::Chat, q.title,
+                  trStatic(p.language, q.frame.bytes[3] == Create ? "New" : "Reply"),
                   std::string(reinterpret_cast<const char *>(q.frame.bytes + HEADER), q.frame.size - HEADER));
         }
         p.footer("Back", "Up / Dn", "Del", "Send");
@@ -1088,59 +1103,69 @@ void drawView(slint::ListFrame &p)
         list(p);
         break;
     case View::Pair:
-        p.title("Use this gateway?", "PKI");
-        paragraph(p, c.target.name + "\n" + nodeId(c.target.id) + "\nVerify this node on the Mac before sending tasks.", 106);
+        p.title(trStatic(p.language, "Use this gateway?"), "PKI");
+        paragraph(p,
+                  c.target.name + "\n" + nodeId(c.target.id) + "\n" +
+                      trStatic(p.language, "Verify this node on the Mac before sending tasks."),
+                  106);
         chooseButton(p, "Cancel", "Connect");
         break;
     case View::Compose: {
-        auto text = draft();
-        p.title(c.task ? "Reply" : "New task", c.russian ? "RU" : "EN");
+        const auto &current = draft();
+        p.title(trStatic(p.language, c.task ? "Reply" : "New task"), c.russian ? "RU" : "EN");
         p.icon(icons::Tool, 11, 43);
         p.text(33, 41, 176, c.target.name, 16);
-        p.right(310, 44, 95, c.task ? "Session" : "Project");
+        p.right(310, 44, 95, trStatic(p.language, c.task ? "Session" : "Project"));
         p.box(5, 64, 310, 109, INK, 5, 1);
-        const bool empty = text.empty();
-        const auto size = text.size();
+        const bool empty = current.empty();
+        const auto size = current.size();
+        auto &text = c.composer;
+        text.assign(current);
         if (empty)
-            text = "What should I do?";
+            text = trStatic(p.language, "What should I do?");
         else
             text += "_";
-        while (wrappedPrefix(text, 292, 94) < text.size()) {
-            size_t end = 1;
-            while (end < text.size() && (uint8_t(text[end]) & 192) == 128)
-                ++end;
-            text.erase(0, end);
-        }
-        p.text(13, 71, 292, text, 14, empty ? MUTED : INK, Align::Start, 94);
-        p.text(10, 177, 200, connected() ? "Via Mac" : "Queue on M9", 12, MUTED);
+        const auto suffix = visibleSuffix(text, 292, 94);
+        p.text(13, 71, 292, suffix, 14, empty ? MUTED : INK, Align::Start, 94);
+        p.text(10, 177, 200, trStatic(p.language, connected() ? "Via Mac" : "Queue on M9"), 12, MUTED);
         p.right(311, 177, 106, std::to_string(size) + " / 160 B");
-        p.text(10, 195, 300, c.task ? "Continue this session" : "Left / Right changes project", 12, MUTED);
+        p.text(10, 195, 300, trStatic(p.language, c.task ? "Continue this session" : "Left / Right changes project"), 12, MUTED);
         p.footer("Back", "Up RU/EN", "Delete", connected() ? "Send" : "Queue");
         break;
     }
     case View::Wait:
         p.title("MeshWork", c.object ? "MW3 / " + nodeId(c.gateway) : nodeId(c.gateway));
-        p.row(50, 40, false, icons::Network, "Radio", c.delivered ? "Delivered" : c.failed ? "Failed" : "Sent");
-        p.row(90, 40, false, icons::Tool, "Gateway", expired() ? "No reply" : recovery ? "Repair" : "Waiting");
+        p.row(50, 40, false, icons::Network, trStatic(p.language, "Radio"),
+              trStatic(p.language, c.delivered ? "Delivered"
+                                   : c.failed  ? "Failed"
+                                               : "Sent"));
+        p.row(90, 40, false, icons::Tool, trStatic(p.language, "Gateway"),
+              trStatic(p.language, expired()  ? "No reply"
+                                   : recovery ? "Repair"
+                                              : "Waiting"));
         if (c.object && objects.parts() && !expired())
             p.text(12, 157, 296,
-                   "MW3  " + std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " fragments", 14);
+                   "MW3  " + std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
+                       trStatic(p.language, "fragments"),
+                   14);
         else
-            p.text(12, 157, 296, expired() ? "Retry uses the same request ID." : "Esc leaves this screen.", 14);
+            p.text(12, 157, 296, trStatic(p.language, expired() ? "Retry uses the same request ID." : "Esc leaves this screen."),
+                   14);
         p.footer("Back", "", "", expired() ? "Retry" : "Wait");
         break;
     case View::Error:
-        p.title("MeshWork", "Check link");
-        paragraph(p, c.error, 160);
+        p.title("MeshWork", trStatic(p.language, "Check link"));
+        paragraph(p, c.localError ? trStatic(p.language, c.error.c_str()) : c.error.c_str(), 160);
         p.footer("Back", "", "", "Menu");
         break;
     case View::Detail:
         detail(p);
         break;
     case View::Reader: {
-        p.title(c.op == Activity ? "Activity" : "Task history", c.cached   ? "Cached / R Sync"
-                                                                : c.object ? "MW3 / R Sync"
-                                                                           : STATES[c.taskState]);
+        p.title(trStatic(p.language, c.op == Activity ? "Activity" : "Task history"),
+                c.cached   ? trStatic(p.language, "Cached / R Sync")
+                : c.object ? "MW3 / R Sync"
+                           : trStatic(p.language, STATES[c.taskState]));
         if (c.op == Activity && std::count(c.body.begin(), c.body.end(), '\n') < 6 &&
             wrappedPrefix(c.body, 278, 158) == c.body.size()) {
             bool more = false;
@@ -1151,7 +1176,7 @@ void drawView(slint::ListFrame &p)
                 auto end = steps.find('\n', start);
                 p.box(12, y + 4, 10, 10, INK, 5);
                 p.text(32, y, 278, steps.substr(start, end - start), 14);
-                if (end == std::string::npos)
+                if (end == std::string_view::npos)
                     break;
                 p.box(16, y + 12, 2, 17, MUTED);
                 y += 26;
@@ -1163,34 +1188,40 @@ void drawView(slint::ListFrame &p)
         break;
     }
     case View::Result: {
-        p.title("Result", c.cached ? "Cached / R Sync" : c.object ? "MW3 / R Sync" : c.session.name);
+        p.title(trStatic(p.language, "Result"), c.cached   ? trStatic(p.language, "Cached / R Sync")
+                                                : c.object ? "MW3 / R Sync"
+                                                           : c.session.name);
         bool more = false;
         auto text = visible(c.body, 122, c.line, more);
-        p.box(6, 41, 308, (more || c.line || wrappedPrefix(text, 296, 54) != text.size()) ? 135 : 65, INK, 5);
-        if (!more && !c.line && wrappedPrefix(text, 296, 54) == text.size())
-            p.text(12, 128, 296, "Summary received", 16);
+        const bool summary = !more && !c.line && wrappedPrefix(text, 296, 54) == text.size();
+        p.box(6, 41, 308, summary ? 65 : 135, INK, 5);
+        if (summary)
+            p.text(12, 128, 296, trStatic(p.language, "Summary received"), 16);
         p.text(12, 48, 296, text, 14, AMBER, Align::Start, 122);
-        p.text(12, 187, 296, more || c.more ? "Right for details" : "End of result", 14);
+        p.text(12, 187, 296, trStatic(p.language, more || c.more ? "Right for details" : "End of result"), 14);
         p.footer("Back", "Prev", "More", "Reply");
         break;
     }
-    case View::Review:
-        p.title("Approval", c.session.subtitle);
-        if (const auto split = c.body.find('\n'); !c.line && split != std::string::npos &&
-                                                  measure(c.body.substr(0, split)) <= 292 &&
-                                                  wrappedPrefix(c.body.substr(split + 1), 296, 88) == c.body.size() - split - 1) {
+    case View::Review: {
+        p.title(trStatic(p.language, "Approval"), c.session.subtitle);
+        const std::string_view body = c.body;
+        if (const auto split = body.find('\n'); !c.line && split != std::string_view::npos &&
+                                                measure(body.substr(0, split)) <= 292 &&
+                                                wrappedPrefix(body.substr(split + 1), 296, 88) == body.size() - split - 1) {
             p.box(6, 42, 308, 27, INK, 5);
-            p.text(13, 47, 292, c.body.substr(0, split), 14, AMBER);
-            p.text(12, 75, 296, c.body.substr(split + 1), 14, INK, Align::Start, 88);
+            p.text(13, 47, 292, body.substr(0, split), 14, AMBER);
+            p.text(12, 75, 296, body.substr(split + 1), 14, INK, Align::Start, 88);
         } else
             paragraph(p, c.body, 106);
         chooseButton(p, "Deny", "Allow once");
         break;
+    }
     case View::Confirm:
-        p.title("Stop task?", c.session.subtitle);
+        p.title(trStatic(p.language, "Stop task?"), c.session.subtitle);
         p.box(6, 42, 308, 28, INK, 5);
         p.text(13, 48, 294, c.session.name, 14, AMBER);
-        p.text(10, 84, 300, "Interrupt this task? Completed changes will remain.", 14, INK, Align::Start, 75);
+        p.text(10, 84, 300, trStatic(p.language, "Interrupt this task? Completed changes will remain."), 14, INK, Align::Start,
+               75);
         chooseButton(p, "Cancel", "Stop");
         break;
     }
@@ -1202,4 +1233,7 @@ void draw(slint::ListFrame &frame)
     drawView(frame);
 }
 } // namespace flipctl::meshwork
+#if defined(M9_SIM_TEST)
+#include "slint/checks/meshwork-fixtures.inc"
+#endif
 #endif

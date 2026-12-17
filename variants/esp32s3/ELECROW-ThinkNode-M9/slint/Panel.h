@@ -11,6 +11,8 @@ namespace flipctl
 class LCD
 {
     bool pwm = false;
+    int lastBrightness = -1;
+    alignas(4) uint16_t staging[320 * Raster::stripRows];
 
     static void command(uint8_t cmd, std::initializer_list<uint8_t> args = {})
     {
@@ -23,7 +25,9 @@ class LCD
 
     struct Transaction {
         concurrency::LockGuard guard{spiLock};
-        Transaction()
+        uint32_t *peak;
+        uint32_t started;
+        explicit Transaction(uint32_t *hold = nullptr) : peak(hold), started(micros())
         {
             SPI_HSPI.beginTransaction(SPISettings(SPI_FREQUENCY, MSBFIRST, SPI_MODE0));
             digitalWrite(ST7789_CS, LOW);
@@ -32,12 +36,20 @@ class LCD
         {
             digitalWrite(ST7789_CS, HIGH);
             SPI_HSPI.endTransaction();
+            if (peak)
+                *peak = std::max(*peak, uint32_t(micros() - started));
         }
     };
 
   public:
+    uint32_t peakHoldUs = 0;
+    uint64_t pixelBytes = 0;
+
     void brightness(uint8_t level)
     {
+        if (level == lastBrightness)
+            return;
+        lastBrightness = level;
         if (pwm)
             ledcWrite(ST7789_BL, 255 - level);
         else
@@ -72,16 +84,16 @@ class LCD
     void flush(const Raster &pixels)
     {
         pixels.strips([&](unsigned x, unsigned y, unsigned width, unsigned height) {
-            Transaction t;
+            for (unsigned j = 0; j < height; ++j)
+                pixels.expand(y + j, staging + j * width, x, width);
+            const uint32_t size = width * height * sizeof(uint16_t);
+            pixelBytes += size;
+            Transaction t(&peakHoldUs);
             const unsigned end = x + width - 1;
             command(0x2a, {uint8_t(x >> 8), uint8_t(x), uint8_t(end >> 8), uint8_t(end)});
             command(0x2b, {0, uint8_t(y), 0, uint8_t(y + height - 1)});
             command(0x2c);
-            alignas(4) uint16_t row[320];
-            for (unsigned j = y; j < y + height; ++j) {
-                pixels.expand(j, row, x, width);
-                SPI_HSPI.writePixels(row, width * sizeof(uint16_t));
-            }
+            SPI_HSPI.writePixels(staging, size);
         });
     }
 };

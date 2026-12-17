@@ -14,6 +14,7 @@ class Display
     Mode previous = Dashboard;
     bool first = true;
     carto::Roads *roads = nullptr;
+    MapPixels *shadow = nullptr;
 
     static void line(void *context, unsigned y, unsigned start, const uint16_t *src, unsigned len)
     {
@@ -21,10 +22,11 @@ class Display
         if (out.map && y >= 36 && y < 217) {
             for (unsigned i = 0; i < len; ++i) {
                 const auto c = src[i];
-                out.map->put(start + i, y - 36, c == 0xfc00 ? MapPixels::Land
-                                              : c == rgb565(227, 116, 0) ? MapPixels::Grid
-                                              : c == rgb565(147, 70, 0) ? MapPixels::Street
-                                              : MapPixels::Ink);
+                out.map->put(start + i, y - 36,
+                             c == 0xfc00                ? MapPixels::Land
+                             : c == rgb565(227, 116, 0) ? MapPixels::Grid
+                             : c == rgb565(147, 70, 0)  ? MapPixels::Street
+                                                        : MapPixels::Ink);
             }
         } else {
             unsigned i = 0;
@@ -44,6 +46,7 @@ class Display
     }
 
   public:
+    bool inverted = false;
     bool available()
     {
         if (handle)
@@ -65,6 +68,10 @@ class Display
         if (!available())
             return false;
         const bool map = mode == Chart || mode == Atlas;
+        if (mode != Chart && shadow) {
+            heap_caps_free(shadow);
+            shadow = nullptr;
+        }
         if (mode != Chart && roads) {
             heap_caps_free(roads);
             roads = nullptr;
@@ -96,6 +103,7 @@ class Display
         const bool map = frame.mode == Chart || frame.mode == Atlas;
         pixels->overlay = nullptr;
         pixels->begin(first);
+        pixels->setInverted(inverted);
         if (frame.mode == Atlas || (previous != frame.mode && (map || previous == Chart || previous == Atlas)))
             pixels->mapChanged();
         if (!m9_render(handle, &frame, pixels, line))
@@ -105,6 +113,23 @@ class Display
         first = false;
         previous = frame.mode;
         return true;
+    }
+
+    void chartChanged(bool force)
+    {
+        if (!shadow) {
+            void *mem = heap_caps_malloc(sizeof(MapPixels), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (mem)
+                shadow = new (mem) MapPixels{};
+            force = true;
+        }
+        if (force) {
+            pixels->mapChanged();
+            if (shadow)
+                *shadow = *pixels->map;
+        } else {
+            pixels->compareMap(*shadow);
+        }
     }
 
     bool wasChart() const { return previous == Chart; }

@@ -1,6 +1,7 @@
 #pragma once
 #include "Roads.h"
 #include "Symbols.h"
+#include "TerrainCache.h"
 #include <array>
 #ifdef ARCH_ESP32
 #include <esp_heap_caps.h>
@@ -30,6 +31,7 @@ class PageCache final : public Source
     unsigned used = 0;
     uint32_t accessed[slots]{}, clock = 0;
     uint8_t *bytes;
+    uint32_t lookups = 0, hits = 0;
 
   public:
     explicit PageCache(Source &s) : source(&s)
@@ -50,12 +52,15 @@ class PageCache final : public Source
     }
     PageCache(const PageCache &) = delete;
     PageCache &operator=(const PageCache &) = delete;
+    uint32_t requests() const { return lookups; }
+    uint32_t cacheHits() const { return hits; }
     void bind(Source &next) { source = &next; }
     uint32_t size() const override { return source->size(); }
     bool read(uint32_t pos, uint8_t *dst, size_t count) override
     {
         if (pos > size() || count > size() - pos)
             return false;
+        ++lookups;
         const uint32_t base = pos & ~(chunk - 1);
         if (!bytes || pos - base + count > chunk)
             return source->read(pos, dst, count);
@@ -74,6 +79,8 @@ class PageCache final : public Source
             offsets[i] = base;
             if (used < slots)
                 ++used;
+        } else {
+            ++hits;
         }
         accessed[i] = ++clock;
         memcpy(dst, bytes + i * chunk + (pos - base), count);
@@ -85,7 +92,9 @@ enum class Background { Land, Ocean, Overlay };
 
 // Parsed once per open file. The section offsets are independent of zoom.
 struct ImgIndex {
-    struct Section { uint32_t start = 0, length = 0; };
+    struct Section {
+        uint32_t start = 0, length = 0;
+    };
     Section tre, rgn, lbl, poiNames;
     unsigned multiplier = 1;
     struct Window {
@@ -114,6 +123,7 @@ class Garmin : private ImgIndex
     std::array<P, 512> points;
     Roads *roads = nullptr;
     int patternX = 0, patternY = 0;
+    TerrainCache::Clip clip;
     enum class Style : uint8_t { Text, Street, Shield, Icon };
     struct Caption {
         int16_t x, y, w, h; // centered bounding box in screen pixels
@@ -174,8 +184,10 @@ class Garmin : private ImgIndex
                     limit = std::min(limit, length);
                 continue;
             }
-            Section *s = !memcmp(b + 9, "TRE", 3) ? &tre : !memcmp(b + 9, "RGN", 3) ? &rgn :
-                         !memcmp(b + 9, "LBL", 3) ? &lbl : nullptr;
+            Section *s = !memcmp(b + 9, "TRE", 3)   ? &tre
+                         : !memcmp(b + 9, "RGN", 3) ? &rgn
+                         : !memcmp(b + 9, "LBL", 3) ? &lbl
+                                                    : nullptr;
             if (!s)
                 continue;
             if (!family[0])
@@ -230,8 +242,9 @@ class Garmin : private ImgIndex
             constexpr float limit = 1.4844222f;
             const float rad = std::clamp(y * float(2 * geo::pi / 16777216), -limit, limit);
             const double northing = 0.5 - std::asinh(std::tan(rad)) / (2 * geo::pi);
+            // Round ties consistently on either side of the viewport when panning.
+            const int py = 90 + int(std::floor((northing - view.origin().y) * (256U << view.zoom()) + 0.5));
             // The final scanline of a filled polygon is exclusive.
-            const int py = 90 + int(std::round((northing - view.origin().y) * (256U << view.zoom())));
             return {px, py + (rad == -limit)};
         }
         return {px, 90 - int(std::round((y - mapY) * yScale))};
@@ -242,7 +255,7 @@ class Garmin : private ImgIndex
         if (!id || id >= lbl.length / multiplier)
             return false;
         size_t n = 0;
-        for (uint32_t i = id * multiplier; i < lbl.length && n+1 < capacity; ++i) {
+        for (uint32_t i = id * multiplier; i < lbl.length && n + 1 < capacity; ++i) {
             const unsigned c = get(lbl, i, 1);
             if (!c)
                 break;
@@ -255,25 +268,24 @@ class Garmin : private ImgIndex
 
     bool place(const Caption &c)
     {
-        const int x = c.x-c.w/2, y = c.y-c.h/2;
-        if (x < 2 || y < 2 || x+c.w > 318 || y+c.h > 179 ||
-            (x < 30 && y < 32) || (x < 75 && y+c.h > 156))
+        const int x = c.x - c.w / 2, y = c.y - c.h / 2;
+        if (x < 2 || y < 2 || x + c.w > 318 || y + c.h > 179 || (x < 30 && y < 32) || (x < 75 && y + c.h > 156))
             return false;
         // Leave the tracked position visible. Labels can try a different anchor.
-        if (view.following() && c.style != Style::Icon && x < 173 && x+c.w > 147 && y < 103 && y+c.h > 77)
+        if (view.following() && c.style != Style::Icon && x < 173 && x + c.w > 147 && y < 103 && y + c.h > 77)
             return false;
         auto collision = [&](const Caption &l) {
-            return 2*std::abs(c.x-l.x) < c.w+l.w+5 && 2*std::abs(c.y-l.y) < c.h+l.h+5;
+            return 2 * std::abs(c.x - l.x) < c.w + l.w + 5 && 2 * std::abs(c.y - l.y) < c.h + l.h + 5;
         };
         for (unsigned i = 0; i < used; ++i) {
             const auto &l = labels[i];
             if (c.poi && l.poi) {
-                const int gap = c.poi == l.poi ? std::max(28, 84 - (view.zoom()-12)*12) :
-                                                std::max(15, 34 - (view.zoom()-12)*5);
-                if (std::abs(c.x-l.x) < gap && std::abs(c.y-l.y) < gap && c.rank <= l.rank)
+                const int gap =
+                    c.poi == l.poi ? std::max(28, 84 - (view.zoom() - 12) * 12) : std::max(15, 34 - (view.zoom() - 12) * 5);
+                if (std::abs(c.x - l.x) < gap && std::abs(c.y - l.y) < gap && c.rank <= l.rank)
                     return false;
             }
-            if (c.text[0] && l.style == c.style && !strcmp(l.text,c.text))
+            if (c.text[0] && l.style == c.style && !strcmp(l.text, c.text))
                 return false;
             if (collision(l) && c.rank <= l.rank)
                 return false;
@@ -299,7 +311,7 @@ class Garmin : private ImgIndex
         c.w = width(c.text);
         if (c.w > 146 || !c.w)
             return;
-        c.x = std::clamp(p.x, 3+c.w/2, 316-c.w/2);
+        c.x = std::clamp(p.x, 3 + c.w / 2, 316 - c.w / 2);
         if (rank == 10)
             c.y += view.zoom() >= 16 ? 31 : -11;
         if (!place(c) && rank >= 6) {
@@ -311,32 +323,32 @@ class Garmin : private ImgIndex
     void roadCaption(const Roads::Name &name, const Roads::Segment &s)
     {
         const int ref = routePrefix(name.text);
-        const int x = (s.x+s.u)/2, y = (s.y+s.v)/2;
+        const int x = (s.x + s.u) / 2, y = (s.y + s.v) / 2;
         if (ref) {
-            Caption c{int16_t(x),int16_t(y),0,15,8,Style::Shield};
+            Caption c{int16_t(x), int16_t(y), 0, 15, 8, Style::Shield};
             memcpy(c.text, name.text, ref);
             c.w = width(c.text) + 6;
             for (int step : {0, 1, -1}) {
-                c.x = x + step*s.dx()/3;
-                c.y = y + step*s.dy()/3;
+                c.x = x + step * s.dx() / 3;
+                c.y = y + step * s.dy() / 3;
                 if (place(c))
                     break;
             }
         }
-        if (view.zoom() < (name.major ? 13 : 15) || s.span() < 24*24)
+        if (view.zoom() < (name.major ? 13 : 15) || s.span() < 24 * 24)
             return;
         const char *text = name.text + ref;
         while (*text == ' ')
             ++text;
-        if (!strncmp(text,"Bulevar ",8))
+        if (!strncmp(text, "Bulevar ", 8))
             text += 8;
-        if (!strncmp(text,"Ulica ",6))
+        if (!strncmp(text, "Ulica ", 6))
             text += 6;
         if (!*text)
             return;
-        Caption c{0,0,0,0,uint8_t(name.major ? 7 : 4),Style::Street};
-        for (size_t i = 0; text[i] && i+1 < sizeof(c.text); ++i)
-            c.text[i] = text[i] >= 'a' && text[i] <= 'z' ? text[i]-32 : text[i];
+        Caption c{0, 0, 0, 0, uint8_t(name.major ? 7 : 4), Style::Street};
+        for (size_t i = 0; text[i] && i + 1 < sizeof(c.text); ++i)
+            c.text[i] = text[i] >= 'a' && text[i] <= 'z' ? text[i] - 32 : text[i];
         const float span = std::sqrt(float(s.span()));
         int w = width(c.text);
         // Keep the useful surname when the complete name will not fit the road.
@@ -344,20 +356,20 @@ class Garmin : private ImgIndex
             const auto *space = strchr(c.text, ' ');
             if (!space || !space[1])
                 return;
-            memmove(c.text, space + 1, strlen(space+1) + 1);
+            memmove(c.text, space + 1, strlen(space + 1) + 1);
             w = width(c.text);
         }
         if (w < 20)
             return;
         const float unit = (s.dx() < 0 || (!s.dx() && s.dy() > 0) ? -256.f : 256.f) / span;
-        c.dx = std::lround(s.dx()*unit);
-        c.dy = std::lround(s.dy()*unit);
-        c.w = (std::abs(c.dx)*w + std::abs(c.dy)*12)/256 + 3;
-        c.h = (std::abs(c.dy)*w + std::abs(c.dx)*12)/256 + 3;
+        c.dx = std::lround(s.dx() * unit);
+        c.dy = std::lround(s.dy() * unit);
+        c.w = (std::abs(c.dx) * w + std::abs(c.dy) * 12) / 256 + 3;
+        c.h = (std::abs(c.dy) * w + std::abs(c.dx) * 12) / 256 + 3;
         for (int step : {0, 1, -1})
-            for (int offset : {-11,11}) {
-                c.x = x - c.dy*offset/256 + step*s.dx()/5;
-                c.y = y + c.dx*offset/256 + step*s.dy()/5;
+            for (int offset : {-11, 11}) {
+                c.x = x - c.dy * offset / 256 + step * s.dx() / 5;
+                c.y = y + c.dx * offset / 256 + step * s.dy() / 5;
                 if (place(c))
                     return;
             }
@@ -366,15 +378,21 @@ class Garmin : private ImgIndex
     void drawLabels(C &out)
     {
         if (roads)
-            roads->forEach([&](const auto &name, const auto &s) { roadCaption(name,s); });
+            roads->forEach([&](const auto &name, const auto &s) { roadCaption(name, s); });
         for (unsigned k = 0; k < used; ++k) {
             const auto &l = labels[k];
             switch (l.style) {
-            case Style::Shield: shield(out, l.x-l.w/2, l.y-7, l.text); break;
-            case Style::Street: roadText(out,l.x,l.y,l.dx,l.dy,l.text); break;
-            case Style::Icon: icon(out,{l.x,l.y},*l.poi); break;
+            case Style::Shield:
+                shield(out, l.x - l.w / 2, l.y - 7, l.text);
+                break;
+            case Style::Street:
+                roadText(out, l.x, l.y, l.dx, l.dy, l.text);
+                break;
+            case Style::Icon:
+                icon(out, {l.x, l.y}, *l.poi);
+                break;
             case Style::Text:
-                label(out, l.x-l.w/2, l.y-6, l.text, l.rank == 5 ? C::Pointer : C::Ink, l.rank == 10 ? C::Paper : C::Land);
+                label(out, l.x - l.w / 2, l.y - 6, l.text, l.rank == 5 ? C::Pointer : C::Ink, l.rank == 10 ? C::Paper : C::Land);
                 break;
             }
         }
@@ -383,12 +401,17 @@ class Garmin : private ImgIndex
     void polygon(int count, unsigned type)
     {
         auto &out = *target;
-        int ymin = 181, ymax = 0;
+        int ymin = 181, ymax = 0, xmin = 320, xmax = 0;
         for (int i = 0; i < count; ++i) {
+            xmin = std::min(xmin, points[i].x);
+            xmax = std::max(xmax, points[i].x);
             ymin = std::min(ymin, points[i].y);
             ymax = std::max(ymax, points[i].y);
         }
-        for (int y = std::max(0, ymin); y < std::min(181, ymax); ++y) {
+        if (xmax <= clip.left || xmin >= clip.right)
+            return;
+        const bool solid = type == 0x4b || type == 0x3c || type == 0x50 || type == 0x17 || type == 0x1c || type == 0x0c;
+        for (int y = std::max(clip.top, ymin); y < std::min(clip.bottom, ymax); ++y) {
             int cuts[512], n = 0;
             for (int i = 0, j = count - 1; i < count; j = i++) {
                 const auto a = points[j], b = points[i];
@@ -396,9 +419,14 @@ class Garmin : private ImgIndex
                     cuts[n++] = a.x + int(int64_t(y - a.y) * (b.x - a.x) / (b.y - a.y));
             }
             std::sort(cuts, cuts + n);
-            for (int i = 1; i < n; i += 2)
-                for (int x = std::max(0, cuts[i-1]); x < std::min(320, cuts[i]); ++x)
-                    out.put(x, y, surface(type, patternX+x, patternY+y));
+            for (int i = 1; i < n; i += 2) {
+                const int start = std::max(clip.left, cuts[i - 1]), end = std::min(clip.right, cuts[i]);
+                if (solid && start < end)
+                    out.fill(start, end, y, surface(type, 0, 0));
+                else
+                    for (int x = start; x < end; ++x)
+                        out.put(x, y, surface(type, patternX + x, patternY + y));
+            }
         }
     }
 
@@ -416,7 +444,10 @@ class Garmin : private ImgIndex
             pos += n;
             return int(value & ((1u << n) - 1));
         }
-        struct Axis { unsigned bits; int sign; };
+        struct Axis {
+            unsigned bits;
+            int sign;
+        };
         Axis axis(unsigned base)
         {
             const int sign = read(1) ? (read(1) ? -1 : 1) : 0;
@@ -468,10 +499,8 @@ class Garmin : private ImgIndex
             const bool road = type >= 1 && type <= 4;
             const bool street = type == 6;
             const bool detail = view.zoom() >= 15;
-            if ((polygonLayer && (layer == Layer::Land) != (type == 0x4b)) ||
-                (layer == Layer::Terrain && (road || street)) ||
-                (layer == Layer::Casing && !road && !(street && detail)) ||
-                (layer == Layer::Streets && !street) ||
+            if ((polygonLayer && (layer == Layer::Land) != (type == 0x4b)) || (layer == Layer::Terrain && (road || street)) ||
+                (layer == Layer::Casing && !road && !(street && detail)) || (layer == Layer::Streets && !street) ||
                 (layer == Layer::Arteries && !road))
                 continue;
             auto ax = bits.axis(base & 15), ay = bits.axis(base >> 4);
@@ -494,19 +523,22 @@ class Garmin : private ImgIndex
                 if (layer == Layer::Land || surface(type, 0, 0) != C::Land) {
                     polygon(count, type);
                     if (type == 0x3c && count && !(name & 0x800000))
-                        caption(points[count/2], name & 0x3fffff, 5);
+                        caption(points[count / 2], name & 0x3fffff, 5);
                 }
                 continue;
             }
             const bool river = type == 0x1f || type == 0x18;
             const int radius = overview ? 0 : road ? (detail && type < 4 ? 2 : 1) : (river && type == 0x1f ? 1 : 0);
-            const uint8_t ink = river ? C::Lake : type == 0x14 ? C::Rock : road ? (type < 3 ? C::Highway : C::Major) :
-                                type == 0x16 ? C::Grid : C::Paper;
+            const uint8_t ink = river          ? C::Lake
+                                : type == 0x14 ? C::Rock
+                                : road         ? (type < 3 ? C::Highway : C::Major)
+                                : type == 0x16 ? C::Grid
+                                               : C::Paper;
             int longest = 0;
             P anchor{};
             for (int i = 1; i < count; ++i) {
-                const auto a = points[i-1], b = points[i];
-                if (std::max(std::abs(a.x-b.x), std::abs(a.y-b.y)) > 4096)
+                const auto a = points[i - 1], b = points[i];
+                if (std::max(std::abs(a.x - b.x), std::abs(a.y - b.y)) > 4096)
                     continue;
                 if (layer == Layer::Casing) {
                     line(out, a, b, C::Street, radius + 1);
@@ -514,18 +546,17 @@ class Garmin : private ImgIndex
                 }
                 line(out, a, b, ink, radius);
                 if (!overview && roads && (road || (street && detail)) && !(name & 0x800000))
-                    roads->add(a,b,name & 0x3fffff,road,[&](char *dst, size_t length) {
-                        return readName(name & 0x3fffff, dst, length);
-                    });
+                    roads->add(a, b, name & 0x3fffff, road,
+                               [&](char *dst, size_t length) { return readName(name & 0x3fffff, dst, length); });
                 const int span = std::abs(a.x - b.x) + std::abs(a.y - b.y);
-                const P mid{(a.x + b.x)/2, (a.y + b.y)/2};
+                const P mid{(a.x + b.x) / 2, (a.y + b.y) / 2};
                 if (span > longest && mid.x > 25 && mid.x < 295 && mid.y > 24 && mid.y < 169) {
                     anchor = mid;
                     longest = span;
                 }
             }
             if (river && !(name & 0x800000) && longest > 18)
-                caption({anchor.x,anchor.y-9}, name & 0x3fffff, 5);
+                caption({anchor.x, anchor.y - 9}, name & 0x3fffff, 5);
         }
     }
 
@@ -569,15 +600,15 @@ class Garmin : private ImgIndex
         cy = signed24(get(tre, dir + 7, 3));
         const int w = (get(tre, dir + 10, 2) & 32767) * unit, h = get(tre, dir + 12, 2) * unit;
         wrap = cx - mapX > 8388608 ? -16777216 : cx - mapX < -8388608 ? 16777216 : 0;
-        return std::abs(cx + wrap - mapX) <= w + (164 + pad) / xScale &&
-               cy + h >= south - pad / yScale && cy - h <= north + pad / yScale;
+        return std::abs(cx + wrap - mapX) <= w + (164 + pad) / xScale && cy + h >= south - pad / yScale &&
+               cy - h <= north + pad / yScale;
     }
 
     void selectVisible(uint32_t dir, unsigned stride, unsigned count)
     {
         constexpr double margin = 64;
-        if (window.zoom == view.zoom() && std::abs(mapX - window.x) <= margin / xScale &&
-            south >= window.bottom && north <= window.top)
+        if (window.zoom == view.zoom() && std::abs(mapX - window.x) <= margin / xScale && south >= window.bottom &&
+            north <= window.top)
             return;
         window.count = 0;
         window.x = mapX;
@@ -622,8 +653,8 @@ class Garmin : private ImgIndex
             section[first] = head;
             for (int k = 3; k >= 0; --k) {
                 if (!(mask & (1u << k)))
-                    section[k] = section[k+1];
-                if (section[k] > section[k+1] || section[k] < head) {
+                    section[k] = section[k + 1];
+                if (section[k] > section[k + 1] || section[k] < head) {
                     good = false;
                     return;
                 }
@@ -638,8 +669,7 @@ class Garmin : private ImgIndex
     }
 
   public:
-    Garmin(Source &source, const geo::View &camera, ImgIndex *cached = nullptr)
-        : file(source), view(camera), index(cached) {}
+    Garmin(Source &source, const geo::View &camera, ImgIndex *cached = nullptr) : file(source), view(camera), index(cached) {}
     struct Bounds {
         geo::Point nw, se;
         bool contains(geo::Point p) const { return p.x >= nw.x && p.x <= se.x && p.y >= nw.y && p.y <= se.y; }
@@ -675,7 +705,7 @@ class Garmin : private ImgIndex
         return true;
     }
 
-    bool render(C &out, Roads *index, Background background = Background::Land)
+    bool render(C &out, Roads *index, Background background = Background::Land, TerrainCache *terrain = nullptr)
     {
         world = background == Background::Ocean;
         overview = view.zoom() < 12;
@@ -697,9 +727,7 @@ class Garmin : private ImgIndex
         south = mapY - 94 / yScale;
         north = mapY + 94 / yScale;
         if (world && view.zoom() < 9) {
-            const auto latitude = [](double y) {
-                return std::atan(std::sinh((0.5 - y) * 2 * geo::pi)) * units / (2 * geo::pi);
-            };
+            const auto latitude = [](double y) { return std::atan(std::sinh((0.5 - y) * 2 * geo::pi)) * units / (2 * geo::pi); };
             south = latitude(center.y + 94.0 / (256U << view.zoom()));
             north = latitude(center.y - 94.0 / (256U << view.zoom()));
         }
@@ -717,9 +745,13 @@ class Garmin : private ImgIndex
                 selectVisible(dir, stride, count);
                 if (background != Background::Overlay)
                     memset(out.packed, (world ? C::Water : C::Land) * 0x11, sizeof(out.packed));
+                if (terrain)
+                    clip = terrain->restore(out, view, world);
                 if (world)
                     paint(dir, stride, Layer::Land);
                 paint(dir, stride, Layer::Areas);
+                if (terrain && good)
+                    terrain->remember(out, view, world);
                 paint(dir, stride, Layer::Terrain);
                 if (!world) {
                     if (!overview) {
@@ -738,8 +770,8 @@ class Garmin : private ImgIndex
     }
 };
 
-inline bool renderCached(PageCache &pages, C &out, const geo::View &view, Roads *roads,
-                         Background background = Background::Land, ImgIndex *index = nullptr)
+inline bool renderCached(PageCache &pages, C &out, const geo::View &view, Roads *roads, Background background = Background::Land,
+                         ImgIndex *index = nullptr)
 {
     std::unique_ptr<Garmin> reader(new (std::nothrow) Garmin(pages, view, index));
     return reader && reader->render(out, roads, background);

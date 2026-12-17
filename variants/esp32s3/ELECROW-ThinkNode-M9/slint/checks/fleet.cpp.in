@@ -67,7 +67,7 @@ int main()
         local.motion.observe(p, 100, true);
         frame.begin();
         fleet.update(frame, view, peers, 42, 0, 100, false);
-        assert(frame.changed[126].end);
+        assert(frame.changed[126]);
         assert(pixel(160, 90) == 0);
         auto [x,y] = offsets[i];
         // Heading is represented by the hull alone, without a leader.
@@ -81,7 +81,7 @@ int main()
     fleet.update(frame, view, peers, 42, 0, 101, false);
     frame.strips([](auto...) { assert(false); });
     fleet.update(frame, view, peers, 42, 0, 15100, false);
-    assert(frame.changed[126].end && pixel(150,90) == MapPixels::palette[MapPixels::Land]);
+    assert(frame.changed[126] && pixel(150,90) == MapPixels::palette[MapPixels::Land]);
     auto &peer = peers[81];
     peer.id = 81;
     peer.position = {p.latitude_i, p.longitude_i + 10000, 0};

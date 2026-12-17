@@ -1,0 +1,475 @@
+// Pin the on-device tool strings and state transitions, then compare seeded
+// input sequences with independent host-side models.
+#include "../Tools.h"
+#include "chaos.h"
+#include <cassert>
+#include <climits>
+#include <deque>
+#include <iomanip>
+#include <sstream>
+
+using namespace flipctl;
+using namespace flipctl::tools;
+
+struct Config {
+    uint8_t screen_brightness = 0;
+    uint16_t screen_timeout = 0;
+    bool alert_enabled = false;
+};
+
+struct Device {
+    bool pingOk = true, gpsOk = true, roleOk = true, routeOk = true, saveOk = true;
+    unsigned pings = 0, gps = 0, roles = 0, routes = 0, saves = 0;
+    uint32_t roleId = 0, routeId = 0;
+    bool ping() { ++pings; return pingOk; }
+    bool toggleGps() { ++gps; return gpsOk; }
+    bool selectRole(unsigned id) { ++roles; roleId = id; return roleOk; }
+    bool startRoute(uint32_t id) { ++routes; routeId = id; return routeOk; }
+    bool saveSettings() { ++saves; return saveOk; }
+};
+
+static constexpr Action actions[] = {
+    Action::Home, Action::Chat, Action::Map, Action::Brightness, Action::Timeout,
+    Action::Alert, Action::Role, Action::Settings, Action::Detector, Action::Scanner,
+    Action::Route, Action::Statistics, Action::Packets, Action::Ping, Action::GPS,
+};
+
+static bool same(const Config &a, const Config &b)
+{
+    return a.screen_brightness == b.screen_brightness && a.screen_timeout == b.screen_timeout &&
+           a.alert_enabled == b.alert_enabled;
+}
+
+static bool referenceAdjust(Action action, Config &cfg)
+{
+    if (action == Action::Brightness) {
+        const unsigned value = cfg.screen_brightness;
+        cfg.screen_brightness = value == 255 ? 51 : std::min(value + 51, 255U);
+    } else if (action == Action::Timeout) {
+        const unsigned value = cfg.screen_timeout;
+        if (!value)
+            cfg.screen_timeout = 15;
+        else if (value < 30)
+            cfg.screen_timeout = 30;
+        else if (value < 60)
+            cfg.screen_timeout = 60;
+        else if (value < 120)
+            cfg.screen_timeout = 120;
+        else
+            cfg.screen_timeout = 0;
+    } else if (action == Action::Alert) {
+        cfg.alert_enabled = !cfg.alert_enabled;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void checkSettings()
+{
+    for (unsigned value = 0; value <= 255; ++value) {
+        Config actual{uint8_t(value), 42, true}, expected = actual;
+        assert(adjust(Action::Brightness, actual) == referenceAdjust(Action::Brightness, expected));
+        assert(same(actual, expected));
+        assert(brightnessPercent(uint8_t(value)) == (value * 100 + 127) / 255);
+    }
+    for (unsigned value = 0; value <= UINT16_MAX; ++value) {
+        Config actual{10, uint16_t(value), false}, expected = actual;
+        assert(adjust(Action::Timeout, actual) == referenceAdjust(Action::Timeout, expected));
+        assert(same(actual, expected));
+    }
+    for (bool value : {false, true}) {
+        Config actual{42, 60, value};
+        assert(adjust(Action::Alert, actual) && actual.alert_enabled != value);
+    }
+    for (const auto action : actions) {
+        if (action == Action::Brightness || action == Action::Timeout || action == Action::Alert)
+            continue;
+        Config actual{42, 60, true}, expected = actual;
+        assert(!adjust(action, actual) && same(actual, expected));
+    }
+}
+
+static void checkActivation()
+{
+    Status status{};
+    status.own = 10;
+    status.tx = true;
+    for (const auto action : actions) {
+        Config cfg{204, 59, true}, before = cfg;
+        Device dev;
+        status.locked = true;
+        assert(!activate(action, 11, status, cfg, dev));
+        assert(same(cfg, before) && !dev.pings && !dev.gps && !dev.roles && !dev.routes && !dev.saves);
+    }
+    status.locked = false;
+    for (const auto action : {Action::Brightness, Action::Timeout, Action::Alert}) {
+        for (bool saveOk : {false, true}) {
+            Config cfg{204, 59, true}, expected = cfg;
+            Device dev;
+            dev.saveOk = saveOk;
+            if (saveOk)
+                assert(referenceAdjust(action, expected));
+            assert(activate(action, 0, status, cfg, dev) == saveOk);
+            assert(same(cfg, expected) && dev.saves == 1);
+            assert(!dev.pings && !dev.gps && !dev.roles && !dev.routes);
+        }
+    }
+
+    Config cfg{};
+    Device dev;
+    status.tx = false;
+    assert(!activate(Action::Ping, 0, status, cfg, dev) && !dev.pings);
+    assert(!activate(Action::Route, 11, status, cfg, dev) && !dev.routes);
+    status.tx = true;
+    dev.pingOk = false;
+    assert(!activate(Action::Ping, 0, status, cfg, dev) && dev.pings == 1);
+    dev.pingOk = true;
+    assert(activate(Action::Ping, 0, status, cfg, dev) && dev.pings == 2);
+    dev.gpsOk = false;
+    assert(!activate(Action::GPS, 0, status, cfg, dev) && dev.gps == 1);
+    dev.gpsOk = true;
+    assert(activate(Action::GPS, 0, status, cfg, dev) && dev.gps == 2);
+    for (unsigned id = 0; id < 8; ++id) {
+        assert(activate(Action::Role, id, status, cfg, dev) && dev.roleId == id);
+    }
+    assert(!activate(Action::Role, 8, status, cfg, dev) && dev.roles == 8);
+    dev.roleOk = false;
+    assert(!activate(Action::Role, 1, status, cfg, dev) && dev.roles == 9 && dev.roleId == 1);
+    for (const uint32_t id : {0U, status.own, UINT32_MAX})
+        assert(!activate(Action::Route, id, status, cfg, dev) && !dev.routes);
+    dev.routeOk = false;
+    assert(!activate(Action::Route, 11, status, cfg, dev) && dev.routes == 1 && dev.routeId == 11);
+    dev.routeOk = true;
+    assert(activate(Action::Route, 12, status, cfg, dev) && dev.routes == 2 && dev.routeId == 12);
+    for (const auto action : {Action::Settings, Action::Detector, Action::Scanner, Action::Statistics, Action::Packets}) {
+        Device noCalls;
+        assert(activate(action, 0, status, cfg, noCalls));
+        assert(!noCalls.pings && !noCalls.gps && !noCalls.roles && !noCalls.routes && !noCalls.saves);
+    }
+    for (const auto action : {Action::Home, Action::Chat, Action::Map}) {
+        Device noCalls;
+        assert(!activate(action, 0, status, cfg, noCalls));
+        assert(!noCalls.pings && !noCalls.gps && !noCalls.roles && !noCalls.routes && !noCalls.saves);
+    }
+}
+
+static std::string referenceSignals(Action action, uint32_t own, const NodeStore::Records &peers)
+{
+    const bool scanner = action == Action::Scanner;
+    std::ostringstream out;
+    out << (scanner ? "Recent signal levels\n" : "Direct peers\n");
+    for (const auto &entry : peers) {
+        if (out.str().size() >= 230)
+            break;
+        const auto &node = entry.second;
+        if (entry.first == own || (scanner ? node.rssi == 0 : node.hopsAway != 0))
+            continue;
+        out << node.user.short_name << "   " << node.rssi << " dBm\n";
+    }
+    return out.str();
+}
+
+struct PacketModel {
+    uint32_t from;
+    unsigned port;
+    int rssi;
+    bool hasRssi;
+};
+
+static std::string packetLine(const PacketModel &packet)
+{
+    std::ostringstream out;
+    out << '!' << std::hex << std::nouppercase << std::setfill('0') << std::setw(8) << packet.from << std::dec
+        << "   port " << packet.port << "   ";
+    if (packet.hasRssi)
+        out << packet.rssi;
+    else
+        out << "--";
+    out << " dBm";
+    return out.str();
+}
+
+static std::string referencePackets(const std::deque<PacketModel> &recent)
+{
+    std::string result = "Received packets\n";
+    unsigned count = 0;
+    for (auto it = recent.rbegin(); it != recent.rend() && count++ < 6; ++it)
+        result += packetLine(*it) + '\n';
+    return result;
+}
+
+static bool matchingPackets(const PacketLog &log, const std::deque<PacketModel> &recent)
+{
+    for (unsigned i = 0; i <= PacketLog::capacity; ++i) {
+        const auto *actual = log.latest(i);
+        if (i >= recent.size()) {
+            if (actual)
+                return false;
+            continue;
+        }
+        const auto &expected = recent[recent.size() - i - 1];
+        if (!actual || actual->from != expected.from || actual->port != expected.port || actual->rssi != expected.rssi ||
+            actual->hasRssi != expected.hasRssi)
+            return false;
+    }
+    return !log.latest(UINT_MAX);
+}
+
+static void checkPacketHistory()
+{
+    PacketLog log;
+    for (unsigned i = 0; i < 450; ++i) {
+        const unsigned port = i % 2 ? 3 : 67;
+        log.append(100 + i % 70, port, -int(i), true, 200 + i, i % 8, 1000 + i, 5.5f, 2000 + i);
+    }
+    assert(log.count() == 450 && log.size() == PacketLog::capacity && log.available());
+    assert(log.statisticsSize() == PacketLog::statsCapacity && log.statisticsCount() == 450);
+    assert(log.untrackedPackets() > 0);
+    for (unsigned i = 0; i < PacketLog::capacity; ++i) {
+        const unsigned original = 449 - i;
+        const auto *entry = log.latest(i);
+        assert(entry && entry->from == 100 + original % 70 && entry->port == (original % 2 ? 3u : 67u));
+        assert(entry->rssi == -int(original) && entry->hasRssi && entry->to == 200 + original);
+        assert(entry->channel == original % 8 && entry->at == 1000 + original && entry->snr == 5.5f && entry->packetId == 2000 + original);
+    }
+    assert(!log.latest(PacketLog::capacity));
+    const auto *first = log.statistics(0);
+    assert(first && first->node == 100 && first->total == 7);
+    assert(first->counts[unsigned(PacketLog::Kind::Telemetry)] == 7);
+    assert(PacketLog::kind(1) == PacketLog::Kind::Text && PacketLog::kind(70) == PacketLog::Kind::Route);
+    assert(PacketLog::kind(71) == PacketLog::Kind::Neighbor && PacketLog::kind(UINT_MAX) == PacketLog::Kind::Other);
+    log.clearLog();
+    assert(!log.count() && !log.size() && !log.latest(0) && log.statisticsCount() == 450);
+    log.append(11, 1, -92);
+    log.clearStatistics();
+    assert(log.count() == 1 && log.latest(0) && !log.statisticsCount() && !log.statisticsSize());
+    log.append(11, 3, -95);
+    assert(log.statistics(0)->counts[unsigned(PacketLog::Kind::Position)] == 1);
+    PacketLog moved(std::move(log));
+    assert(moved.size() == 2 && !log.size() && !log.count());
+    log.append(12, 4, -80);
+    assert(log.size() == 1 && moved.latest(0)->from == 11);
+    moved = PacketLog{};
+    assert(!moved.size() && !moved.count() && !moved.statisticsSize());
+}
+
+static std::string referenceStats(const Stats &s)
+{
+    const auto hitRate = s.requests ? uint64_t(s.hits) * 100 / s.requests : 0;
+    std::ostringstream out;
+    out << "RX " << s.received << "   Nodes " << s.nodes << "\nUI peak " << s.uiUs << " us   Map " << s.mapUs
+        << " us\nFlush " << s.flushUs << " us   SPI hold " << s.spiUs << " us\nLCD " << s.lcdKiB << " KiB   Draws "
+        << s.draws << "\nIMG cache " << hitRate << "%   Miss " << s.requests - s.hits << "\nStack low " << s.stack
+        << " B   Heap low " << s.heap << " B\nPSRAM free " << s.psramKiB << " KiB";
+    return out.str();
+}
+
+static void checkText()
+{
+    NodeStore::Records peers;
+    assert(signals(Action::Scanner, 10, peers) == "Recent signal levels\n");
+    assert(signals(Action::Detector, 10, peers) == "Direct peers\n");
+    NodeRecord self{};
+    self.id = 10;
+    self.rssi = -35;
+    self.hopsAway = 0;
+    std::snprintf(self.user.short_name, sizeof(self.user.short_name), "SELF");
+    peers.emplace(self.id, self);
+    NodeRecord direct{};
+    direct.id = 11;
+    direct.rssi = -89;
+    direct.hopsAway = 0;
+    std::snprintf(direct.user.short_name, sizeof(direct.user.short_name), "NEAR");
+    peers.emplace(direct.id, direct);
+    NodeRecord indirect{};
+    indirect.id = 12;
+    indirect.rssi = -101;
+    indirect.hopsAway = 2;
+    std::snprintf(indirect.user.short_name, sizeof(indirect.user.short_name), "FAR");
+    peers.emplace(indirect.id, indirect);
+    NodeRecord zero{};
+    zero.id = 13;
+    zero.hopsAway = 0;
+    std::snprintf(zero.user.short_name, sizeof(zero.user.short_name), "ZERO");
+    peers.emplace(zero.id, zero);
+    assert(signals(Action::Scanner, 10, peers) == "Recent signal levels\nNEAR   -89 dBm\nFAR   -101 dBm\n");
+    assert(signals(Action::Detector, 10, peers) == "Direct peers\nNEAR   -89 dBm\nZERO   0 dBm\n");
+    for (unsigned i = 0; i < 40; ++i) {
+        NodeRecord node{};
+        node.id = 100 + i;
+        node.hopsAway = 0;
+        node.rssi = -120;
+        node.user.short_name[0] = 'N';
+        node.user.short_name[1] = '0';
+        node.user.short_name[2] = '0' + i / 10;
+        node.user.short_name[3] = '0' + i % 10;
+        peers.emplace(node.id, node);
+    }
+    const auto scanner = signals(Action::Scanner, 10, peers);
+    const auto detector = signals(Action::Detector, 10, peers);
+    assert(scanner == referenceSignals(Action::Scanner, 10, peers) && scanner.size() >= 230);
+    assert(detector == referenceSignals(Action::Detector, 10, peers) && detector.size() >= 230);
+    assert(scanner.find("N000") != std::string::npos && scanner.find("N039") == std::string::npos);
+
+    PacketLog log;
+    assert(log.count() == 0 && log.text() == "Received packets\n");
+    assert(!log.latest(0) && !log.latest(5) && !log.latest(UINT_MAX));
+    std::deque<PacketModel> recent;
+    for (unsigned i = 0; i < 13; ++i) {
+        const uint32_t from = i == 12 ? UINT32_MAX : i;
+        const unsigned port = i == 12 ? UINT_MAX : i * 7;
+        const int rssi = i == 12 ? INT_MIN : -int(i * 5);
+        const bool hasRssi = i % 3 != 0;
+        if (i % 3 == 1)
+            log.append(from, port, rssi);
+        else
+            log.append(from, port, rssi, hasRssi);
+        recent.push_back({from, port, rssi, hasRssi});
+        if (recent.size() > PacketLog::capacity)
+            recent.pop_front();
+        assert(log.count() == i + 1 && log.text() == referencePackets(recent) && matchingPackets(log, recent));
+        if (i == 0)
+            assert(log.text() == "Received packets\n!00000000   port 0   -- dBm\n");
+    }
+    PacketLog zeroRssi;
+    zeroRssi.append(1, 2, 0);
+    zeroRssi.append(3, 4, 0, false);
+    assert(zeroRssi.text() == "Received packets\n!00000003   port 4   -- dBm\n!00000001   port 2   0 dBm\n");
+    assert(zeroRssi.latest(0) && !zeroRssi.latest(0)->hasRssi);
+    assert(zeroRssi.latest(1) && zeroRssi.latest(1)->hasRssi);
+    PacketLog wrap;
+    wrap.received = UINT_MAX - 1;
+    wrap.append(1, 2, -3);
+    wrap.append(4, 5, 0, false);
+    assert(wrap.count() == 0 && wrap.latest(0) && wrap.latest(0)->from == 4 && wrap.latest(1) && wrap.latest(1)->from == 1);
+    assert(wrap.text() == "Received packets\n!00000004   port 5   -- dBm\n!00000001   port 2   -3 dBm\n");
+    Stats empty{};
+    assert(empty.text() == referenceStats(empty));
+    Stats stats{42, 3, 10, 20, 30, 40, 50, 60, 75, 100, 800, 900, 1000};
+    assert(stats.text() == "RX 42   Nodes 3\nUI peak 10 us   Map 20 us\nFlush 30 us   SPI hold 40 us\n"
+                           "LCD 50 KiB   Draws 60\nIMG cache 75%   Miss 25\nStack low 800 B   Heap low 900 B\n"
+                           "PSRAM free 1000 KiB");
+    stats.hits = UINT_MAX - 2;
+    stats.requests = UINT_MAX;
+    assert(stats.text() == referenceStats(stats));
+    Status status{};
+    status.name = "M9";
+    status.role = "CLIENT";
+    status.region = "EU_868";
+    status.preset = "LongFast";
+    assert(deviceInfo(status, 3, 7, 100, 200) ==
+           "M9\nCLIENT / EU_868 / LongFast\nNodes: 3\nPackets: 7\nFree heap: 100 KiB\nFree PSRAM: 200 KiB");
+}
+
+static void chaosActivation(Chaos &chaos, Action action, uint32_t id)
+{
+    Config cfg{uint8_t(chaos.pick(256)), uint16_t(chaos.pick(65536)), bool(chaos.pick(2))}, expected = cfg;
+    const Config original = cfg;
+    Status status{};
+    status.own = 10;
+    status.locked = chaos.pick(4) == 0;
+    status.tx = chaos.pick(2);
+    Device dev;
+    dev.pingOk = chaos.pick(2);
+    dev.gpsOk = chaos.pick(2);
+    dev.roleOk = chaos.pick(2);
+    dev.routeOk = chaos.pick(2);
+    dev.saveOk = chaos.pick(2);
+    bool result = false;
+    unsigned pingCalls = 0, gpsCalls = 0, roleCalls = 0, routeCalls = 0, saveCalls = 0;
+    if (!status.locked) {
+        if (action == Action::Ping) {
+            pingCalls = status.tx;
+            result = pingCalls && dev.pingOk;
+        } else if (action == Action::GPS) {
+            gpsCalls = 1;
+            result = dev.gpsOk;
+        } else if (action == Action::Role) {
+            roleCalls = id < 8;
+            result = roleCalls && dev.roleOk;
+        } else if (action == Action::Route) {
+            routeCalls = status.tx && id && id != UINT32_MAX && id != status.own;
+            result = routeCalls && dev.routeOk;
+        } else if (referenceAdjust(action, expected)) {
+            saveCalls = 1;
+            result = dev.saveOk;
+            if (!result)
+                expected = original;
+        } else {
+            result = action == Action::Settings || action == Action::Detector || action == Action::Scanner ||
+                     action == Action::Statistics || action == Action::Packets;
+        }
+    }
+    chaos.check(activate(action, id, status, cfg, dev) == result, "activate result");
+    chaos.check(same(cfg, expected), "activate settings / rollback");
+    chaos.check(dev.pings == pingCalls && dev.gps == gpsCalls && dev.roles == roleCalls && dev.routes == routeCalls &&
+                    dev.saves == saveCalls,
+                "activate callback counts");
+    if (roleCalls)
+        chaos.check(dev.roleId == id, "role id");
+    if (routeCalls)
+        chaos.check(dev.routeId == id, "route id");
+}
+
+static void chaosRun()
+{
+    Chaos chaos(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const unsigned steps = Chaos::setting("M9_TOOLS_STEPS", 10000);
+    Config actual{123, 32, false}, expected = actual;
+    PacketLog log;
+    std::deque<PacketModel> recent;
+    unsigned count = 0;
+    NodeStore::Records peers;
+    const char *names[] = {"A", "NODE", "S9", "Ж", ""};
+    for (chaos.step = 0; chaos.step < steps; ++chaos.step) {
+        const auto action = actions[chaos.pick(std::size(actions))];
+        chaos.check(adjust(action, actual) == referenceAdjust(action, expected) && same(actual, expected), "adjust");
+        const uint32_t ids[] = {0, 1, 2, 3, 4, 10, 11, UINT32_MAX, uint32_t(chaos.random())};
+        chaosActivation(chaos, action, ids[chaos.pick(std::size(ids))]);
+
+        if (chaos.pick(3) != 0) {
+            const uint32_t from = chaos.random();
+            const unsigned port = chaos.random();
+            const int rssi = int(chaos.pick(601)) - 300;
+            const bool hasRssi = chaos.pick(2);
+            log.append(from, port, rssi, hasRssi);
+            recent.push_back({from, port, rssi, hasRssi});
+            if (recent.size() > PacketLog::capacity)
+                recent.pop_front();
+            ++count;
+        }
+        chaos.check(log.count() == count && log.text() == referencePackets(recent) && matchingPackets(log, recent),
+                    "packet ring and latest records");
+
+        const uint32_t id = 1 + chaos.pick(40);
+        if (chaos.pick(5) == 0) {
+            peers.erase(id);
+        } else {
+            NodeRecord node{};
+            node.id = id;
+            node.rssi = chaos.pick(4) ? int(chaos.pick(220)) - 200 : 0;
+            node.hopsAway = int(chaos.pick(5)) - 1;
+            std::snprintf(node.user.short_name, sizeof(node.user.short_name), "%s", names[chaos.pick(std::size(names))]);
+            peers[id] = node;
+        }
+        for (const auto mode : {Action::Scanner, Action::Detector})
+            chaos.check(signals(mode, 10, peers) == referenceSignals(mode, 10, peers), "signal list");
+
+        Stats stats{unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random()),
+                    unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random()),
+                    0, unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random()), unsigned(chaos.random())};
+        stats.hits = stats.requests ? uint64_t(chaos.random()) % (uint64_t(stats.requests) + 1) : 0;
+        chaos.check(stats.text() == referenceStats(stats), "statistics text");
+    }
+    std::printf("Tools chaos seed=%u steps=%u passed\n", chaos.seed, steps);
+}
+
+int main()
+{
+    checkSettings();
+    checkActivation();
+    checkText();
+    checkPacketHistory();
+    chaosRun();
+}

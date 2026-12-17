@@ -1,8 +1,8 @@
 #pragma once
 
-#include <cstdint>
-#include <cstddef>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace flipctl
@@ -38,6 +38,28 @@ struct LocalMask {
     }
 };
 
+inline constexpr LocalMask starMask({0, 0x0180, 0x0180, 0x03c0, 0x03c0, 0x3ffc, 0x1ff8, 0x0ff0, 0x07e0, 0x07e0, 0x0e70, 0x0c30,
+                                     0x0810, 0});
+inline constexpr LocalMask tempMask({0x0380, 0x0440, 0x0458, 0x0440, 0x0558, 0x0540, 0x0558, 0x0540, 0x0920, 0x0ba0, 0x0ba0,
+                                     0x0920, 0x0440, 0x0380});
+inline constexpr LocalMask dropMask({0, 0x0180, 0x0180, 0x0240, 0x0420, 0x0420, 0x0810, 0x1008, 0x1408, 0x1408, 0x1210, 0x0c30,
+                                     0x03c0, 0});
+inline constexpr LocalMask peakMask({0, 0, 0, 0x0200, 0x0500, 0x08a0, 0x1050, 0x0ad0, 0x1128, 0x2024, 0x3ffc, 0, 0, 0});
+inline constexpr auto Star = frames<14, 14, 16>(starMask.pixels);
+inline constexpr auto Temperature = frames<14, 14, 16>(tempMask.pixels);
+inline constexpr auto Humidity = frames<14, 14, 16>(dropMask.pixels);
+inline constexpr auto Peak = frames<14, 14, 16>(peakMask.pixels);
+inline constexpr LocalMask ownerMask({0x03c0, 0x0660, 0x0c30, 0x0c30, 0x0c30, 0x0660, 0x03c0, 0, 0x07e0, 0x0c30, 0x1818, 0x1008,
+                                      0x1ff8, 0});
+inline constexpr LocalMask restartMask({0, 0x03e0, 0x0ff8, 0x1c1c, 0x180c, 0x3000, 0x3000, 0x3000, 0x300c, 0x181c, 0x0c3c, 0x07fc,
+                                        0x01fc, 0});
+inline constexpr LocalMask bluetoothMask({0x0100, 0x0180, 0x0140, 0x0920, 0x0510, 0x0320, 0x01c0, 0x01c0, 0x0320, 0x0510, 0x0920,
+                                          0x0140, 0x0180, 0x0100});
+inline constexpr LocalMask ejectMask({0, 0x0180, 0x03c0, 0x07e0, 0x0ff0, 0x1ff8, 0x3ffc, 0, 0, 0x3ffc, 0x3ffc, 0, 0, 0});
+inline constexpr auto Owner = frames<14, 14, 16>(ownerMask.pixels);
+inline constexpr auto Restart = frames<14, 14, 16>(restartMask.pixels);
+inline constexpr auto Bluetooth = frames<14, 14, 16>(bluetoothMask.pixels);
+inline constexpr auto Eject = frames<14, 14, 16>(ejectMask.pixels);
 inline constexpr LocalMask lockMask({0x03c0, 0x07e0, 0x0c30, 0x0c30, 0x0c30, 0x0c30, 0x1ff8, 0x300c, 0x318c, 0x318c, 0x318c,
                                      0x300c, 0x1ff8, 0});
 inline constexpr LocalMask openMask({0x03c0, 0x07e0, 0x0c30, 0x0c30, 0x0c00, 0x0c00, 0x1ff8, 0x300c, 0x318c, 0x318c, 0x318c,

@@ -53,7 +53,7 @@ std::string shortName(const NodeRecord &node) { return std::to_string(node.id); 
 std::string distance(const NodeRecord *, const NodeRecord &) { return "2m"; }
 std::string age(uint32_t, uint32_t) { return "Now"; }
 bool online(const NodeRecord &, uint32_t) { return true; }
-namespace meshwork { std::string summary() { return "Ready"; } }
+namespace meshwork { const char *summary() { return "Ready"; } }
 template <typename... Args> std::string format(const char *pattern, Args... args)
 {
     char buffer[96];
@@ -82,6 +82,8 @@ extern "C" bool m9_render(void *, const slint::Frame *f, void *target, slint::Li
     return true;
 }
 struct Screen {
+    unsigned language() const { return 0; }
+    static const char *tr(const char *text) { return text; }
     Mesh mesh;
     bool zoom = false;
     uint32_t selectedNode = 0, samples = 1;

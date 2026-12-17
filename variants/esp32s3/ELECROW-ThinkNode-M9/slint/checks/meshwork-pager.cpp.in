@@ -1,0 +1,235 @@
+// Compare the saved MeshWork pager against the current pager using the same
+// English and Russian 8 KiB texts, including navigation in both directions.
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef M9_BASELINE
+#include "FlipCtlPaint.h"
+#else
+#include "MeshWorkPager.h"
+#endif
+
+static std::atomic<size_t> allocations{0};
+void *operator new(std::size_t n)
+{
+    allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void *p = std::malloc(n))
+        return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+
+using namespace flipctl;
+
+struct Page {
+    std::string_view text;
+    bool more;
+};
+
+struct Reader {
+#ifdef M9_BASELINE
+    std::string scratch;
+    void reset() {}
+    Page page(const std::string &text, int height, unsigned page)
+    {
+        size_t off = 0, len = 0;
+        do {
+            off += len;
+            len = wrappedPrefix(text.substr(off), 296, height);
+        } while (page-- && len && off + len < text.size());
+        const bool more = off + len < text.size();
+        scratch = text.substr(off, len);
+        return {scratch, more};
+    }
+#else
+    meshwork::TextPager pager;
+    void reset() { pager.reset(); }
+    Page page(const std::string &text, int height, unsigned page)
+    {
+        auto result = pager.page(text, 296, height, page);
+        return {result.text, result.more};
+    }
+#endif
+};
+
+static uint64_t mix(uint64_t hash, std::string_view part, bool more)
+{
+    for (unsigned char c : part)
+        hash = (hash ^ c) * 1099511628211ULL;
+    return (hash ^ (more ? 0xf1 : 0x7f)) * 1099511628211ULL;
+}
+
+static void checkUtf8(std::string_view text)
+{
+    for (size_t i = 0; i < text.size();) {
+        const auto first = static_cast<unsigned char>(text[i]);
+        const unsigned n = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        assert(first < 0x80 || first >= 0xc2);
+        assert(i + n <= text.size());
+        for (unsigned j = 1; j < n; ++j)
+            assert((static_cast<unsigned char>(text[i + j]) & 0xc0) == 0x80);
+        i += n;
+    }
+}
+
+static size_t legacyWrappedPrefix(const std::string &text, int width, int height)
+{
+    int lines = std::max(1, height / 17), used = 0;
+    size_t space = 0;
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '\n') {
+            if (--lines == 0)
+                return i + 1;
+            used = 0;
+            space = 0;
+            ++i;
+        } else if (const int w = flipctl::advance(text, i); used && used + w > width) {
+            if (space)
+                i = space;
+            if (--lines == 0)
+                return i;
+            used = 0;
+            space = 0;
+        } else {
+            used += w;
+            if (text[i] == ' ')
+                space = i + 1;
+            i = nextChar(text, i);
+        }
+    }
+    return text.size();
+}
+
+static std::string legacyPage(const std::string &text, int height, unsigned page, bool &next)
+{
+    size_t off = 0, len = 0;
+    do {
+        off += len;
+        len = legacyWrappedPrefix(text.substr(off), 296, height);
+    } while (page-- && len && off + len < text.size());
+    next = off + len < text.size();
+    return text.substr(off, len);
+}
+
+static std::string document(std::string_view paragraph)
+{
+    std::string result;
+    while (result.size() + paragraph.size() <= 8192)
+        result.append(paragraph);
+    size_t take = 8192 - result.size();
+    while (take && take < paragraph.size() && (static_cast<unsigned char>(paragraph[take]) & 0xc0) == 0x80)
+        --take;
+    result.append(paragraph.data(), take);
+    result.append(8192 - result.size(), '.');
+    checkUtf8(result);
+    return result;
+}
+
+static std::pair<uint64_t, unsigned> verify(const std::string &text, int height)
+{
+    Reader reader;
+    std::vector<std::string> pages;
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned i = 0;; ++i) {
+        const auto page = reader.page(text, height, i);
+        bool expectedMore = false;
+        const auto expected = legacyPage(text, height, i, expectedMore);
+        assert(page.text == expected && page.more == expectedMore);
+        checkUtf8(page.text);
+        assert(!page.more || !page.text.empty());
+        hash = mix(hash, page.text, page.more);
+        pages.emplace_back(page.text);
+        if (!page.more)
+            break;
+        assert(i < text.size());
+    }
+    for (size_t i = pages.size(); i-- > 0;) {
+        const auto page = reader.page(text, height, i);
+        assert(page.text == pages[i]);
+        assert(page.more == (i + 1 < pages.size()));
+    }
+    auto last = reader.page(text, height, pages.size() + 20);
+    assert(last.text == pages.back() && !last.more);
+    return {hash, unsigned(pages.size())};
+}
+
+static uint64_t verifyComposer(const std::string &text)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t end = 0; end <= std::min<size_t>(text.size(), 160); end = nextChar(text, end)) {
+        std::string candidate = text.substr(0, end);
+        candidate += '_';
+        std::string expected = candidate;
+        while (wrappedPrefix(expected, 292, 94) < expected.size())
+            expected.erase(0, nextChar(expected, 0));
+#ifdef M9_BASELINE
+        const std::string_view actual = expected;
+#else
+        const auto actual = meshwork::visibleSuffix(candidate, 292, 94);
+#endif
+        assert(actual == expected);
+        checkUtf8(actual);
+        hash = mix(hash, actual, false);
+        if (end == text.size())
+            break;
+    }
+    return hash;
+}
+
+static void bench(const char *label, const std::string &text)
+{
+    Reader reader;
+    uint64_t hash = 1469598103934665603ULL;
+    allocations.store(0, std::memory_order_relaxed);
+    const auto start = std::chrono::steady_clock::now();
+    unsigned pages = 0;
+    for (unsigned run = 0; run < 20; ++run) {
+        reader.reset();
+        for (unsigned i = 0;; ++i) {
+            auto page = reader.page(text, 158, i);
+            for (int repeat = 0; repeat < 2; ++repeat)
+                page = reader.page(text, 158, i);
+            hash = mix(hash, page.text, page.more);
+            ++pages;
+            if (!page.more)
+                break;
+        }
+    }
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "BENCH " << label << " pages=" << pages << " ns=" << ns
+              << " allocations=" << allocations.load(std::memory_order_relaxed) << " checksum=" << hash << '\n';
+}
+
+int main(int argc, char **argv)
+{
+    const auto english = document(
+        "Project update: the gateway received the task and checked the queue. "
+        "The result includes a short summary, a list of changes, and the next action.\n"
+        "When the connection returns, review the details before sending a reply.\n\n");
+    const auto russian = document(
+        "Отчёт проекта: шлюз получил задачу и проверил очередь сообщений. "
+        "Результат содержит краткое описание, список изменений и следующие шаги.\n"
+        "Когда связь восстановится, проверьте детали и отправьте ответ.\n\n");
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        bench("EN", english);
+        bench("RU", russian);
+        return 0;
+    }
+    const std::string cases[] = {"", "One line", "\n\n alpha   beta\n", std::string(1000, 'W'), std::string(1024, '\n'),
+                                 "Текст с emoji 🌍 и длиннымсловомбезпробелов\n", english, russian};
+    for (unsigned i = 0; i < std::size(cases); ++i)
+        for (int height : {106, 122, 158}) {
+            const auto [hash, pages] = verify(cases[i], height);
+            std::cout << "CHECK " << i << ' ' << height << ' ' << pages << ' ' << hash << '\n';
+        }
+    std::cout << "CHECK composer " << verifyComposer(english) << ' ' << verifyComposer(russian) << '\n';
+}

@@ -1,0 +1,39 @@
+#include "../ScreenLock.h"
+#include "chaos.h"
+#include <cassert>
+#include <cstdio>
+
+int main()
+{
+    using namespace flipctl;
+    AccessGate gate;
+    assert(!gate.screenLocked(false));
+    assert(gate.screenLocked(true) && gate.settingsLocked(true, 0));
+    assert(!gate.verify("1234", 1234, 10, true));
+    assert(gate.verify("001234", 1234, 12, true));
+    assert(!gate.screenLocked(true) && gate.settingsLocked(true, 13));
+    assert(gate.verify("001234", 1234, 15, false));
+    assert(!gate.settingsLocked(true, 120015) && gate.settingsLocked(true, 120016));
+    assert(gate.settingsLocked(true, 16));
+    assert(!AccessGate::validPin("000000") && !AccessGate::validPin("12345a"));
+    gate.sleep();
+    uint32_t t = UINT32_MAX - 1000;
+    for (unsigned i = 0; i < 3; ++i)
+        assert(!gate.verify("000001", 1234, t, true));
+    gate.sleep();
+    assert(gate.screenLocked(true));
+    assert(!gate.verify("001234", 1234, t + 29999, true));
+    assert(gate.verify("001234", 1234, t + 30000, true));
+    Chaos random(Chaos::setting("M9_CHAOS_SEED", 19769));
+    for (; random.step < 10000; ++random.step) {
+        const unsigned expected = 1 + random.pick(999999);
+        char value[7];
+        snprintf(value, sizeof(value), "%06u", expected);
+        t += 30001 + random.pick(20000);
+        gate.sleep();
+        assert(!gate.verify(value, expected + 1, t, true) && gate.screenLocked(true));
+        assert(gate.verify(value, expected, t + 1, true) && !gate.screenLocked(true));
+        assert(gate.settingsLocked(true, t + 1));
+    }
+    printf("PIN chaos: %u trials including timer wrap passed\n", random.step);
+}

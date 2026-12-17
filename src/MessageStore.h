@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#ifdef M9_SLINT
+#include <vector>
+#endif
 
 // How many messages are stored (RAM + flash).
 // Define -DMESSAGE_HISTORY_LIMIT=N in build_flags to control memory usage.
@@ -43,7 +46,11 @@
 // Total shared text pool size for all messages combined.
 // The text pool is RAM-only. Text is re-stored from flash into the pool on boot.
 #ifndef MESSAGE_TEXT_POOL_SIZE
+#ifdef M9_SLINT
+#define MESSAGE_TEXT_POOL_SIZE ((MAX_MESSAGES_SAVED + 1) * MAX_MESSAGE_SIZE)
+#else
 #define MESSAGE_TEXT_POOL_SIZE (MAX_MESSAGES_SAVED * MAX_MESSAGE_SIZE)
+#endif
 #endif
 
 // Explicit message classification
@@ -87,6 +94,14 @@ struct StoredMessage {
     }
 };
 
+#ifdef M9_SLINT
+struct M9ImportedMessage {
+    uint32_t timestamp = 0, sender = 0, dest = 0;
+    uint8_t channel = 0, status = 0;
+    std::string text;
+};
+#endif
+
 class MessageStore
 {
   public:
@@ -100,7 +115,10 @@ class MessageStore
     const StoredMessage *tryAddFromPacket(const meshtastic_MeshPacket &mp); // Incoming/outgoing -> RAM only
 
 #ifdef M9_SLINT
+    uint32_t revision() const { return liveRevision; }
     void applyM9Ack(uint32_t packetId, uint32_t from, bool failed);
+    bool containsM9Message(const M9ImportedMessage &message) const;
+    bool importM9Messages(const std::vector<M9ImportedMessage> &messages);
 #endif
     // Persistence methods (used only on boot/shutdown)
     void saveToFlash();   // Save messages to flash
@@ -136,6 +154,12 @@ class MessageStore
     static uint16_t storeText(const char *src, size_t len);
 
   private:
+#ifdef M9_SLINT
+    uint32_t liveRevision = 1;
+    void changed() { ++liveRevision; }
+#else
+    void changed() {}
+#endif
     bool pruneHiddenMessages();
     std::deque<StoredMessage> liveMessages; // Single in-RAM message buffer (also used for persistence)
     std::string filename;                   // Flash filename for persistence

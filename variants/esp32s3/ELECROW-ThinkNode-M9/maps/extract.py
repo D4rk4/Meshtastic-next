@@ -6,6 +6,7 @@ import unicodedata
 from xml.sax.saxutils import quoteattr
 
 import osmium
+from map_detail import terrain_layers
 from shapely import from_wkb
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import linemerge, unary_union
@@ -27,7 +28,12 @@ factory = osmium.geom.WKBFactory()
 
 def name(tags):
     s = tags.get("name:sr-Latn") or tags.get("name:en") or tags.get("name", "")
-    return unicodedata.normalize("NFKD", s.replace("đ", "dj").replace("Đ", "Dj")).encode("ascii", "ignore").decode().strip()
+    return (
+        unicodedata.normalize("NFKD", s.replace("đ", "dj").replace("Đ", "Dj"))
+        .encode("ascii", "ignore")
+        .decode()
+        .strip()
+    )
 
 
 def node(x, y):
@@ -44,13 +50,21 @@ def polygon_windows(shape):
     x1, y1, x2, y2 = shape.bounds
     vertical = x2 - x1 >= y2 - y1
     if shape.interiors:
-        cuts = sorted((ring.bounds[0] + ring.bounds[2]) / 2 if vertical else
-                      (ring.bounds[1] + ring.bounds[3]) / 2 for ring in shape.interiors)
+        cuts = sorted(
+            (
+                (ring.bounds[0] + ring.bounds[2]) / 2
+                if vertical
+                else (ring.bounds[1] + ring.bounds[3]) / 2
+            )
+            for ring in shape.interiors
+        )
         cut = cuts[len(cuts) // 2]
     else:
         cut = (x1 + x2) / 2 if vertical else (y1 + y2) / 2
-    return (box(x1, y1, cut, y2), box(cut, y1, x2, y2)) if vertical else (
-        box(x1, y1, x2, cut), box(x1, cut, x2, y2)
+    return (
+        (box(x1, y1, cut, y2), box(cut, y1, x2, y2))
+        if vertical
+        else (box(x1, y1, x2, cut), box(x1, cut, x2, y2))
     )
 
 
@@ -86,14 +100,20 @@ def sea_polygon(lines):
     parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
     mainland = [line for line in parts if not line.is_ring]
     if len(mainland) != 1:
-        raise ValueError(f"Expected one connected mainland coastline, got {len(mainland)}")
+        raise ValueError(
+            f"Expected one connected mainland coastline, got {len(mainland)}"
+        )
     coords = list(mainland[0].coords)
     if coords[0][0] > coords[-1][0]:
         coords.reverse()
-    sea = Polygon([(west, coords[0][1]), *coords, (coords[-1][0], south), (west, south)])
+    sea = Polygon(
+        [(west, coords[0][1]), *coords, (coords[-1][0], south), (west, south)]
+    )
     if not sea.is_valid:
         raise ValueError("Invalid Montenegro coastal sea polygon")
-    islands = [Polygon(line) for line in parts if line.is_ring and Polygon(line).area >= 1e-8]
+    islands = [
+        Polygon(line) for line in parts if line.is_ring and Polygon(line).area >= 1e-8
+    ]
     return sea.difference(unary_union(islands))
 
 
@@ -106,12 +126,34 @@ def poi(t):
         amenity == "drinking_water" or t.get("drinking_water") == "yes"
     ):
         return "drinking_water"
-    if amenity in ("fuel", "hospital", "police", "fire_station", "parking", "pharmacy",
-                   "bus_station", "atm", "restaurant", "cafe", "toilets"):
+    if amenity in (
+        "fuel",
+        "hospital",
+        "police",
+        "fire_station",
+        "parking",
+        "pharmacy",
+        "bus_station",
+        "atm",
+        "restaurant",
+        "cafe",
+        "toilets",
+    ):
         return amenity
-    if amenity in ("clinic", "doctors") or t.get("healthcare") in ("clinic", "doctor", "hospital"):
+    if amenity in ("clinic", "doctors") or t.get("healthcare") in (
+        "clinic",
+        "doctor",
+        "hospital",
+    ):
         return "hospital"
-    if tourism in ("hotel", "motel", "hostel", "guest_house", "alpine_hut", "wilderness_hut"):
+    if tourism in (
+        "hotel",
+        "motel",
+        "hostel",
+        "guest_house",
+        "alpine_hut",
+        "wilderness_hut",
+    ):
         return "lodging"
     if tourism in ("camp_site", "caravan_site"):
         return "camp"
@@ -132,7 +174,11 @@ def terrain(t):
     land, natural = t.get("landuse"), t.get("natural")
     if natural in ("wetland", "marsh") or t.get("wetland"):
         return "wetland"
-    if natural == "water" or t.get("waterway") == "riverbank" or land in ("reservoir", "basin"):
+    if (
+        natural == "water"
+        or t.get("waterway") == "riverbank"
+        or land in ("reservoir", "basin")
+    ):
         return "water"
     if natural == "wood" or land in ("forest", "wood"):
         return "forest"
@@ -162,7 +208,11 @@ for item in fp:
         if not (west < item.lon < east and south < item.lat < north):
             continue
         if t.get("place") in ("city", "town", "suburb", "village", "neighbourhood"):
-            kind = "city" if t["place"] in ("city", "town") or t.get("name") == "Virpazar" else "place"
+            kind = (
+                "city"
+                if t["place"] in ("city", "town") or t.get("name") == "Virpazar"
+                else "place"
+            )
         else:
             kind = poi(t)
         if kind:
@@ -170,7 +220,11 @@ for item in fp:
     elif item.is_way():
         if country and t.get("natural") == "coastline":
             if len(item.nodes) >= 2:
-                coastlines.append(LineString([(n.lon, n.lat) for n in item.nodes]).intersection(bounds))
+                coastlines.append(
+                    LineString([(n.lon, n.lat) for n in item.nodes]).intersection(
+                        bounds
+                    )
+                )
             continue
         h = t.get("highway")
         if h in ("trunk", "motorway", "trunk_link", "motorway_link"):
@@ -193,7 +247,10 @@ for item in fp:
             continue
         if len(item.nodes) < 2:
             continue
-        if not any(west-.01 < n.lon < east+.01 and south-.01 < n.lat < north+.01 for n in item.nodes):
+        if not any(
+            west - 0.01 < n.lon < east + 0.01 and south - 0.01 < n.lat < north + 0.01
+            for n in item.nodes
+        ):
             continue
         line = LineString([(n.lon, n.lat) for n in item.nodes])
         ref = ""
@@ -216,15 +273,25 @@ for item in fp:
             if bounds.contains(pos):
                 pois.append((pos.x, pos.y, point, name(t)))
         if kind:
-            clipped = poly.buffer(0).intersection(bounds).simplify(.000015, preserve_topology=True)
-            if kind == "water" and clipped.area > .0001:
+            clipped = (
+                poly.buffer(0)
+                .intersection(bounds)
+                .simplify(0.000015, preserve_topology=True)
+            )
+            if kind == "water" and clipped.area > 0.0001:
                 print("Water area", name(t), clipped.area, file=sys.stderr)
-            if country and kind == "water" and clipped.area >= .0005:
-                kind = "water_major"
-            add(clipped, kind, name(t))
+            if country:
+                for geometry, feature in terrain_layers(clipped, kind):
+                    add(geometry, feature, name(t))
+            else:
+                add(clipped, kind, name(t))
 
 if country:
-    add(sea_polygon(coastlines).simplify(.000015, preserve_topology=True), "water_major", "")
+    add(
+        sea_polygon(coastlines).simplify(0.000015, preserve_topology=True),
+        "water_major",
+        "",
+    )
 
 
 def tags(kind, title, ref=""):
@@ -232,12 +299,19 @@ def tags(kind, title, ref=""):
     return route + f'<tag k="feature" v="{kind}"/><tag k="name" v={quoteattr(title)}/>'
 
 
-print('<osm version="0.6" generator="M9" attribution="© OpenStreetMap contributors" license="https://opendatacommons.org/licenses/odbl/1-0/">')
+print(
+    '<osm version="0.6" generator="M9" attribution="© OpenStreetMap contributors" license="https://opendatacommons.org/licenses/odbl/1-0/">'
+)
 print(f'<bounds minlon="{west}" minlat="{south}" maxlon="{east}" maxlat="{north}"/>')
 for (x, y), i in nodes.items():
     print(f'<node id="{i}" lon="{x}" lat="{y}"/>')
 for i, (x, y, kind, title) in enumerate(pois, len(nodes) + 1):
     print(f'<node id="{i}" lon="{x}" lat="{y}">{tags(kind, title)}</node>')
 for i, (ids, kind, title, ref) in enumerate(ways, 1):
-    print(f'<way id="{i}">' + "".join(f'<nd ref="{n}"/>' for n in ids) + tags(kind, title, ref) + "</way>")
-print('</osm>')
+    print(
+        f'<way id="{i}">'
+        + "".join(f'<nd ref="{n}"/>' for n in ids)
+        + tags(kind, title, ref)
+        + "</way>"
+    )
+print("</osm>")

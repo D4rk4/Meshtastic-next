@@ -1,0 +1,58 @@
+// Pin default and inverted UI colors, partial flush damage, and unchanged map pixels.
+#include "../Raster.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace flipctl;
+struct Overlay final : MapOverlay {
+    void paint(int y, int left, int right, uint16_t *row) const override
+    {
+        if (y == 0 && left <= 5 && right > 5)
+            row[5-left] = 0x1234;
+    }
+};
+
+int main()
+{
+    Raster raster{};
+    MapPixels map{};
+    uint16_t row[320]{};
+    raster.put(3, 10, true);
+    raster.begin();
+    raster.setInverted(false);
+    for (auto mask : raster.changed) assert(mask == 0);
+    raster.expand(10, row);
+    assert(row[3] == 0xfc00 && row[4] == 0);
+    raster.setInverted(true);
+    for (auto mask : raster.changed) assert(mask == Raster::fullRow);
+    raster.expand(10, row, 2, 4);
+    assert(row[1] == 0 && row[2] == 0xfc00);
+    raster.begin();
+    raster.setInverted(true);
+    for (auto mask : raster.changed) assert(mask == 0);
+    raster.setInverted(false);
+    for (auto mask : raster.changed) assert(mask == Raster::fullRow);
+    raster.expand(10, row);
+    assert(row[3] == 0xfc00 && row[4] == 0);
+
+    for (unsigned y = 0; y < 181; ++y)
+        for (unsigned x = 0; x < 320; ++x)
+            map.put(x, y, (x + y) % 16);
+    Overlay overlay;
+    raster.map = &map;
+    raster.overlay = &overlay;
+    raster.begin();
+    raster.setInverted(true);
+    for (unsigned y = 0; y < 240; ++y)
+        assert(raster.changed[y] == ((y < 36 || y >= 217) ? Raster::fullRow : 0));
+    for (unsigned y = 0; y < 181; ++y) {
+        raster.expand(y + 36, row);
+        for (unsigned x = 0; x < 320; ++x)
+            assert(row[x] == (y == 0 && x == 5 ? 0x1234 : map.pixel(x, y)));
+    }
+    raster.begin();
+    raster.setInverted(false);
+    for (unsigned y = 0; y < 240; ++y)
+        assert(raster.changed[y] == ((y < 36 || y >= 217) ? Raster::fullRow : 0));
+    std::puts("Theme inversion and map isolation passed");
+}

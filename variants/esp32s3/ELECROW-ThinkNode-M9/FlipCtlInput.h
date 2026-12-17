@@ -1,13 +1,25 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace flipctl
 {
 enum KeyCode : uint32_t {
-    Backspace = 8, Enter = 13, Escape = 27,
-    Left = 0xb4, Up, Down, Right,
-    CHAT_KEY = 0x100, HOME_KEY, REPLY_KEY, PING_KEY, MAP_KEY, GPS_KEY, Diacritic
+    Backspace = 8,
+    Enter = 13,
+    Escape = 27,
+    Left = 0xb4,
+    Up,
+    Down,
+    Right,
+    CHAT_KEY = 0x100,
+    HOME_KEY,
+    REPLY_KEY,
+    PING_KEY,
+    MAP_KEY,
+    GPS_KEY,
+    Diacritic
 };
 
 struct Key {
@@ -21,20 +33,24 @@ inline Key decodeKey(uint8_t raw)
     if (raw >= 0x81 && raw <= 0x85)
         return {CHAT_KEY + raw - 0x81};
     switch (raw) {
-    case 0x86: return {Escape};
-    case 0x87: return {GPS_KEY};
-    case 0x88: return {Diacritic};
-    case 0x89: return {Backspace, true};
-    case 0xa3: return {Enter, true};
+    case 0x86:
+        return {Escape};
+    case 0x87:
+        return {GPS_KEY};
+    case 0x88:
+        return {Diacritic};
+    case 0x89:
+        return {Backspace, true};
+    case 0xa3:
+        return {Enter, true};
     default:
-        if (raw == Backspace || raw == Enter || raw == Escape || (raw >= Left && raw <= Right) ||
-            (raw >= 32 && raw < 127))
+        if (raw == Backspace || raw == Enter || raw == Escape || (raw >= Left && raw <= Right) || (raw >= 32 && raw < 127))
             return {raw};
         return {0};
     }
 }
 
-inline size_t nextChar(const std::string &text, size_t at)
+inline size_t nextChar(std::string_view text, size_t at)
 {
     if (at < text.size())
         ++at;
@@ -48,7 +64,11 @@ struct Editor {
     std::string text;
     size_t cursor = 0; // byte offset at a UTF-8 boundary
 
-    void set(const std::string &s) { text = s; cursor = text.size(); }
+    void set(const std::string &s)
+    {
+        text = s;
+        cursor = text.size();
+    }
     void left()
     {
         if (cursor)
@@ -94,5 +114,8 @@ struct Editor {
     }
 };
 uint32_t ticks();
-inline uint32_t elapsed(uint32_t start) { return ticks() - start; }
+inline uint32_t elapsed(uint32_t start)
+{
+    return ticks() - start;
+}
 } // namespace flipctl

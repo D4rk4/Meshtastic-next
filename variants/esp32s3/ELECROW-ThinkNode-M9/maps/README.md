@@ -10,7 +10,7 @@ river crossings and city services.
   <img src="../../../../images/m9/thinknode-m9-maps.png" width="760" alt="ThinkNode M9 mockups showing M-2 across Lake Skadar and the M-2 and M-4 junction in Podgorica">
 </p>
 
-*Both displays show 320 × 240 emulator captures from the generated IMG files.*
+_Both displays show 320 × 240 emulator captures from the generated IMG files._
 
 ## Load a map
 
@@ -31,7 +31,7 @@ Keep regional outputs in separate folders and back up any existing file on the c
 
 Download the [Montenegro PBF from Geofabrik](https://download.geofabrik.de/europe/montenegro/index.html)
 and [mkgmap](https://www.mkgmap.org.uk/download/mkgmap.html).
-Use Java 11 or later and Python 3 with osmium and shapely. From an empty
+Use Java 11 or later and Python 3 with osmium and Shapely 2 or later. From an empty
 output directory run
 
 ```sh
@@ -53,6 +53,13 @@ The generator verifies the pinned Natural Earth datasets and mkgmap download.
 The overview omits streets and is intended for small-scale orientation.
 
 ## Reading the map
+
+The Montenegro profile shows long water polygons with an estimated width of
+12 m or less from Z15 when their oriented bounding box is at least five times
+as long as it is wide. Large water bodies, seas and river lines retain their
+usual zoom levels. At Z14 and below the profile also simplifies long, narrow
+extensions of meadows, farmland, scrub, parks and forest. The full outlines
+return at Z15. The generator prepares both levels before building the IMG.
 
 ![Map key](../../../../images/m9/legend.png)
 

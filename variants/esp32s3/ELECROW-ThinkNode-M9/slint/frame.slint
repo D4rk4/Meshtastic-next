@@ -197,6 +197,7 @@ export component SelectorFrame {
 // slot 0 has no left border and its top edge starts at x0; slot 4 has no right
 // border and its top edge runs to x255. A side that behaves that way is `flush`.
 export component SoftButton {
+    in property <bool> international;
     in property <string> label;
     // An optional icon, drawn left of the label with the pair centred together.
     // canvas.js's _btnIconText: 3px between them, and the icon's top matched to
@@ -287,6 +288,7 @@ export component SoftButton {
         x: Math.floor((root.width - (self.width - 1px)) / 1px / 2) * 1px;
         y: 2px;
         text: root.label;
+        font-family: root.international ? "M9 Text" : "HaxrCorp 4090";
         font-size: 16px;
         color: root.ink;
     }

@@ -1,0 +1,30 @@
+#include "../IdentityFile.h"
+#include <cassert>
+#include "chaos.h"
+
+int main()
+{
+    flipctl::IdentityFile file;
+    const uint8_t a[] = {'A'}, b[] = {'B'};
+    assert(file.make(a, b, [](auto *out, auto *in) {
+        memset(out, *in, 44);
+        return true;
+    }));
+    auto decode = [](uint8_t *out, const uint8_t *src) {
+        if (src[0] != 'A' && src[0] != 'B')
+            return false;
+        for (unsigned i = 1; i < 44; ++i)
+            if (src[i] != src[0])
+                return false;
+        memset(out, src[0], 32);
+        return true;
+    };
+    assert(file.parse(file.length, decode) && file.secret[31] == 'A' && file.pub[0] == 'B');
+    for (unsigned i = 0; i <= file.length + 1; ++i)
+        assert(file.parse(i, decode) == (i == file.length));
+    for (unsigned i = 0; i < file.length; ++i) {
+        file.bytes[i] ^= 128;
+        assert(!file.parse(file.length, decode));
+        file.bytes[i] ^= 128;
+    }
+}

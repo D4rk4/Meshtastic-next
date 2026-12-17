@@ -2,10 +2,10 @@
 #include "VectorMap.h"
 #include "Atlas.h"
 #include "MapSet.h"
-#include <LittleFS.h>
-#include <memory>
 #include "SPILock.h"
+#include <LittleFS.h>
 #include <SD.h>
+#include <memory>
 
 namespace flipctl
 {
@@ -32,7 +32,7 @@ struct MapFile : carto::Source {
         return file.seek(pos) && file.read(dst, count) == count;
     }
 };
-}
+} // namespace
 
 // Bind cached pages to the open file, never to its path. Release the
 // handle and PSRAM together on map exit, sleep or I/O error.
@@ -93,6 +93,11 @@ bool VectorMap::draw(MapPixels &image, bool reset, carto::Roads *roads)
             roads->clear();
         memset(image.packed, 0x22, sizeof(image.packed));
         carto::label(image, 54, 80, "IMG unavailable or unsupported", MapPixels::Ink, MapPixels::Paper);
+    }
+    if (archive) {
+        cacheHits = archive->maps.hits();
+        cacheRequests = archive->maps.requests();
+        ++redraws;
     }
     dirty = false;
     carto::legend(image, view);

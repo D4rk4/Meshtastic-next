@@ -5,11 +5,15 @@
 #include "slint/Atlas.h"
 #include "slint/Display.h"
 #include "slint/Fleet.h"
-#include "slint/Symbols.h"
 #include "slint/ListFrame.h"
+#include "slint/Scope.h"
+#include "slint/Setup.h"
+#include "slint/Symbols.h"
+#include "slint/Tools.h"
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <memory>
 
 namespace flipctl
 {
@@ -18,17 +22,46 @@ namespace
 constexpr uint32_t NO_ID = UINT32_MAX;
 constexpr unsigned CHANNELS = 8;
 constexpr unsigned VISIBLE = 5;
-enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas, Info, Pin, Roles, Legend };
+enum class Page {
+    Home,
+    Nodes,
+    Filters,
+    Detail,
+    Channels,
+    Chats,
+    Chat,
+    Quick,
+    Map,
+    Work,
+    Settings,
+    Tools,
+    Reader,
+    Atlas,
+    Info,
+    Pin,
+    Roles,
+    Setup,
+    Find,
+    Delete,
+    Sensors,
+    Legend
+};
+#ifdef M9_SIM_TEST
+Page lastScreen{};
+unsigned lastIndex = 0, lastItems = 0;
+unsigned visits[unsigned(Page::Legend) + 1]{};
+#endif
 enum class Filter { All, Online, Direct, Location, Key };
 
-const char *const ROLES[] = {"Client", "Client mute", "Tracker", "Lost and found"};
+const char *const ROLES[] = {"Client", "Client mute", "Tracker",       "Lost and found",
+                             "Sensor", "TAK",         "Client hidden", "TAK tracker"};
 const char *const FILTERS[] = {"All nodes", "Online", "Direct", "Has position", "Has public key"};
 const char *const TOOLS[] = {"Mesh detector", "Signal scanner", "Trace route", "Neighbors", "Statistics", "Packet log"};
 const char *const SETTINGS[] = {"Tools", "Brightness", "Screen timeout", "Message alert", "Device role", "Device info"};
 const char *const MENU[] = {"MeshWork", "Chats", "Nodes", "Channels", "Map", "Settings"};
 constexpr Icon ICONS[] = {icons::Tool, icons::Chat, icons::Network, icons::Channel, icons::Map, icons::Settings};
 constexpr Icon TOOL_ICONS[] = {icons::Detector, icons::Scanner, icons::Network, icons::Node, icons::Statistics, icons::Log};
-constexpr Icon SETTINGS_ICONS[] = {icons::Tool, icons::Screen, icons::Power, icons::Alert, icons::Role, icons::Settings};
+constexpr Icon SETTINGS_ICONS[] = {icons::Tool, icons::Screen, icons::Power, icons::Alert, icons::Role, icons::Info};
 constexpr Icon FILTER_ICONS[] = {icons::Network, icons::Channel, icons::Node, icons::Map, icons::Key};
 constexpr Action SETTINGS_ACTIONS[] = {Action::Settings, Action::Brightness, Action::Timeout,
                                        Action::Alert,    Action::Role,       Action::Settings};
@@ -48,32 +81,11 @@ std::string value(const char *s, const char *fallback = "--")
     return s && *s ? s : fallback;
 }
 
-std::string age(uint32_t now, uint32_t last)
-{
-    if (!now || !last || last > now)
-        return "Unknown";
-    uint32_t seconds = now - last;
-    if (seconds < 60)
-        return "Just now";
-    if (seconds < 3600)
-        return format("%um ago", seconds / 60);
-    if (seconds < 86400)
-        return format("%uh ago", seconds / 3600);
-    return format("%ud ago", seconds / 86400);
-}
+constexpr uint32_t onlineSeconds = 3660;
 
 bool online(const NodeRecord &node, uint32_t now)
 {
-    return node.lastHeard && now >= node.lastHeard && now - node.lastHeard < 3660;
-}
-
-std::string hops(int count)
-{
-    if (count < 0)
-        return "--";
-    if (!count)
-        return "Direct";
-    return format(count == 1 ? "%d hop" : "%d hops", count);
+    return node.lastHeard && now >= node.lastHeard && now - node.lastHeard < onlineSeconds;
 }
 
 std::string distance(const NodeRecord *own, const NodeRecord &other)
@@ -123,16 +135,60 @@ struct Cursor {
 class Screen
 {
     Mesh &mesh;
-    bool ready = false, redacted = false, pairing = false;
+    Language language() const { return mesh.uiLanguage(); }
+    const char *tr(const char *label) const { return trStatic(language(), label); }
+    std::string age(uint32_t now, uint32_t last) const
+    {
+        if (!now || !last || last > now)
+            return tr("Unknown");
+        uint32_t seconds = now - last;
+        if (seconds < 60)
+            return tr("Just now");
+        if (seconds < 3600)
+            return format(tr("%um ago"), seconds / 60);
+        if (seconds < 86400)
+            return format(tr("%uh ago"), seconds / 3600);
+        return format(tr("%ud ago"), seconds / 86400);
+    }
+
+    std::string hops(int count) const
+    {
+        if (count < 0)
+            return "--";
+        if (!count)
+            return tr("Direct");
+        return format(count == 1 ? tr("%d hop") : tr("%d hops"), count);
+    }
+
+    bool ready = false, redacted = false, pairing = false, wakePrompt = false;
     Icon animation{};
     int iconX = 0, iconY = 0;
     uint32_t iconTick = 0;
     Action tool = Action::Settings;
     std::string pin;
+    std::unique_ptr<Setup> setup;
     Cursor cursor;
     std::array<Cursor, 8> stack{};
     unsigned depth = 0;
-    Filter filter = Filter::All;
+    unsigned filter = 0, hopLimit = 8;
+    uint32_t deleteId = NO_ID;
+    std::string query;
+    Editor search;
+    bool enabled(Filter f) const { return filter & (1u << unsigned(f)); }
+
+    static bool matches(std::string_view text, std::string_view pattern)
+    {
+        auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : int(c); };
+        return std::search(text.begin(), text.end(), pattern.begin(), pattern.end(),
+                           [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
+    }
+    void applyFilters()
+    {
+        sortedRevision = 0;
+        ids.clear();
+        back();
+        cursor.index = 0;
+    }
     std::vector<uint32_t, NodeStoreAllocator<uint32_t>> ids;
     uint32_t selectedNode = 0;
     uint32_t recipient = NO_ID;
@@ -169,29 +225,54 @@ class Screen
     void notify(const char *message)
     {
         noticeStart = ticks();
-        notice = message;
+        notice = tr(message);
     }
+
+    uint32_t sortedRevision = 0, sortedOwn = 0, sortedAt = 0, nextExpiry = 0;
+    unsigned sortedFilter = 0;
+    bool sortedNeighbors = false;
 
     void refreshNodes()
     {
         const auto state = mesh.status();
-        const uint32_t previous = cursor.index < ids.size() ? ids[cursor.index] : 0;
+        const uint32_t revision = mesh.nodeRevision();
+        const bool sameList = filter == sortedFilter && neighbors == sortedNeighbors && state.own == sortedOwn;
+        if (revision && revision == sortedRevision && sameList &&
+            (!enabled(Filter::Online) || (state.now >= sortedAt && state.now < nextExpiry)))
+            return;
+        sortedOwn = state.own;
+        sortedAt = state.now;
+        nextExpiry = UINT32_MAX;
+        sortedRevision = revision;
+        sortedFilter = filter;
+        sortedNeighbors = neighbors;
+        const uint32_t previous = sameList && cursor.index < ids.size() ? ids[cursor.index] : 0;
         ids.clear();
         for (const auto &item : mesh.nodes()) {
             const auto &node = item.second;
             if (node.id == state.own || !node.id)
                 continue;
+            if (enabled(Filter::Online) && node.lastHeard) {
+                if (state.now < node.lastHeard)
+                    nextExpiry = std::min(nextExpiry, node.lastHeard);
+                else if (online(node, state.now))
+                    nextExpiry = std::min(nextExpiry, node.lastHeard + onlineSeconds);
+            }
             if ((neighbors && node.hopsAway != 0) ||
                 (!neighbors &&
-                 ((filter == Filter::Online && !online(node, state.now)) || (filter == Filter::Direct && node.hopsAway != 0) ||
-                  (filter == Filter::Location && !node.position.hasCoordinates()) ||
-                  (filter == Filter::Key && (!node.hasKey || node.hasBadKey)))))
+                 ((hopLimit < 8 && (node.hopsAway < 0 || unsigned(node.hopsAway) > hopLimit)) ||
+                  (!query.empty() && !matches(node.user.short_name, query) && !matches(node.user.long_name, query)) ||
+                  (enabled(Filter::Online) && !online(node, state.now)) || (enabled(Filter::Direct) && node.hopsAway != 0) ||
+                  (enabled(Filter::Location) && !node.position.hasCoordinates()) ||
+                  (enabled(Filter::Key) && (!node.hasKey || node.hasBadKey)))))
                 continue;
             ids.push_back(node.id);
         }
         std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
             const auto *left = find(a);
             const auto *right = find(b);
+            if (left->favorite != right->favorite)
+                return left->favorite;
             return left->lastHeard == right->lastHeard ? a < b : left->lastHeard > right->lastHeard;
         });
         auto pos = std::find(ids.begin(), ids.end(), previous);
@@ -211,6 +292,8 @@ class Screen
     {
         unsigned n = 0;
         switch (cursor.page) {
+        case Page::Find:
+            return 9;
         case Page::Home:
             return std::size(MENU);
         case Page::Nodes:
@@ -244,13 +327,14 @@ class Screen
             refreshNodes();
         if (cursor.page == Page::Detail) {
             const auto *node = find(selectedNode);
-            if (node && node->rssi && (!samples || node->lastHeard != lastSample)) {
+            if (node && node->rssi &&
+                (!samples || (node->signalSequence ? node->signalSequence : node->lastHeard) != lastSample)) {
                 if (samples == signal.size()) {
                     std::move(signal.begin() + 1, signal.end(), signal.begin());
                     --samples;
                 }
                 signal[samples++] = node->rssi;
-                lastSample = node->lastHeard;
+                lastSample = node->signalSequence ? node->signalSequence : node->lastHeard;
             }
         }
         unsigned n = count();
@@ -269,6 +353,9 @@ class Screen
 
     void home()
     {
+        setup.reset();
+        if (auto *active = mesh.activeTools())
+            active->stop();
         meshwork::closeDemo();
         if (mesh.panel() != Panel::Home)
             mesh.act(Action::Home);
@@ -282,6 +369,10 @@ class Screen
 
     void back()
     {
+        if (cursor.page == Page::Setup)
+            setup.reset();
+        if (auto *active = mesh.activeTools())
+            active->stop();
         if (cursor.page == Page::Chat || cursor.page == Page::Map)
             mesh.act(Action::Home);
         if (cursor.page == Page::Nodes)
@@ -384,10 +475,12 @@ class Screen
         }
     }
 
+#include "slint/Instruments.inc"
+
     Fleet fleet;
     bool legendShown = false;
-#include "slint/Screen.inc"
 #include "slint/Pages.inc"
+#include "slint/Screen.inc"
 
     void openMap(uint32_t id = 0)
     {
@@ -453,11 +546,12 @@ class Screen
             push(Page::Detail);
             break;
         case Page::Filters:
-            filter = static_cast<Filter>(i);
-            ids.clear();
-            back();
-            cursor.index = 0;
-            break;
+            filter = i ? 1u << i : 0;
+            if (!i) {
+                query.clear();
+                hopLimit = 8;
+            }
+            return applyFilters();
         case Page::Channels:
             selectChat(channelAt(i));
             break;
@@ -491,6 +585,7 @@ class Screen
                 notify("Choose peer, then Right for route");
             } else if (i == 3) {
                 neighbors = true;
+                sortedRevision = 0;
                 ids.clear();
                 push(Page::Nodes);
             } else {
@@ -510,6 +605,10 @@ class Screen
             return notify("Option unavailable");
         if (action >= Action::Settings && action <= Action::Packets) {
             tool = action;
+            toolPage = 0;
+            toolPages = 1;
+            trace = {};
+            tracing = false;
             push(Page::Info);
         }
     }
@@ -521,6 +620,75 @@ class Screen
         const Page page = cursor.page;
         if (code == HOME_KEY)
             return home();
+        if (page == Page::Find) {
+            if (code == Escape)
+                return back();
+            if (code == Enter) {
+                query = search.text;
+                hopLimit = cursor.index;
+                return applyFilters();
+            }
+            if (code == Up || code == Down)
+                cursor.index = (cursor.index + (code == Up ? 8 : 1)) % 9;
+            else if (code == Backspace) {
+                if (key.held)
+                    search.set("");
+                else
+                    search.erase();
+            } else if (code == Left)
+                search.left();
+            else if (code == Right)
+                search.right();
+            else if (code == Diacritic)
+                search.rotate();
+            else if (code >= 32 && code < 127 && search.text.size() < 24)
+                search.insert(std::string(1, char(code)));
+            return;
+        }
+        if (page == Page::Delete) {
+            if (code == Escape || code == Left)
+                return back();
+            if (code == Enter && key.held) {
+                const bool ok = !mesh.status().locked && mesh.perform(DeviceOp::DeleteChat, deleteId);
+                back();
+                notify(ok ? "Chat deleted" : "Delete failed");
+            }
+            return;
+        }
+        if (page == Page::Chats && code == Backspace && cursor.index < count()) {
+            if (mesh.status().locked)
+                return notify("Settings locked");
+            deleteId = mesh.chatAt(cursor.index);
+            return push(Page::Delete);
+        }
+        if (page == Page::Nodes && !neighbors && (code == 'n' || code == 'N' || code == '/')) {
+            search.set(query);
+            return push(Page::Find, hopLimit);
+        }
+        if (page == Page::Filters && (code == ' ' || code == Right)) {
+            if (!cursor.index) {
+                query.clear();
+                filter = 0;
+                hopLimit = 8;
+            } else
+                filter ^= 1u << cursor.index;
+            sortedRevision = 0;
+            return;
+        }
+        if (page == Page::Detail && (code == Down || code == Up))
+            return push(Page::Sensors);
+        if (page == Page::Sensors && (code == Down || code == Up || code == Enter))
+            return back();
+        if ((page == Page::Detail || page == Page::Sensors) && (code == 'f' || code == 'F')) {
+            if (mesh.status().locked || !mesh.perform(DeviceOp::Favorite, selectedNode))
+                notify("Favorite unavailable");
+            return;
+        }
+        if (page == Page::Setup) {
+            if (mesh.status().locked || !setup || !setup->key(key))
+                back();
+            return;
+        }
         if (page == Page::Legend) {
             if (code == Escape || code == Enter || code == 'l' || code == 'L')
                 back();
@@ -534,7 +702,7 @@ class Screen
                 back();
             } else if (code == Backspace && !pin.empty()) {
                 pin.pop_back();
-            } else if (code >= '0' && code <= '9' && pin.size() < 8) {
+            } else if (code >= '0' && code <= '9' && pin.size() < 6) {
                 pin += char(code);
             } else if (code == Enter) {
                 const bool unlocked = mesh.unlock(pin);
@@ -552,8 +720,14 @@ class Screen
                 return notify("Option unavailable");
             return notify(code == PING_KEY ? "Ping sent" : "GPS toggled");
         }
+        if (instrument() && instrumentInput(key))
+            return;
         if (page == Page::Info && code == Enter)
             return back();
+        if (instrument() && (code == Up || code == Down)) {
+            toolPage = (toolPage + (code == Up ? toolPages - 1 : 1)) % toolPages;
+            return;
+        }
         if (page == Page::Home && code == Enter && key.held)
             return enterAtlas(0);
         if (page == Page::Work && code != MAP_KEY && code != CHAT_KEY && code != REPLY_KEY) {
@@ -583,7 +757,7 @@ class Screen
         if (page == Page::Map)
             return mapKey(key);
         if (code == MAP_KEY) {
-            if (page == Page::Detail)
+            if (page == Page::Detail || page == Page::Sensors)
                 return openMap(selectedNode);
             if (page == Page::Nodes && cursor.index < ids.size())
                 return openMap(ids[cursor.index]);
@@ -607,8 +781,18 @@ class Screen
         if (code == Left)
             return back();
         if (code == Right) {
+            if (page == Page::Settings || page == Page::Channels) {
+                if (mesh.status().locked)
+                    return notify("Settings locked");
+                setup.reset(new (std::nothrow) Setup(mesh));
+                if (!setup)
+                    return notify("Not enough memory");
+                if (page == Page::Channels && cursor.index < count())
+                    setup->channel(channelAt(cursor.index));
+                return push(Page::Setup);
+            }
             if (page == Page::Nodes && !neighbors)
-                return push(Page::Filters, static_cast<unsigned>(filter));
+                return push(Page::Filters, filter ? __builtin_ctz(filter) : 0);
             if (page == Page::Detail)
                 return native(Action::Route, selectedNode);
             if (page == Page::Chats)
@@ -634,9 +818,69 @@ class Screen
 
     const Raster *tick(Key key, bool force)
     {
+        display.inverted = mesh.inverted();
         const bool locked = mesh.redacted();
+        if (!locked && mesh.screenLocked()) {
+            if (!wakePrompt) {
+                home();
+                wakePrompt = true;
+                notice = nullptr;
+                force = true;
+            }
+            if (mesh.pinPaused())
+                pin.clear();
+            else if (key.code >= '0' && key.code <= '9' && pin.size() < 6)
+                pin += char(key.code);
+            else if (key.code == Backspace && !pin.empty())
+                pin.pop_back();
+            else if (key.code == Escape)
+                pin.clear();
+            else if (key.code == Enter) {
+                const bool ok = mesh.unlockScreen(pin);
+                pin.clear();
+                if (!ok)
+                    notify("Incorrect PIN");
+            }
+            if (mesh.screenLocked()) {
+                if (!force && ready && !key.code && elapsed(lastUpdate) < 1000)
+                    return nullptr;
+                slint::Frame f{};
+                slint::ListFrame ui(f, rowIcons, listStorage, language());
+                f.mode = slint::Work;
+                ui.title(tr("Screen locked"), "ThinkNode M9");
+                ui.text(10, 58, 300, tr("Enter your PIN"), 20, INK, Align::Center);
+                for (unsigned i = 0; i < 6; ++i) {
+                    const int x = 33 + i * 43;
+                    ui.box(x, 100, 36, 44, INK, 5, i < pin.size() ? 0 : 2);
+                    if (i < pin.size())
+                        ui.box(x + 14, 118, 8, 8, AMBER, 4);
+                }
+                ui.text(8, 164, 304,
+                        mesh.pinPaused() ? tr("Try again in 30 seconds")
+                                         : (notice && elapsed(noticeStart) < 1800 ? notice : tr("Use the number keys")),
+                        14, INK, Align::Center);
+                ui.footer("Clear", "", "Delete", "Unlock");
+                ui.finish();
+                ready = display.render(f);
+                lastUpdate = ticks();
+                return ready ? display.data() : nullptr;
+            }
+        }
+        if (wakePrompt) {
+            wakePrompt = false;
+            pin.clear();
+            notice = nullptr;
+            key = {};
+            force = true;
+        }
         const bool pair = !locked && mesh.pairing();
+        if (pair || locked || mesh.screenLocked()) {
+            if (auto *active = mesh.activeTools())
+                active->stop();
+        }
         if (pair != pairing) {
+            if (pair && cursor.page == Page::Setup)
+                home();
             pairing = pair;
             force = true;
         }
@@ -664,11 +908,11 @@ class Screen
             slint::Frame f{};
             f.mode = slint::Reader;
             f.heading = "> ThinkNode M9";
-            f.name = "Locked";
+            f.name = tr("Locked");
             ready = display.render(f);
             return ready ? display.data() : nullptr;
         }
-        if (cursor.page == Page::Work && mesh.status().locked) {
+        if ((cursor.page == Page::Work || cursor.page == Page::Setup) && mesh.status().locked) {
             home();
             force = true;
         }
@@ -676,11 +920,23 @@ class Screen
             handle(key);
             force = true;
         }
+        if (key.code)
+            display.inverted = mesh.inverted();
+        force |= advanceInstruments();
         if (notice && elapsed(noticeStart) >= 1800) {
             notice = nullptr;
             force = true;
         }
         if (!force && ready && elapsed(lastUpdate) < 1000) {
+            if (instrument() && ((tool == Action::Detector && mesh.activeTools() &&
+                                  mesh.activeTools()->mode() == tools::ActiveTools::Mode::Detector) ||
+                                 (tool == Action::Route && tracing))) {
+                if (elapsed(instrumentTick) < 200)
+                    return nullptr;
+                display.data()->begin();
+                paintInstrument(*display.data());
+                return display.data();
+            }
             if (animation.empty() || elapsed(iconTick) < 200)
                 return nullptr;
             iconTick = ticks();
@@ -701,6 +957,12 @@ class Screen
         ready = renderPage();
         if (!ready)
             return nullptr;
+#ifdef M9_SIM_TEST
+        lastScreen = cursor.page;
+        lastIndex = cursor.index;
+        lastItems = count();
+        ++visits[unsigned(lastScreen)];
+#endif
         if (cursor.page == Page::Legend) {
             if (!legendShown || force) {
                 carto::key(*display.data()->map);
@@ -709,16 +971,18 @@ class Screen
             legendShown = true;
             return display.data();
         }
+        if (mapChanged)
+            display.chartChanged(legendShown);
         legendShown = false;
         if (cursor.page == Page::Map || cursor.page == Page::Atlas) {
             const bool offline = cursor.page == Page::Atlas;
-            if (mapChanged)
-                display.data()->mapChanged();
             const auto &camera = offline ? atlas.view : mesh.mapView();
-            fleet.update(*display.data(), camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode,
-                         ticks(), offline);
+            fleet.update(*display.data(), camera, mesh.nodes(), mesh.status().own, offline ? atlas.target : mapNode, ticks(),
+                         offline);
         }
 
+        if (instrument())
+            paintInstrument(*display.data());
         const bool dashboard = cursor.page == Page::Home;
         const int pitch = dashboard ? 24 : rowHeight;
         animation = {};
@@ -736,7 +1000,7 @@ class Screen
                 iconY = y;
                 iconTick = ticks();
             }
-            display.icon(mask, x, y, selected);
+            display.icon(mask, x, y, selected, selected && strip.size() > 1);
         }
         return display.data();
     }
@@ -749,45 +1013,54 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
     std::string title, extra = n ? format("%u / %u", cursor.index + 1, n) : "0";
     switch (page) {
     case Page::Nodes:
-        title = neighbors ? "Neighbors / Direct" : std::string("Nodes / ") + FILTERS[static_cast<unsigned>(filter)];
+        title = neighbors ? tr("Neighbors / Direct")
+                          : std::string(tr("Nodes")) + " / " +
+                                (!query.empty()          ? query
+                                 : hopLimit < 8          ? format(tr("%u hops max"), hopLimit)
+                                 : filter & (filter - 1) ? tr("Combined")
+                                                         : tr(FILTERS[filter ? __builtin_ctz(filter) : 0]));
         break;
     case Page::Filters:
-        title = "Node filter";
+        title = tr("Node filter");
         break;
     case Page::Channels:
-        title = "Channels";
+        title = tr("Channels");
         break;
     case Page::Chats:
-        title = "Chats";
-        extra = format("%u new", s.unread);
+        title = tr("Chats");
+        extra = format(tr("%u new"), s.unread);
         break;
     case Page::Quick:
-        title = "Quick replies";
+        title = tr("Quick replies");
         extra = name(recipient);
         break;
     case Page::Roles:
-        title = "Role / reboot";
+        title = tr("Role / reboot");
         break;
     case Page::Settings:
-        title = "Settings";
+        title = tr("Settings");
         break;
     case Page::Tools:
-        title = "Tools";
+        title = tr("Tools");
         break;
     default:
         return;
     }
     if (insertAfterOpen)
-        title = "Choose a chat";
+        title = tr("Choose a chat");
     p.title(title, extra);
+    if (page == Page::Nodes)
+        p.frame.gridX = neighbors ? 2 : 1;
+    if (page == Page::Tools)
+        p.frame.gridX = 3;
     if (!n) {
         const char *empty = page == Page::Nodes      ? "No matching nodes"
                             : page == Page::Channels ? "No active channels"
                             : page == Page::Quick    ? "No replies configured"
                                                      : "No messages yet";
-        p.empty(empty, page == Page::Chats                 ? "Press Enter to choose a channel"
-                       : page == Page::Nodes && !neighbors ? "Right opens the node filter"
-                                                           : "Back to return");
+        p.empty(tr(empty), tr(page == Page::Chats                 ? "Press Enter to choose a channel"
+                              : page == Page::Nodes && !neighbors ? "Right opens the node filter"
+                                                                  : "Back to return"));
     }
     const unsigned visible = page == Page::Settings || page == Page::Tools ? 6 : VISIBLE;
     const unsigned first = cursor.index < visible ? 0 : cursor.index - visible + 1;
@@ -798,15 +1071,17 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
         switch (page) {
         case Page::Nodes: {
             const auto *node = find(ids[i]);
-            if (node)
-                p.row(y, height, selected, icons::Node, shortName(*node) + "   " + node->user.long_name,
-                      node->rssi ? format("%d dBm", node->rssi) : "",
+            if (node) {
+                p.frame.signal[p.frame.samples++] = node->rssi;
+                p.row(y, height, selected, node->favorite ? Icon{icons::Star} : Icon{icons::Node},
+                      shortName(*node) + "   " + node->user.long_name, node->rssi ? format("%d dBm", node->rssi) : "",
                       distance(find(s.own), *node) + "  /  " + hops(node->hopsAway) + "  /  " + age(s.now, node->lastHeard));
+            }
             break;
         }
         case Page::Filters:
-            p.row(y, height, selected, i == static_cast<unsigned>(filter) ? Icon{icons::Check} : FILTER_ICONS[i], FILTERS[i],
-                  i == static_cast<unsigned>(filter) ? "On" : "");
+            p.row(y, height, selected, (i ? filter & (1u << i) : !filter) ? Icon{icons::Check} : FILTER_ICONS[i], tr(FILTERS[i]),
+                  (i ? filter & (1u << i) : !filter) ? "On" : "");
             break;
         case Page::Chats:
         case Page::Channels: {
@@ -821,7 +1096,7 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
                                     : key == ChannelKey::Default ? "Default key"
                                     : key == ChannelKey::Custom  ? "Custom key"
                                                                  : "Key unknown";
-                p.row(y, height, selected, icon, name(id), format("CH %u", id), label);
+                p.row(y, height, selected, icon, name(id), format("CH %u", id), tr(label));
                 break;
             }
             const auto *history = mesh.history(id);
@@ -836,7 +1111,7 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
             p.row(y, height, selected, icons::Chat, value(mesh.reply(i)));
             break;
         case Page::Roles:
-            p.row(y, height, selected, icons::Role, ROLES[i]);
+            p.row(y, height, selected, icons::Role, tr(ROLES[i]));
             break;
         case Page::Settings: {
             std::string current;
@@ -848,10 +1123,10 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
                 current = format("%d%%", s.brightness);
                 break;
             case 2:
-                current = s.timeout ? format("%d s", s.timeout) : "Off";
+                current = s.timeout ? format("%d s", s.timeout) : tr("Off");
                 break;
             case 3:
-                current = s.alerts ? "On" : "Off";
+                current = tr(s.alerts ? "On" : "Off");
                 break;
             case 4:
                 current = value(s.role);
@@ -860,20 +1135,29 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
                 current = "M9";
                 break;
             }
-            p.row(y, height, selected, SETTINGS_ICONS[i], SETTINGS[i], current);
+            p.row(y, height, selected, SETTINGS_ICONS[i], tr(SETTINGS[i]), current);
             break;
         }
-        case Page::Tools:
-            p.row(y, height, selected, TOOL_ICONS[i], TOOLS[i]);
+        case Page::Tools: {
+            constexpr const char *hints[] = {"Direct radio links", "RSSI history by peer", "Follow a packet",
+                                             "One-hop nodes",      "Timing and memory",    "Last 200 packets"};
+            p.row(y, height, selected, TOOL_ICONS[i], tr(TOOLS[i]), {}, tr(hints[i]));
             break;
+        }
         default:
             break;
         }
     }
     if (page == Page::Nodes)
-        p.footer("Back", neighbors ? "Up" : "> Filter", neighbors ? "Down" : "Map", "Details");
+        p.footer("Back", neighbors ? "Up" : "> Filter", neighbors ? "Down" : "N Find", "Details");
+    else if (page == Page::Filters)
+        p.footer("Apply", "Up / Dn", "> Toggle", "Only");
+    else if (page == Page::Settings)
+        p.footer("Back", "Up / Dn", "> Setup", "Select");
+    else if (page == Page::Channels)
+        p.footer("Back", "Up / Dn", "> Edit", "Select");
     else if (page == Page::Chats)
-        p.footer("Back", "> Channel", "Preset", n ? "Open" : "Channels");
+        p.footer("Back", "> Channel", "Del chat", n ? "Open" : "Channels");
     else if (page == Page::Quick)
         p.footer("Back", "Up", "Down", "Insert");
     else
@@ -883,15 +1167,18 @@ template <class Painter> void Screen::list(Painter &p, const Status &s)
 std::array<std::string, 6> Screen::metrics(const Status &s, const NodeRecord &node) const
 {
     const auto battery = node.deviceMetrics.battery_level;
-    return {distance(find(s.own), node), hops(node.hopsAway), node.rssi ? format("%d dBm", node.rssi) : "--",
+    return {distance(find(s.own), node),
+            hops(node.hopsAway),
+            node.rssi ? format("%d dBm", node.rssi) : "--",
             node.rssi ? format("%.1f dB", node.snr) : "--",
-            node.hasDeviceMetrics ? battery > 100 ? "External" : format("%u%%", battery) : "--", name(node.channel)};
+            node.hasDeviceMetrics ? battery > 100 ? tr("External") : format("%u%%", battery) : "--",
+            name(node.channel)};
 }
 
 void Screen::message(const ChatHistory::Entry &entry, std::string &meta, std::string &body) const
 {
     body = entry.text.c_str();
-    meta = entry.sent ? std::string("Me  ") + delivery(entry) : name(entry.node);
+    meta = entry.sent ? std::string(tr("Me")) + "  " + tr(delivery(entry)) : name(entry.node);
     const auto newline = body.find('\n');
     if (newline < 22 && body.substr(0, newline).find(':') != std::string::npos) {
         if (entry.sent)
@@ -910,7 +1197,7 @@ std::string Screen::draftLine(std::string draft, unsigned pos)
     int width = measure(prefix);
     size_t start = 0;
     while (width > 200 && start < at) {
-        width -= advance(prefix, start);
+        width -= flipctl::advance(prefix, start);
         start = nextChar(prefix, start);
     }
     return prefix.substr(start) + "|" + draft.substr(at);
