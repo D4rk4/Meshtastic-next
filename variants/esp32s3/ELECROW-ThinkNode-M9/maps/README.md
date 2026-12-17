@@ -1,5 +1,8 @@
 # Montenegro and the built-in world map
 
+This page describes release **2026.12.17.05**. See the
+[ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for all device controls.
+
 The **Montenegro** profile covers the country in one classic Garmin IMG.
 It uses the Geofabrik extract, with the OSM coastline and islands for sea fill.
 The **Virpazar** profile covers Lake Skadar’s western shore, including wetlands,
@@ -20,9 +23,36 @@ For regional detail, place the generated file at `/Garmin/gmapsupp.img` on micro
 The M9 uses the current position or the center of the regional IMG before acquiring a fix.
 Regional detail appears automatically when the scale bar reaches **20 km**.
 The world map remains visible outside regional coverage. Zoom out to return to the
-world map alone. Use the arrow keys to pan and + or - to zoom. Press **T** or the map key to switch between the vector map and the node map.
+world map alone. Use the arrow keys to pan and + or - to zoom. Enter toggles the
+Up / Down keys between Pan and Zoom. Press **T** or the map key to switch
+between the vector map and the node map.
 Press **L** to open or close the legend. Follow GPS keeps the local fix centered.
 Panning suspends tracking. Press **C** to resume it without changing the zoom.
+
+## Waypoints and guidance
+
+After panning, the crosshair marks the map center. Hold **Enter** on either map
+to mark that position. Set a name, description, icon and expiry, then choose
+**Save or send**. Enter or Right opens a text field, Diacritic switches RU / EN,
+Backspace deletes, and Enter saves the field. Left / Right changes the icon or
+expiry. Expiry requires a valid device clock.
+
+Choose **Save locally**, **Send to channel**, or **Send to node** and hold
+Enter at the confirmation. The channel option uses the selected channel's
+settings; direct sends use PKI and require the peer's public key. To keep and
+send the same mark, save it first and then use **Forward**. Sending queues a
+packet; delivery depends on the mesh.
+
+Press **W** to list waypoints. Enter centers the selected point; Right opens its
+card. When a waypoint is selected on the map, **D** also opens the card. Choose
+**Show on map**, **Go To**, **Forward**, **Delete locally** or **Info**.
+When a received waypoint banner appears, the dedicated Map key shows it; the
+waypoint remains available from W while it has not expired.
+
+**Go To** displays straight-line distance and initial true bearing from a valid
+GPS fix. An outlined edge arrow points toward an offscreen waypoint. It does not
+calculate road routes or turn instructions. Press **C** to follow GPS or **X**
+to stop guidance.
 
 Use **one regional IMG at a time**. Each build creates a file named `gmapsupp.img`.
 Keep regional outputs in separate folders and back up any existing file on the card.

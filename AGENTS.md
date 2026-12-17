@@ -1,5 +1,9 @@
 # Agent instructions
 
+## Meshtastic-next release gate
+
+Before every release, update the root README, all M9 documentation (including the Slint and map guides), and the illustrated [ThinkNode M9 User Guide](manual/ThinkNode-M9-User-Guide.pdf). Check hardware keys, menus, screen captures, installation commands and links against the release build. Verify the PDF cover, edition, contents and page layout before tagging. Write the release notes in English and separate host verification from physical-device results. Attach the matching guide to the GitHub release.
+
 > **TL;DR**
 >
 > |                |                                                                                                                           |

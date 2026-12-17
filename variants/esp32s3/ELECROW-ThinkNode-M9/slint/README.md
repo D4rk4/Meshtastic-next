@@ -1,5 +1,8 @@
 # FlipCTL-Slint on the ThinkNode M9
 
+This page describes release **2026.12.17.05**. See the
+[ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for the complete controls and settings.
+
 `thinknode_m9-slint` and the compatibility names `thinknode_m9-tft` and
 `thinknode_m9-flipctl` use the same standalone Slint color UI. The base
 `thinknode_m9` target keeps its stock monochrome UI. The M9 profiles do not
@@ -47,9 +50,9 @@ pio run -e thinknode_m9-slint
 The pre-script builds the no_std Rust static library for Xtensa. Use
 `sh variants/esp32s3/ELECROW-ThinkNode-M9/slint/checks/firmware.sh` with
 the Espressif tools on PATH to check the ELF and link map. The firmware now
-uses the core message history and configured canned messages. Existing MUI
-message logs are not imported. Use a Meshtastic client for initial region
-selection, radio configuration and options absent from the local settings menu.
+uses the core message history and configured canned messages. Settings supports
+region selection, LoRa and channel configuration, connectivity, display, storage
+and device controls. Use a Meshtastic client for options not available locally.
 
 ## Controls
 
@@ -61,6 +64,9 @@ selection, radio configuration and options absent from the local settings menu.
 | Up / Down in chat        | Select an older or newer message                                              |
 | Hold Enter in chat       | Read the selected message, then use arrows to change pages                    |
 | Enter in chat            | Send the draft                                                                |
+| Hold Backspace in chat   | Copy a selected failed message into an empty draft for retry                  |
+| Reply key in chat        | Choose a canned reply; Right edits it, hold Enter inserts and sends it        |
+| Backspace in Chats       | Delete the selected chat locally after confirmation                           |
 | D on MeshWork home       | Toggle the local demo                                                         |
 | M on Home                | Open the node map without SD or network access                                |
 | Map key or Map menu item | Open the built-in world map with automatic microSD detail at 20 km and closer |
@@ -70,9 +76,14 @@ selection, radio configuration and options absent from the local settings menu.
 | M on vector map          | Restore your own readings without recentering                                 |
 | N on node map            | Center the next positioned peer in numeric node ID order                      |
 | D on node map            | Open the focused peer's details. Enter there opens chat                       |
-| C                        | Recenter and resume Follow GPS                                                |
-| Arrows, + and -          | Pan and change zoom                                                           |
-| Enter on map             | Toggle up/down between panning and zoom                                       |
+| C on a map               | Recenter and resume Follow GPS                                                |
+| Arrows on a map          | Pan; when Zoom is selected, Up / Down changes zoom                            |
+| + / - on a map           | Change zoom                                                                   |
+| Enter on a map           | Toggle Up / Down between Pan and Zoom                                         |
+| Hold Enter on a map      | Mark the map center as a waypoint                                             |
+| W on a map               | List waypoints                                                                |
+| D on a selected waypoint | Open its waypoint card                                                        |
+| X during Go To           | Stop waypoint guidance                                                        |
 | Esc                      | Return                                                                        |
 | Hold Enter on Home       | Open the offline node map                                                     |
 
@@ -82,7 +93,8 @@ holds the last center until a valid fix arrives.
 
 The node view uses Web Mercator with wrapped longitude and zoom levels 1-19.
 Both maps keep north up and display up to 32 targets, reserving room for the
-local and selected positions. A black triangle with a white edge marks the M9.
+local, selected and displayed waypoint positions. A crosshair marks the map
+center after a manual pan. A black triangle with a white edge marks the M9.
 Green triangles mark moving peers and magenta highlights the selected peer.
 Dots mark positions without a reliable direction. A white pointer with an N
 in the upper left indicates north.
@@ -98,6 +110,49 @@ are treated as stopped. Direction expires after 15 seconds for the M9 or
 The replay uses synthetic positions every second. Live update rates depend
 on the GNSS and mesh reporting intervals.
 See [building a Montenegro, Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
+
+## Waypoints
+
+On either map, pan to the desired position and hold **Enter** to mark the
+center. Choose **Name**, **Description**, **Icon**, **Expires** and
+**Save or send**. Enter or Right opens a text field; the Diacritic key switches
+between Russian and English input, Backspace deletes, and Enter saves the field.
+Use Left / Right to choose the icon and expiry. A name is required. An expiry
+requires a valid device clock.
+
+Choose **Save locally**, **Send to channel**, or **Send to node**, choose the
+recipient when applicable, and hold Enter to confirm. A channel send uses the
+selected channel's settings; a direct send uses PKI and requires a usable peer
+key. Sending queues a packet and does not guarantee delivery. To keep and send
+a mark, save it locally and use **Forward** from its card.
+
+Press **W** on a map, select a waypoint and press Enter to center it, or Right
+to open its card. Press **D** while a waypoint is selected to open the same
+card. The card offers **Show on map**, **Go To**, **Forward**, **Delete locally**
+and **Info**. Deletion affects the local copy. When a received waypoint banner
+appears, press the dedicated Map key to show it, or open the list later with W.
+
+**Go To** follows the current GPS fix and shows the direct distance and initial
+true bearing to the waypoint. An outlined arrow points toward a waypoint outside
+the visible map. This is straight-line guidance, without road routing or turn
+instructions. If there is no valid fix, the display waits for GPS. **C** resumes
+Follow GPS and **X** stops guidance.
+
+## Chats, storage and channel invitations
+
+Message history is stored in LittleFS when available. **Settings > Storage >
+History status** shows its state. **Import MUI chats** imports the latest local
+MUI messages that fit; it is a separate operation. Storage settings also mount
+or eject microSD, save or load an M9 UI profile, manage identity-key backups and
+receive a map over FTP. Identity backups and FTP are unencrypted; protect the
+card and use only a trusted network. Reset config keeps the identity key but
+erases settings, channels, chats, nodes and waypoints.
+
+Under a channel's settings, **Share via mesh** offers an invitation to an
+eligible peer using PKI. Compare the displayed fingerprints on both devices
+before holding Enter to trust them. Review the channel and hold Enter to send;
+the receiver reviews and accepts the invitation on their device. The recipient
+needs a free secondary channel slot and compatible LoRa settings.
 
 ## Tools
 

@@ -6,17 +6,38 @@ Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.c
   <img src="images/m9/thinknode-m9.png" width="760" alt="Two ThinkNode M9 mockups showing the FlipCTL home screen and an offline vector map of Virpazar near Lake Skadar">
 </p>
 
-*ThinkNode M9 mockups with 320 × 240 emulator captures. The map uses real OpenStreetMap data. Node positions and radio readings are simulated.*
+_ThinkNode M9 mockups with 320 × 240 emulator captures. The map uses real OpenStreetMap data. Node positions and radio readings are simulated._
+
+**[Download the M9 user guide (PDF)](manual/ThinkNode-M9-User-Guide.pdf)** · [Firmware 2026.12.17.05](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.17.05) · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
+
+The illustrated guide identifies the physical controls on **page 4**. Start with **pages 20-23** for waypoints, **page 40** for installation and recovery, or **page 42** for keyboard shortcuts. The linked reference index on **page 44** leads to individual settings, valid ranges, confirmation steps and recovery actions.
+
+## First field setup
+
+1. Install the ThinkNode M9 firmware from [Releases](https://github.com/D4rk4/Meshtastic-next/releases). Read the installation section below before choosing an image.
+2. On the home screen press **R** to set the LoRa region. Restart after initial setup, review the modem preset and frequency slot, then enable transmission explicitly.
+3. Open **Nodes** and select a peer. Press **U** for a fresh position or sensor request, favorites, contact management and invite trust. Press **B** in the node list to review ignored nodes.
+4. Open **Settings** and press **Right** for device setup. Configure radio, Wi-Fi, MQTT, per-channel uplink and downlink, GPS, Smart Position, display, power and time on the M9.
 
 ## FlipCTL on the M9
 
 The [FlipCTL](https://github.com/flipperdevices/flipctl-slint) interface runs on Slint and writes directly to the M9 display. The firmware keeps the black-and-orange UI in a 1-bit buffer and allocates a separate 16-color buffer only while a map is open. It sends changed parts of the screen over SPI.
 
-| Node details | Channels | MeshWork demo |
-| :---: | :---: | :---: |
+|                                  Node details                                  |                                Channels                                 |                               MeshWork demo                                |
+| :----------------------------------------------------------------------------: | :---------------------------------------------------------------------: | :------------------------------------------------------------------------: |
 | ![Peer distance, hop count, RSSI, SNR and battery level](images/m9/detail.png) | ![Channel list showing default and custom keys](images/m9/channels.png) | ![MeshWork demo showing approvals, tasks and projects](images/m9/work.png) |
 
 From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a peer, then **Enter** again to open a direct chat. In a conversation, hold **Enter** to read a long message one page at a time.
+
+The chat editor reports the byte budget for the selected destination. The diacritic key switches between English and Russian input. Press **Right** on a preset to edit it. Each conversation tracks unread messages separately. Alert and detection packets can trigger a banner.
+
+### Invite another M9
+
+On both devices, open the other node and choose **U → Invite trust**. Compare the public key fingerprints on the two screens before accepting. Both devices must be in radio range of the same mesh and have compatible LoRa settings.
+
+On the sender, select a private channel, press **Right**, then choose **Share via mesh**. Select the recipient and hold **Enter** to send. On the receiving M9, review the proposed secondary slot on the home screen and hold **Enter** to import. The sender receives confirmation after the other device saves the channel. The primary channel and radio settings stay unchanged.
+
+The invite requires PKI and uses a separate application packet. Public and inherited keys are excluded. The QR option remains available for phones.
 
 ## Offline maps
 
@@ -24,8 +45,8 @@ From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a
 
 For street detail, [build a Montenegro IMG](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) or use another compatible Garmin IMG. Copy the file to `/Garmin/gmapsupp.img` at the root of the microSD card. When the scale bar reads **20 km** or less, the M9 automatically draws regional detail wherever it overlaps the screen. The world map remains visible beyond the regional file’s bounds. Both maps are vector-only. Legacy PNG tiles and raster PMTiles archives are no longer supported.
 
-| Node positions | Virpazar and Lake Skadar | Virpazar town center |
-| :---: | :---: | :---: |
+|                               Node positions                                |                              Virpazar and Lake Skadar                               |                              Virpazar town center                              |
+| :-------------------------------------------------------------------------: | :---------------------------------------------------------------------------------: | :----------------------------------------------------------------------------: |
 | ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Drinking water and lodging in Virpazar at zoom 16](images/m9/virpazar16.png) |
 
 - Press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
@@ -35,9 +56,23 @@ Press **L** on either map to open the legend. It covers 20 types of points of in
 
 On the vector map, street names follow the roads and route numbers appear in boxes. While you move, the header can show a nearby road that matches your course. The match is approximate and never moves your GPS position.
 
-| Map legend | Podgorica | Morača riverfront |
-| :---: | :---: | :---: |
+|                                    Map legend                                     |                            Podgorica                            |                         Morača riverfront                         |
+| :-------------------------------------------------------------------------------: | :-------------------------------------------------------------: | :---------------------------------------------------------------: |
 | ![Symbols for 20 point categories and ten types of terrain](images/m9/legend.png) | ![Podgorica road network and rivers](images/m9/podgorica12.png) | ![Streets and places along the Morača](images/m9/podgorica15.png) |
+
+### Mark and share a waypoint
+
+Pan the map until the crosshair is over the target. Hold **Enter** to mark it. Enter a name, add an optional description, select an icon and choose an expiry. Open **Save or send** and choose local storage, a channel, or a direct recipient. Hold **Enter** to confirm. A local save sends no radio packet. Channel recipients can see the exact coordinates. A direct send requires PKI.
+
+|                           Mark a location                            |                               Inspect a waypoint                               |                      Follow a bearing                       |
+| :------------------------------------------------------------------: | :----------------------------------------------------------------------------: | :---------------------------------------------------------: |
+| ![Name, icon and expiry for Riverside](images/m9/waypoint-mark.webp) | ![Waypoint card with range, bearing and actions](images/m9/waypoint-card.webp) | ![Go To on the Virpazar map](images/m9/waypoint-guide.webp) |
+
+- Press **Map** when a waypoint banner appears. Later, press **W** on either map, select a point, and press **Enter** to center it or **Right** to open its card.
+- Press **D** on a selected point for details, forwarding or local deletion. Forwarding sends a new copy with the original expiry. Local deletion leaves other users’ copies intact.
+- **Go To** shows straight-line distance and true bearing from a GPS fix. An edge arrow indicates an offscreen target. Press **C** to resume GPS follow or **X** to stop guidance. The bearing does not account for terrain, barriers or roads.
+
+[Watch the waypoint workflow in the emulator](images/m9/waypoints.gif). The M9 uses the standard Meshtastic `WAYPOINT_APP` packet format.
 
 ### Moving nodes
 
@@ -45,11 +80,11 @@ Both maps keep north at the top. The white **N** arrow stays fixed in the upper 
 
 On the vector map, press **N** to cycle through visible peers. The selected peer turns magenta and its course and speed appear in the header when available. A **~** marks an estimate from two recent positions. Press **M** to return to your own readings without moving the map.
 
-| Virpazar · M-2 and R-15 | Podgorica · Morača crossings |
-| :---: | :---: |
+|                                        Virpazar · M-2 and R-15                                         |                                          Podgorica · Morača crossings                                          |
+| :----------------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------: |
 | ![M9 following M-2 past the wetlands as two peers move through Virpazar](images/m9/virpazar-fleet.gif) | ![M9 crossing Millennium Bridge while a selected peer stops and resumes moving](images/m9/podgorica-fleet.gif) |
 
-*Both emulator replays show three minutes of simulated GPS reports at 12.5× speed. On a real mesh, markers stay at the last reported position until a new fix arrives.*
+_Both emulator replays show three minutes of simulated GPS reports at 12.5× speed. On a real mesh, markers stay at the last reported position until a new fix arrives._
 
 ### Garmin IMG compatibility
 
@@ -58,6 +93,10 @@ The [Montenegro map guide](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
 Each source must contain a **single classic, unencrypted IMG map** with contiguous TRE, RGN and LBL sections and 8-bit labels. The M9 does not support NT/GMP maps, multi-map archives, custom TYP styles or turn-by-turn routing.
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Both examples use the [Geofabrik Montenegro extract](https://download.geofabrik.de/europe/montenegro/index.html).
+
+## Storage and recovery
+
+**Settings → Right → Storage** reports the state of the chat journal on LittleFS separately from microSD. Save or restore the display and banner profile at `/m9-ui.bin` on microSD. This file excludes identity keys, radio settings, PINs and network credentials. Identity backup is a separate operation. Protect the card because the identity backup is unencrypted.
 
 ## Build for ThinkNode M9
 
@@ -73,7 +112,7 @@ cd Meshtastic-next
 pio run -e thinknode_m9-slint
 ```
 
-The build produces firmware in `.pio/build/thinknode_m9-slint/`. Use a Meshtastic client to set your region and radio configuration. The [M9 firmware guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md) covers the keyboard controls, memory layout, alternate build targets and host simulator.
+The build produces firmware in `.pio/build/thinknode_m9-slint/`. The M9 can configure its own region and radio. The [M9 firmware guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md) covers the keyboard controls, memory layout, alternate build targets and host simulator.
 
 **Hardware status.** The firmware builds for ESP32-S3 and the UI has been tested in the host simulator. Display behavior, radio traffic and microSD performance still need verification on a physical M9.
 

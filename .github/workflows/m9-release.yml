@@ -63,7 +63,9 @@ jobs:
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/ota.bin" https://github.com/meshtastic/esp32-unified-ota/releases/download/v1.0.1/mt-esp32s3-ota.bin
           python bin/package-m9.py "$(python bin/buildinfo.py long)" "$RUNNER_TEMP/ota.bin" "$RUNNER_TEMP/m9"
+          cp manual/ThinkNode-M9-User-Guide.pdf "$RUNNER_TEMP/m9/"
           cd "$RUNNER_TEMP/m9"
+          sha256sum ThinkNode-M9-User-Guide.pdf >> SHA256SUMS
           sha256sum -c SHA256SUMS
           unzip -t firmware-*.zip
 
@@ -94,9 +96,19 @@ jobs:
         run: |
           cd m9
           sha256sum -c SHA256SUMS
-          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$(jq -rn --arg tag "$GITHUB_REF_NAME" '$tag|@uri')" --jq .sha)
+          tag=$(jq -rn --arg name "$GITHUB_REF_NAME" '$name|@uri')
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
           test "$tag_sha" = "$GITHUB_SHA"
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
+          notes="$RUNNER_TEMP/notes.md"
+          if [ "$(jq -r .object.type <<< "$ref")" = tag ]; then
+            oid=$(jq -r .object.sha <<< "$ref")
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/$oid" --jq .message > "$notes"
+          fi
+          if [ ! -s "$notes" ]; then
+            printf 'FlipCTL-Slint for the Elecrow ThinkNode M9 (ESP32-S3), built from %s. See the attached user guide for installation and operating instructions.\n' "$GITHUB_SHA" > "$notes"
+          fi
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ThinkNode M9 · $GITHUB_REF_NAME" \
-            --notes "FlipCTL-Slint for the Elecrow ThinkNode M9 (ESP32-S3), built from $GITHUB_SHA. The ZIP contains the update and factory images, LittleFS, OTA, manifest and installers. The LittleFS image includes an overview map. Factory installation writes it, while app-only updates preserve the existing filesystem. Add /Garmin/gmapsupp.img on microSD for detailed maps." \
-            -- "$GITHUB_REF_NAME" firmware-*.zip firmware-*.bin littlefs-*.bin mt-esp32s3-ota.bin firmware-*.mt.json SHA256SUMS
+            --notes-file "$notes" \
+            -- "$GITHUB_REF_NAME" firmware-*.zip firmware-*.bin littlefs-*.bin mt-esp32s3-ota.bin firmware-*.mt.json ThinkNode-M9-User-Guide.pdf SHA256SUMS

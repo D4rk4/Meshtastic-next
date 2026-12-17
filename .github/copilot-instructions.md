@@ -700,6 +700,8 @@ The project uses GitHub Actions extensively for CI/CD. Key workflows are in `.gi
 
 ### Release Workflows
 
+For ThinkNode M9 releases, complete the [Meshtastic-next release gate](../AGENTS.md#meshtastic-next-release-gate) before pushing a tag.
+
 - **`release_channels.yml`** - Triggered on GitHub release publish
   - Builds Docker images
   - Packages for PPA (Ubuntu), OBS (openSUSE), and COPR (Fedora)
