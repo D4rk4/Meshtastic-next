@@ -38,9 +38,9 @@ struct Frame {
     const Block *blocks;
     const char *notice;
     const char *historyCaption, *emptyCaption;
-    uint32_t language;
+    uint32_t language, bars;
 };
-static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 720 : 864));
+static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 724 : 864));
 
 extern "C" void *m9_create();
 using LineWriter = void (*)(void *, unsigned, unsigned, const uint16_t *, unsigned);

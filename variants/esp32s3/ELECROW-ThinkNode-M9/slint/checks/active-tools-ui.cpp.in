@@ -7,6 +7,11 @@
 
 using namespace flipctl;
 static uint32_t now;
+static std::vector<std::string> rendered;
+struct RenderedLabel { int x, y; std::string text; };
+static std::vector<RenderedLabel> positioned;
+static std::string renderedExtra, renderedNotice;
+static std::array<std::string, 4> renderedButtons;
 uint32_t flipctl::ticks() { return now; }
 
 namespace flipctl::meshwork
@@ -18,8 +23,19 @@ void draw(slint::ListFrame &) {}
 const char *summary() { return "Ready"; }
 }
 extern "C" void *m9_create() { static int display; return &display; }
-extern "C" bool m9_render(void *, const slint::Frame *, void *target, slint::LineWriter write)
+extern "C" bool m9_render(void *, const slint::Frame *frame, void *target, slint::LineWriter write)
 {
+    rendered.clear();
+    positioned.clear();
+    renderedExtra = frame->extra ? frame->extra : "";
+    renderedNotice = frame->notice ? frame->notice : "";
+    for (unsigned i = 0; i < renderedButtons.size(); ++i)
+        renderedButtons[i] = frame->buttons[i] ? frame->buttons[i] : "";
+    for (unsigned i = 0; i < frame->blockCount; ++i)
+        if (frame->blocks[i].label) {
+            rendered.emplace_back(frame->blocks[i].label);
+            positioned.push_back({frame->blocks[i].x, frame->blocks[i].y, frame->blocks[i].label});
+        }
     const uint16_t pixel = 0xfc00;
     write(target, 0, 0, &pixel, 1);
     return true;
@@ -30,6 +46,8 @@ struct TestMesh final : Mesh {
     Panel current = Panel::Home;
     bool settingsLocked = false, locked = false, pair = false, tx = true;
     unsigned protectionBits = 0, detectorPings = 0, requests = 0;
+    unsigned routeCount = 0;
+    std::array<uint32_t, 4> route{10, 13, 16, 10};
     AccessGate gate;
     tools::ActiveTools active;
     tools::PacketLog packets;
@@ -43,6 +61,8 @@ struct TestMesh final : Mesh {
             std::snprintf(node.user.short_name, sizeof(node.user.short_name), "N%u", i);
             node.rssi = -90 - int(i);
             node.snr = 8;
+            node.signalValid = true;
+            node.signalAt = now;
             node.hopsAway = i % 3;
             node.lastHeard = 1700000000;
             node.position = {424400000 + int(i) * 6500, 192600000, 9};
@@ -73,7 +93,10 @@ struct TestMesh final : Mesh {
     bool redacted() const override { return locked; }
     tools::ActiveTools *activeTools() override { return &active; }
     bool detectorPing() override { ++detectorPings; return true; }
-    bool requestPosition(uint32_t, uint8_t) override { ++requests; return true; }
+    uint32_t requestPosition(uint32_t, uint8_t) override { return ++requests; }
+    unsigned routeHops() const override { return routeCount; }
+    uint32_t routeHop(unsigned i) const override { return i < routeCount ? route[i] : 0; }
+    bool routeReturning(unsigned i) const override { return i >= 2 && i < routeCount; }
     bool clearToolStats() override { packets.clearStatistics(); return true; }
     bool clearPacketLog() override { packets.clearLog(); return true; }
     const tools::PacketLog *packetLog() const override { return &packets; }
@@ -90,11 +113,127 @@ struct TestMesh final : Mesh {
 int main()
 {
     TestMesh mesh;
+    const Raster *lastRaster = nullptr;
     auto step = [&](uint32_t key = 0, bool held = false) {
         now += 50;
-        assert(update(mesh, {key, held}, true));
+        lastRaster = update(mesh, {key, held}, true);
+        assert(lastRaster);
         return 0u;
     };
     auto save = [](const char *) {};
     testActiveTools(mesh, step, save);
+    mesh.peers = TestMesh().peers;
+    ++mesh.revision;
+    const auto contains = [](const char *needle) {
+        return std::any_of(rendered.begin(), rendered.end(), [&](const auto &s) { return s.find(needle) != std::string::npos; });
+    };
+    const auto at = [](int x, int y) {
+        const auto it = std::find_if(positioned.begin(), positioned.end(), [&](const auto &v) { return v.x == x && v.y == y; });
+        assert(it != positioned.end());
+        return it->text;
+    };
+    const auto graph = [&](std::initializer_list<int> values) {
+        tools::SignalTrace expected;
+        unsigned sequence = 0;
+        for (const int value : values)
+            expected.sample(13, ++sequence, value, true, now);
+        Raster reference{};
+        expected.paint(reference);
+        for (unsigned y = 95; y < 143; ++y)
+            for (unsigned column = 2; column < 38; ++column)
+                assert(lastRaster->bits[y][column] == reference.bits[y][column]);
+    };
+    step(HOME_KEY);
+    step(Up); step(Enter); step(Enter); step(Down); step(Enter);
+    assert(lastScreen == Page::Info && mesh.lastInfo == Action::Scanner && contains("-93 dBm"));
+    step(' ');
+    assert(at(200, 45) == "-- dBm" && at(96, 49) == "--");
+    assert(at(8, 176) == "--" && at(112, 176) == "0" && at(217, 176) == "--");
+    graph({});
+    assert(renderedNotice.empty() && renderedButtons[3] == "SP Stop");
+    auto &peer = mesh.peers.at(13);
+    peer.rssi = -104; peer.snr = 3; peer.signalAt = now; ++peer.signalSequence;
+    step();
+    assert(at(200, 45) == "-- dBm" && at(112, 176) == "0");
+    assert(mesh.active.observeScan(13, 10, mesh.active.pendingRequest(), 10, -55, 9.0f, true, now));
+    step();
+    assert(contains("-55 dBm") && contains("SNR 9.0"));
+    assert(at(96, 49) == "Just now" && at(8, 176) == "-55" && at(112, 176) == "1" && at(217, 176) == "-55");
+    graph({-55});
+    assert(renderedExtra == "Done" && renderedNotice.empty() && renderedButtons[3] == "SP Scan");
+    now += 60000;
+    step();
+    assert(at(96, 49) == "1m ago" && at(8, 176) == "-55" && at(217, 176) == "-55");
+    peer.rssi = -100; peer.snr = 4.5f; peer.signalAt = now; ++peer.signalSequence;
+    step();
+    assert(at(200, 45) == "-55 dBm" && at(8, 176) == "-55" && at(112, 176) == "1");
+    now += tools::signalLifetimeMs;
+    step();
+    assert(at(200, 45) == "-- dBm" && at(96, 49) == "--" && at(112, 176) == "0");
+    graph({});
+    peer.signalAt = now; ++peer.signalSequence;
+    step();
+    assert(at(200, 45) == "-- dBm" && at(112, 176) == "0");
+    step(Escape); step(Enter);
+    assert(lastScreen == Page::Info && contains("-100 dBm") && contains("SNR 4.5"));
+    assert(at(96, 49) == "Just now" && at(8, 176) == "-100" && at(112, 176) == "1" && at(217, 176) == "-100");
+    graph({-100});
+    assert(!mesh.active.scanSample() && !mesh.active.total());
+    step('R');
+    const auto firstRequest = mesh.active.pendingRequest();
+    assert(at(200, 45) == "-- dBm" && at(112, 176) == "0");
+    now += 4950; step();
+    const auto secondRequest = mesh.active.pendingRequest();
+    assert(firstRequest && secondRequest && firstRequest != secondRequest);
+    assert(mesh.active.observeScan(13, 10, secondRequest, 10, -88, 6, true, now));
+    assert(mesh.active.observeScan(13, 10, firstRequest, 10, -112, 2, true, now));
+    step();
+    assert(at(200, 45) == "-112 dBm" && at(8, 176) == "-112" && at(112, 176) == "2" && at(217, 176) == "-88");
+    graph({-88, -112});
+    assert(renderedNotice.empty() && renderedButtons[3] == "SP Stop");
+    step(' ');
+    assert(at(200, 45) == "-100 dBm" && at(8, 176) == "-100" && at(112, 176) == "1");
+    graph({-100});
+    step(HOME_KEY);
+    step(Up); step(Enter); step(Enter);
+    step(Down); step(Down); step(Enter);
+    assert(lastScreen == Page::Nodes);
+    step(Enter);
+    assert(lastScreen == Page::Detail);
+    mesh.routeCount = 4;
+    step(Right);
+    assert(lastScreen == Page::Info && mesh.lastInfo == Action::Route);
+    step(Down);
+    assert(contains("N3"));
+    step(Enter);
+    assert(lastScreen == Page::Detail);
+    step(Escape);
+    assert(lastScreen == Page::Info);
+    step('R');
+    step(Enter);
+    assert(lastScreen == Page::Info);
+    step(HOME_KEY);
+
+    mesh.packets = {};
+    for (unsigned i = 0; i < 1200; ++i)
+        mesh.packets.append(13, 67, -90);
+    step(Up); step(Enter); step(Enter);
+    for (unsigned i = 0; i < 4; ++i) step(Down);
+    step(Enter); step(Down); step(Down);
+    assert(lastScreen == Page::Info && contains("1200"));
+    step(HOME_KEY);
+    mesh.packets = {};
+    tools::PacketLog::Extra extra{};
+    extra.towardsCount = 2;
+    extra.towards[0] = 0x1234;
+    extra.towards[1] = 0x5678;
+    mesh.packets.append(13, 70, -95, true, 16, 1, 1700000000, 7.5f, 123, extra);
+    step(Up); step(Enter); step(Enter);
+    for (unsigned i = 0; i < 5; ++i) step(Down);
+    step(Enter); step(Enter);
+    assert(lastScreen == Page::Info && contains("TRACEROUTE") && contains("1234") && contains("5678"));
+    step(Escape);
+    assert(lastScreen == Page::Info);
+    step(HOME_KEY);
+    std::puts("Tool details: selected route hops, full counters and packet routes passed");
 }

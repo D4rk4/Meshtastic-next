@@ -47,15 +47,14 @@ class Fleet final : public MapOverlay
         const int w = carto::width(t.name) + 8;
         for (const int v : {-1, 1})
             for (const int h : {1, -1}) {
-                const int x = t.x + (h > 0 ? 10 : -w-10), y = t.y + (v > 0 ? 5 : -19);
-                if (x < 1 || x + w >= 320 || y < 1 || y + 14 >= bottom ||
-                    (x < 30 && y < 33) || (x < 74 && y > 141))
+                const int x = t.x + (h > 0 ? 10 : -w - 10), y = t.y + (v > 0 ? 5 : -19);
+                if (x < 1 || x + w >= 320 || y < 1 || y + 14 >= bottom || (x < 30 && y < 33) || (x < 74 && y > 141))
                     continue;
                 bool clear = true;
                 for (int i = 0; i < size; ++i) {
                     const auto &p = items[i];
-                    if ((t.id != p.id && overlaps(x,y,w,14,p.x-11,p.y-11,23,23)) ||
-                        (p.tagWidth && overlaps(x,y,w,14,p.tagX-1,p.tagY-1,p.tagWidth+2,16))) {
+                    if ((t.id != p.id && overlaps(x, y, w, 14, p.x - 11, p.y - 11, 23, 23)) ||
+                        (p.tagWidth && overlaps(x, y, w, 14, p.tagX - 1, p.tagY - 1, p.tagWidth + 2, 16))) {
                         clear = false;
                         break;
                     }
@@ -70,35 +69,39 @@ class Fleet final : public MapOverlay
     }
 
   public:
-    void update(Raster &r, const geo::View &camera, const NodeStore::Records &nodes, uint32_t own, uint32_t focus,
-                uint32_t now, bool atlas)
+    template <class Include = geo::AllNodes>
+    void update(Raster &r, const geo::View &camera, const NodeStore::Records &nodes, uint32_t own, uint32_t focus, uint32_t now,
+                bool atlas, Include allowed = {})
     {
         bottom = atlas ? 160 : 181;
         std::array<Target, limit> next{};
         int n = 0;
         geo::Atlas view{camera, focus};
-        view.visit(nodes, own, limit, bottom, [&](const NodeRecord &node, geo::Pixel pos) {
-            auto &t = next[n++];
-            t.id = node.id;
-            t.x = pos.x;
-            t.y = pos.y;
-            t.own = node.id == own;
-            t.selected = !t.own && node.id == focus;
-            const auto &motion = node.motion;
-            if (motion.moving(now, t.own)) {
-                const float a = motion.course * float(geo::pi / 180);
-                t.dx = std::lround(256 * std::sin(a));
-                t.dy = std::lround(-256 * std::cos(a));
-                t.moving = true;
-            }
-            if (!t.own && (t.moving || t.selected)) {
-                const char *name = node.user.short_name;
-                if (*name && std::all_of(name, name + strnlen(name, 4), [](char c) { return c >= 32 && c <= 126; }))
-                    memcpy(t.name, name, 4);
-                else
-                    snprintf(t.name, sizeof(t.name), "%04X", unsigned(node.id & 0xffff));
-            }
-        });
+        view.visit(
+            nodes, own, limit, bottom,
+            [&](const NodeRecord &node, geo::Pixel pos) {
+                auto &t = next[n++];
+                t.id = node.id;
+                t.x = pos.x;
+                t.y = pos.y;
+                t.own = node.id == own;
+                t.selected = !t.own && node.id == focus;
+                const auto &motion = node.motion;
+                if (motion.moving(now, t.own)) {
+                    const float a = motion.course * float(geo::pi / 180);
+                    t.dx = std::lround(256 * std::sin(a));
+                    t.dy = std::lround(-256 * std::cos(a));
+                    t.moving = true;
+                }
+                if (!t.own && (t.moving || t.selected)) {
+                    const char *name = node.user.short_name;
+                    if (*name && std::all_of(name, name + strnlen(name, 4), [](char c) { return c >= 32 && c <= 126; }))
+                        memcpy(t.name, name, 4);
+                    else
+                        snprintf(t.name, sizeof(t.name), "%04X", unsigned(node.id & 0xffff));
+                }
+            },
+            allowed);
         int labels = 0;
         for (int i = n - 1; i >= 0 && labels < 8; --i) {
             place(next[i], next.data(), n);
@@ -148,17 +151,19 @@ class Fleet final : public MapOverlay
             for (int u = -13; u <= 13; ++u) {
                 if (!t.moving) {
                     // Unknown motion is a dot, never an implied northbound course.
-                    const int d = u*u + v*v;
+                    const int d = u * u + v * v;
                     const int radius = t.own ? 7 : t.selected ? 6 : 4;
-                    if (d <= radius*radius)
-                        put(t.x + u, d > (radius-1)*(radius-1) ? black :
-                            d > (radius-2)*(radius-2) ? white : t.own || t.selected ? t.color() : MapPixels::palette[MapPixels::Pin]);
+                    if (d <= radius * radius)
+                        put(t.x + u, d > (radius - 1) * (radius - 1)   ? black
+                                     : d > (radius - 2) * (radius - 2) ? white
+                                     : t.own || t.selected             ? t.color()
+                                                                       : MapPixels::palette[MapPixels::Pin]);
                     continue;
                 }
                 // Rotate the scan point into a unit hull's coordinate system.
                 // The scanline loop only uses integer arithmetic.
-                const int along = u*t.dx + v*t.dy;
-                const int across = std::abs(v*t.dx - u*t.dy);
+                const int along = u * t.dx + v * t.dy;
+                const int across = std::abs(v * t.dx - u * t.dy);
                 const int nose = (t.own ? 12 : 9) * 256;
                 const int side = (nose - along) * 2 / 5 - across;
                 const int stern = along + (t.own ? 7 : 6) * 256;
@@ -183,7 +188,7 @@ class Fleet final : public MapOverlay
                 continue;
             x += 5;
             for (auto *s = t.name; *s; ++s) {
-                const auto &glyph = carto::glyphs[*s-32];
+                const auto &glyph = carto::glyphs[*s - 32];
                 for (int k = 0; k < glyph[0]; ++k)
                     if (glyph[j] & (1u << k))
                         put(x + k, white);

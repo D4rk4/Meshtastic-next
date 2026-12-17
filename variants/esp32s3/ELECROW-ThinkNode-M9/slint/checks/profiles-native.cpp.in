@@ -1,0 +1,314 @@
+// Exercise the actual Native profile methods against fake persistence, radio and GPS state.
+#include "../RadioProfile.h"
+#include <meshtastic/localonly.pb.h>
+#include <meshtastic/mesh.pb.h>
+#include <meshtastic/deviceonly.pb.h>
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <cstdio>
+
+#define MESHTASTIC_EXCLUDE_GPS 0
+#ifndef USERPREFS_EVENT_MODE
+#define USERPREFS_EVENT_MODE 0
+#endif
+using namespace flipctl;
+extern "C" const pb_msgdesc_t meshtastic_LocalConfig_msg{};
+namespace meshtastic_security
+{
+void secure_zero(void *p, size_t n)
+{
+    std::memset(p, 0, n);
+}
+} // namespace meshtastic_security
+enum LoadFileResult { LOAD_SUCCESS = 1, OTHER_FAILURE = 5 };
+constexpr const char *configFileName = "config";
+constexpr uint32_t min_default_broadcast_smart_minimum_interval_secs = 300;
+constexpr uint32_t min_default_broadcast_interval_secs = 3600;
+constexpr int RX_SRC_RADIO = 1;
+enum RadioType { LR1110_RADIO, NO_RADIO } radioType = LR1110_RADIO;
+struct RadioLibInterface {
+    static void *instance;
+};
+void *RadioLibInterface::instance = &radioType;
+struct RegionInfo {
+    meshtastic_Config_LoRaConfig_RegionCode code;
+    bool wideLora;
+    uint8_t powerLimit;
+};
+static RegionInfo region{meshtastic_Config_LoRaConfig_RegionCode_EU_868, false, 14};
+const RegionInfo *getRegion(meshtastic_Config_LoRaConfig_RegionCode)
+{
+    return &region;
+}
+void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset, bool, float &bw, uint8_t &sf, uint8_t &cr)
+{
+    bw = 250;
+    sf = 11;
+    cr = 5;
+}
+uint16_t bwKHzToCode(float bw)
+{
+    return uint16_t(bw);
+}
+struct FakeChannels {
+    bool isDefault = true;
+    bool isDefaultChannel(uint8_t) const { return isDefault; }
+} channels;
+bool positionSharing = true;
+bool findPositionChannel(uint8_t &channel)
+{
+    channel = 0;
+    return positionSharing;
+}
+struct FakeGPS {
+    bool enabled = true;
+    unsigned enables = 0, disables = 0;
+    bool isEnabled() const { return enabled; }
+    void enable()
+    {
+        enabled = true;
+        ++enables;
+    }
+    void disable()
+    {
+        enabled = false;
+        ++disables;
+    }
+} gpsObject, *gps = &gpsObject;
+struct FakeService {
+} serviceObject, *service = &serviceObject;
+meshtastic_LocalConfig config{};
+meshtastic_Position localPosition{};
+struct TypeConversions {
+    static meshtastic_Position ConvertToPosition(const meshtastic_PositionLite &p)
+    {
+        meshtastic_Position result{};
+        result.latitude_i = p.latitude_i;
+        result.longitude_i = p.longitude_i;
+        return result;
+    }
+};
+struct FakeNodeDB {
+    meshtastic_LocalConfig saved{};
+    meshtastic_PositionLite cached{};
+    meshtastic_PositionLite storedPosition{};
+    bool loadOkay = true, saveOkay = true, combinedOkay = true, live = false, cachedValid = false, storedValid = false;
+    unsigned loads = 0, saves = 0, combined = 0, clears = 0;
+    LoadFileResult loadProto(const char *, size_t, size_t, const pb_msgdesc_t *, void *out)
+    {
+        ++loads;
+        if (!loadOkay)
+            return OTHER_FAILURE;
+        *static_cast<meshtastic_LocalConfig *>(out) = saved;
+        return LOAD_SUCCESS;
+    }
+    bool saveProto(const char *, size_t, const pb_msgdesc_t *, const void *)
+    {
+        ++saves;
+        if (!saveOkay)
+            return false;
+        saved = config;
+        return true;
+    }
+    bool saveM9Nodes()
+    {
+        ++combined;
+        if (!combinedOkay)
+            return false;
+        storedPosition = cached;
+        storedValid = cachedValid;
+        return true;
+    }
+    uint32_t getNodeNum() const { return 10; }
+    bool hasLocalPositionSinceBoot() const { return live; }
+    bool copyNodePosition(uint32_t, meshtastic_PositionLite &out) const
+    {
+        if (!cachedValid)
+            return false;
+        out = cached;
+        return true;
+    }
+    void clearLocalPosition()
+    {
+        ++clears;
+        cachedValid = live = false;
+        localPosition = {};
+    }
+    void updatePosition(uint32_t, const meshtastic_Position &p, int)
+    {
+        cached.latitude_i = p.latitude_i;
+        cached.longitude_i = p.longitude_i;
+        cachedValid = true;
+    }
+    void setLocalPosition(const meshtastic_Position &p)
+    {
+        localPosition = p;
+        if (p.latitude_i || p.longitude_i)
+            live = true;
+    }
+} database, *nodeDB = &database;
+struct FakePending {
+    unsigned notes = 0;
+    void note(uint32_t) { ++notes; }
+};
+struct ProfileMesh {
+    virtual RadioProfile radioProfile() const = 0;
+    virtual PositionProfile positionProfile() const = 0;
+    virtual bool saveRadio(const RadioProfile &) = 0;
+    virtual bool savePosition(const PositionProfile &) = 0;
+};
+struct Native : ProfileMesh {
+    bool allow = true, radioOkay = true, dirty = false;
+    unsigned radioWrites = 0;
+    FakePending pending;
+    bool redacted() const { return false; }
+    bool writable() const { return allow; }
+    bool radioValid(const meshtastic_Config_LoRaConfig &) const { return radioOkay; }
+    bool radioSaveConfig(const meshtastic_Config_LoRaConfig &value)
+    {
+        ++radioWrites;
+        if (!database.saveOkay)
+            return false;
+        config.lora = value;
+        database.saved = config;
+        return true;
+    }
+#include "../RadioProfileNative.inc"
+};
+
+int main()
+{
+    config.has_lora = config.has_position = true;
+    config.lora.region = region.code;
+    config.lora.use_preset = true;
+    config.lora.hop_limit = 3;
+    config.lora.tx_power = 0;
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    config.position.broadcast_smart_minimum_interval_secs = 300;
+    config.position.position_broadcast_secs = 3600;
+    config.position.position_flags = 0x80000005;
+    database.saved = config;
+    database.saved.lora.tx_power = 0;
+    Native native;
+    auto radio = native.radioProfile();
+    assert(radio.txPower == 0 && radio.bandwidth == 250 && radio.spreadFactor == 11 && radio.codingRate == 5);
+    assert(radio.minPower == -17 && radio.maxPower == 14 && radio.boostedSupported);
+    region.powerLimit = 0;
+    assert(native.radioProfile().maxPower == 17);
+    region.powerLimit = 14;
+#if USERPREFS_EVENT_MODE
+    radio.hopLimit = 5;
+    assert(!native.saveRadio(radio) && !native.radioWrites);
+#else
+    assert(native.saveRadio(radio) && !native.radioWrites);
+    auto staleRadio = radio;
+    config.lora.hop_limit = 4;
+    staleRadio.ignoreMqtt = true;
+    assert(!native.saveRadio(staleRadio) && !native.radioWrites && config.lora.hop_limit == 4);
+    config.lora.hop_limit = 3;
+    database.loadOkay = false;
+    auto live = native.radioProfile();
+    assert(live.txPower == 0 && live.revision && !database.loads);
+    database.loadOkay = true;
+    radio.hopLimit = 5;
+    assert(native.saveRadio(radio) && native.radioWrites == 1 && database.saved.lora.tx_power == 0);
+    assert(!config.lora.bandwidth && !config.lora.spread_factor && !config.lora.coding_rate);
+    radio = native.radioProfile();
+    radio.usePreset = false;
+    assert(native.saveRadio(radio));
+    assert(config.lora.bandwidth == 250 && config.lora.spread_factor == 11 && config.lora.coding_rate == 5);
+    radio = native.radioProfile();
+    radio.txPower = 15;
+    assert(!native.saveRadio(radio));
+    radio = native.radioProfile();
+    radio.bandwidth = 31;
+    assert(!native.saveRadio(radio));
+    radio = native.radioProfile();
+    radio.hopLimit = 6;
+    native.radioOkay = false;
+    const auto writes = native.radioWrites;
+    assert(!native.saveRadio(radio) && native.radioWrites == writes);
+    native.radioOkay = true;
+    radioType = NO_RADIO;
+    assert(!native.saveRadio(radio));
+    radioType = LR1110_RADIO;
+#endif
+
+    auto position = native.positionProfile();
+    assert(position.minSmartInterval == 300 && position.minBroadcastInterval == 3600 && position.gpsAvailable);
+    assert(native.savePosition(position) && !database.saves);
+    auto stalePosition = position;
+    config.position.position_flags ^= 0x10;
+    stalePosition.smartDistance = 99;
+    assert(!native.savePosition(stalePosition) && !database.saves);
+    config.position.position_flags ^= 0x10;
+    position.smartEnabled = true;
+    position.smartDistance = 150;
+    position.flags = 3;
+    assert(native.savePosition(position));
+    assert(config.position.position_flags == 0x80000003 && config.position.broadcast_smart_minimum_distance == 150);
+    position = native.positionProfile();
+    position.smartDistance = 250;
+    database.saveOkay = false;
+    assert(!native.savePosition(position) && config.position.broadcast_smart_minimum_distance == 150);
+    database.saveOkay = true;
+    gpsObject.enabled = false;
+    position = native.positionProfile();
+    position.smartDistance = 160;
+    assert(native.savePosition(position) && !gpsObject.enabled && gpsObject.enables == 0);
+    assert(native.savePosition(native.positionProfile()) && !gpsObject.enabled && gpsObject.enables == 0);
+    gpsObject.enabled = true;
+    position = native.positionProfile();
+    position.smartInterval = 299;
+    assert(!native.savePosition(position));
+
+    config.position.fixed_position = true;
+    position = native.positionProfile();
+    position.gpsMode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+    assert(native.savePosition(position));
+    assert(!gpsObject.enabled && gpsObject.disables == 1 && !database.clears && config.position.fixed_position);
+    config.position.fixed_position = false;
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    gpsObject.enabled = true;
+    localPosition.latitude_i = 123;
+    localPosition.longitude_i = 456;
+    database.live = database.cachedValid = true;
+    database.cached.latitude_i = 123;
+    database.cached.longitude_i = 456;
+    database.storedPosition = database.cached;
+    database.storedValid = true;
+    database.combinedOkay = false;
+    position = native.positionProfile();
+    position.gpsMode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+    assert(!native.savePosition(position));
+    assert(config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED && gpsObject.enabled);
+    assert(database.cachedValid && database.live && localPosition.latitude_i == 123 && localPosition.longitude_i == 456);
+    database.combinedOkay = true;
+    database.saveOkay = false;
+    assert(!native.savePosition(position));
+    assert(database.cachedValid && database.storedValid && database.storedPosition.latitude_i == 123);
+    assert(config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED && gpsObject.enabled);
+    database.saveOkay = true;
+    assert(native.savePosition(position));
+    assert(!gpsObject.enabled && !database.cachedValid && !database.live && !localPosition.latitude_i);
+    assert(!database.storedValid && !database.saved.has_device && database.saved.has_position);
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT;
+    gps = nullptr;
+    position = native.positionProfile();
+    assert(!position.gpsAvailable);
+    position.gpsMode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    assert(native.savePosition(position) && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED);
+    assert(!gpsObject.enabled);
+    gps = &gpsObject;
+    region.code = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+    position = native.positionProfile();
+    position.gpsMode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    assert(native.savePosition(position) && !gpsObject.enabled && gpsObject.enables == 0);
+    native.allow = false;
+    position = native.positionProfile();
+    position.smartEnabled = !position.smartEnabled;
+    assert(!native.savePosition(position));
+    std::puts("Native profiles: no-op, persistence, limits, GPS and rollback passed");
+}

@@ -1,9 +1,11 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -15,8 +17,12 @@
 namespace flipctl::tools
 {
 struct PacketLog {
-    static constexpr unsigned capacity = 200, statsCapacity = 64;
+    static constexpr unsigned capacity = 200, statsCapacity = 4096;
     enum class Kind : uint8_t { Text, Position, NodeInfo, Telemetry, Route, Neighbor, Other, Count };
+    struct Extra {
+        uint8_t telemetry = 0, towardsCount = 0, backCount = 0;
+        std::array<uint32_t, 8> towards{}, back{};
+    };
     struct Entry {
         uint32_t from = 0;
         unsigned port = 0;
@@ -25,6 +31,7 @@ struct PacketLog {
         uint32_t to = UINT32_MAX, at = 0, packetId = 0;
         unsigned channel = 0;
         float snr = 0;
+        Extra extra{};
     };
     struct NodeStats {
         uint32_t node = 0, total = 0;
@@ -34,14 +41,13 @@ struct PacketLog {
   private:
     struct Storage {
         std::array<Entry, capacity> entries{};
-        std::array<NodeStats, statsCapacity> stats{};
     };
     struct Free {
-        void operator()(Storage *p) const
+        template <class T> void operator()(T *p) const
         {
             if (!p)
                 return;
-            p->~Storage();
+            p->~T();
 #ifdef ARCH_ESP32
             heap_caps_free(p);
 #else
@@ -50,9 +56,19 @@ struct PacketLog {
         }
     };
     std::unique_ptr<Storage, Free> data;
-    unsigned next = 0, used = 0, statsUsed = 0, statsDropped = 0;
+    std::unique_ptr<NodeStats, Free> stats;
+    unsigned next = 0, used = 0, statsUsed = 0, statsAllocated = 0, statsDropped = 0;
     uint32_t statsReceived = 0;
-    bool allocationFailed = false;
+    bool allocationFailed = false, statsAllocationFailed = false;
+
+    static void *allocate(size_t bytes)
+    {
+#ifdef ARCH_ESP32
+        return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        return std::malloc(bytes);
+#endif
+    }
 
     bool ensure()
     {
@@ -60,11 +76,7 @@ struct PacketLog {
             return true;
         if (allocationFailed)
             return false;
-#ifdef ARCH_ESP32
-        void *memory = heap_caps_malloc(sizeof(Storage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#else
-        void *memory = std::malloc(sizeof(Storage));
-#endif
+        void *memory = allocate(sizeof(Storage));
         if (!memory) {
             allocationFailed = true;
             return false;
@@ -73,24 +85,51 @@ struct PacketLog {
         return true;
     }
 
+    bool growStats()
+    {
+        if (statsAllocationFailed || statsAllocated >= statsCapacity)
+            return false;
+        const unsigned count = std::min(statsCapacity, statsAllocated ? statsAllocated * 2 : 16u);
+        auto *memory = static_cast<NodeStats *>(allocate(sizeof(NodeStats) * count));
+        if (!memory) {
+            statsAllocationFailed = true;
+            return false;
+        }
+        for (unsigned i = 0; i < count; ++i)
+            new (memory + i) NodeStats{};
+        if (statsUsed)
+            std::copy_n(stats.get(), statsUsed, memory);
+        stats.reset(memory);
+        statsAllocated = count;
+        return true;
+    }
+
     void countPacket(uint32_t from, unsigned port)
     {
         ++statsReceived;
         unsigned i = 0;
-        while (i < statsUsed && data->stats[i].node != from)
+        while (i < statsUsed && stats.get()[i].node != from)
             ++i;
-        if (i == statsCapacity) {
-            ++statsDropped;
-            return;
-        }
         if (i == statsUsed) {
-            data->stats[i] = {};
-            data->stats[i].node = from;
+            if (statsUsed == statsAllocated && !growStats()) {
+                ++statsDropped;
+                return;
+            }
+            stats.get()[i] = {};
+            stats.get()[i].node = from;
             ++statsUsed;
         }
-        auto &stats = data->stats[i];
-        ++stats.total;
-        ++stats.counts[unsigned(kind(port))];
+        auto &node = stats.get()[i];
+        if (node.total != std::numeric_limits<uint32_t>::max())
+            ++node.total;
+        auto &count = node.counts[unsigned(kind(port))];
+        if (count != std::numeric_limits<uint32_t>::max())
+            ++count;
+        while (i && (stats.get()[i].total > stats.get()[i - 1].total ||
+                     (stats.get()[i].total == stats.get()[i - 1].total && stats.get()[i].node < stats.get()[i - 1].node))) {
+            std::swap(stats.get()[i], stats.get()[i - 1]);
+            --i;
+        }
     }
 
   public:
@@ -103,12 +142,15 @@ struct PacketLog {
     {
         if (this != &other) {
             data = std::move(other.data);
+            stats = std::move(other.stats);
             next = std::exchange(other.next, 0);
             used = std::exchange(other.used, 0);
             statsUsed = std::exchange(other.statsUsed, 0);
+            statsAllocated = std::exchange(other.statsAllocated, 0);
             statsDropped = std::exchange(other.statsDropped, 0);
             statsReceived = std::exchange(other.statsReceived, 0);
             allocationFailed = std::exchange(other.allocationFailed, false);
+            statsAllocationFailed = std::exchange(other.statsAllocationFailed, false);
             received = std::exchange(other.received, 0);
         }
         return *this;
@@ -141,13 +183,98 @@ struct PacketLog {
         constexpr const char *names[] = {"TEXT", "POS", "INFO", "TEL", "ROUTE", "NEIGH", "OTHER"};
         return unsigned(type) < unsigned(Kind::Count) ? names[unsigned(type)] : "OTHER";
     }
+    static const char *portLabel(unsigned port)
+    {
+        switch (port) {
+        case 0:
+            return "UNKNOWN";
+        case 1:
+        case 7:
+            return "TEXT";
+        case 2:
+            return "HARDWARE";
+        case 3:
+            return "POSITION";
+        case 4:
+            return "NODE INFO";
+        case 5:
+            return "ROUTING";
+        case 6:
+            return "ADMIN";
+        case 8:
+            return "WAYPOINT";
+        case 9:
+            return "AUDIO";
+        case 10:
+            return "SENSOR";
+        case 32:
+            return "REPLY";
+        case 33:
+            return "IP TUNNEL";
+        case 34:
+            return "PAXCOUNTER";
+        case 64:
+            return "SERIAL";
+        case 65:
+            return "STORE FORWARD";
+        case 66:
+            return "RANGE TEST";
+        case 67:
+            return "TELEMETRY";
+        case 68:
+            return "ZPS";
+        case 69:
+            return "SIMULATOR";
+        case 70:
+            return "TRACEROUTE";
+        case 71:
+            return "NEIGHBOR INFO";
+        case 72:
+            return "ATAK";
+        case 73:
+            return "MAP REPORT";
+        case 74:
+            return "POWER STRESS";
+        case 256:
+            return "PRIVATE";
+        case 257:
+            return "ATAK FORWARDER";
+        default:
+            return nullptr;
+        }
+    }
+    static const char *telemetryLabel(unsigned tag)
+    {
+        switch (tag) {
+        case 2:
+            return "DEVICE";
+        case 3:
+            return "ENVIRONMENT";
+        case 4:
+            return "AIR QUALITY";
+        case 5:
+            return "POWER";
+        case 6:
+            return "LOCAL STATS";
+        case 7:
+            return "HEALTH";
+        case 8:
+            return "HOST";
+        case 9:
+            return "TRAFFIC";
+        case 11:
+            return "SOIL / WATER";
+        default:
+            return "";
+        }
+    }
     unsigned count() const { return received; }
     unsigned size() const { return used; }
     bool available() const { return !allocationFailed; }
     unsigned statisticsSize() const { return statsUsed; }
     uint32_t statisticsCount() const { return statsReceived; }
     unsigned untrackedPackets() const { return statsDropped; }
-    const NodeStats *statistics(unsigned index) const { return data && index < statsUsed ? &data->stats[index] : nullptr; }
+    const NodeStats *statistics(unsigned index) const { return stats && index < statsUsed ? &stats.get()[index] : nullptr; }
     void clearLog()
     {
         next = used = received = 0;
@@ -156,15 +283,23 @@ struct PacketLog {
     void clearStatistics()
     {
         statsUsed = statsDropped = statsReceived = 0;
+        stats.reset();
+        statsAllocated = 0;
+        statsAllocationFailed = false;
         allocationFailed = false;
     }
     void append(uint32_t from, unsigned port, int rssi, bool hasRssi = true, uint32_t to = UINT32_MAX, unsigned channel = 0,
                 uint32_t at = 0, float snr = 0, uint32_t packetId = 0)
     {
+        append(from, port, rssi, hasRssi, to, channel, at, snr, packetId, Extra{});
+    }
+    void append(uint32_t from, unsigned port, int rssi, bool hasRssi, uint32_t to, unsigned channel, uint32_t at, float snr,
+                uint32_t packetId, const Extra &extra)
+    {
         ++received;
         if (!ensure())
             return;
-        data->entries[next] = {from, port, rssi, hasRssi, to, at, packetId, channel, snr};
+        data->entries[next] = {from, port, rssi, hasRssi, to, at, packetId, channel, snr, extra};
         next = (next + 1) % capacity;
         used = std::min(used + 1, capacity);
         countPacket(from, port);

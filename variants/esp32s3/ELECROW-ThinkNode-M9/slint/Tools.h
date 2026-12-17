@@ -1,5 +1,6 @@
 #pragma once
 #include "../FlipCtl.h"
+#include "ToolSignal.h"
 #include <algorithm>
 #include <cstdio>
 
@@ -33,10 +34,10 @@ inline unsigned brightnessPercent(uint8_t level)
 
 inline bool eligible(Action action, uint32_t id, const NodeRecord &node, uint32_t own)
 {
-    return id != own && (action == Action::Scanner ? node.rssi != 0 : node.hopsAway == 0);
+    return id && id != UINT32_MAX && id != own && (action == Action::Scanner || action == Action::Detector) && node.hopsAway == 0;
 }
 
-inline std::string signals(Action action, uint32_t own, const NodeStore::Records &peers)
+inline std::string signals(Action action, uint32_t own, const NodeStore::Records &peers, uint32_t now = 0)
 {
     const bool scanner = action == Action::Scanner;
     std::string result = scanner ? "Recent signal levels\n" : "Direct peers\n";
@@ -44,7 +45,8 @@ inline std::string signals(Action action, uint32_t own, const NodeStore::Records
         if (result.size() >= 230)
             break;
         if (eligible(action, id, n, own))
-            result += std::string(n.user.short_name) + "   " + std::to_string(n.rssi) + " dBm\n";
+            result += std::string(n.user.short_name) + "   " +
+                      (freshSignal(n.signalValid, n.signalAt, now) ? std::to_string(n.rssi) : "--") + " dBm\n";
     }
     return result;
 }

@@ -1,0 +1,58 @@
+// Decode actual nanopb telemetry and traceroute payloads into bounded packet-log metadata.
+#include "../ToolData.h"
+#include <meshtastic/mesh.pb.h>
+#include <pb_decode.h>
+#include <pb_encode.h>
+#include <cassert>
+#include <cstdio>
+
+namespace tools = flipctl::tools;
+bool pb_decode_from_bytes(const uint8_t *bytes, size_t count, const pb_msgdesc_t *fields, void *value)
+{
+    auto stream = pb_istream_from_buffer(bytes, count);
+    return pb_decode(&stream, fields, value);
+}
+struct Decode {
+#include "../PacketNative.inc"
+};
+
+template <class Message> void encode(meshtastic_MeshPacket &packet, const pb_msgdesc_t *fields, const Message &value)
+{
+    auto &payload = packet.decoded.payload;
+    auto stream = pb_ostream_from_buffer(payload.bytes, sizeof(payload.bytes));
+    assert(pb_encode(&stream, fields, &value));
+    payload.size = stream.bytes_written;
+}
+
+int main()
+{
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.decoded.portnum = meshtastic_PortNum_TELEMETRY_APP;
+    meshtastic_Telemetry telemetry = meshtastic_Telemetry_init_zero;
+    telemetry.which_variant = meshtastic_Telemetry_environment_metrics_tag;
+    telemetry.variant.environment_metrics.has_temperature = true;
+    telemetry.variant.environment_metrics.temperature = 21.5f;
+    encode(packet, &meshtastic_Telemetry_msg, telemetry);
+    auto extra = Decode::packetExtra(packet);
+    assert(extra.telemetry == meshtastic_Telemetry_environment_metrics_tag && !extra.towardsCount && !extra.backCount);
+
+    packet.decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+    meshtastic_RouteDiscovery route = meshtastic_RouteDiscovery_init_zero;
+    route.route_count = 2;
+    route.route[0] = 11;
+    route.route[1] = UINT32_MAX;
+    route.route_back_count = 1;
+    route.route_back[0] = 12;
+    encode(packet, &meshtastic_RouteDiscovery_msg, route);
+    extra = Decode::packetExtra(packet);
+    assert(extra.towardsCount == 2 && extra.towards[0] == 11 && extra.towards[1] == UINT32_MAX);
+    assert(extra.backCount == 1 && extra.back[0] == 12 && !extra.telemetry);
+    packet.decoded.payload.size = 1;
+    packet.decoded.payload.bytes[0] = 0xff;
+    extra = Decode::packetExtra(packet);
+    assert(!extra.towardsCount && !extra.backCount && !extra.telemetry);
+    packet.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    extra = Decode::packetExtra(packet);
+    assert(!extra.towardsCount && !extra.backCount && !extra.telemetry);
+    std::puts("Packet metadata: nanopb telemetry, routes and malformed payloads passed");
+}

@@ -19,6 +19,8 @@ bool renderPage()
         f.mode = slint::Chart;
         f.heading = tr("> Map legend");
         f.extra = tr("POI / Terrain");
+        f.buttons[1] = "H Home";
+        f.buttons[2] = "I GPS";
         f.buttons[3] = tr("L Close");
         return present(f, s);
     }
@@ -99,17 +101,9 @@ bool renderPage()
     }
     slint::ListFrame rows(f, rowIcons, listStorage, language());
     if (page == Page::Find) {
-        f.mode = slint::Work;
-        rows.title(tr("Find nodes"), tr("Name + hops"));
-        rows.box(8, 53, 304, 50, INK, 5);
-        auto line = search.text;
-        line.insert(search.cursor, "|");
-        rows.text(16, 69, 285, line, 14, AMBER);
-        rows.text(12, 118, 285, tr("Maximum hops"), 14, INK);
-        rows.text(12, 147, 285,
-                  cursor.index == 8 ? tr("Any distance") : cursor.index ? format(tr("%u hops"), cursor.index) : tr("Direct"),
-                  20, INK);
-        rows.footer("Cancel", "Up", "Down", "Apply");
+        findPanel(rows);
+    } else if(page==Page::MapHome) {
+        mapHomePanel(rows);
     } else if (page == Page::Delete) {
         f.mode = slint::Work;
         rows.title(tr("Delete chat"), tr("Confirm"));
@@ -119,19 +113,29 @@ bool renderPage()
         rows.footer("Cancel", "", "", "Hold OK");
     } else if (page == Page::Sensors) {
         const auto *node = find(selectedNode);
-        rows.title(node ? shortName(*node) : tr("Node unavailable"), node && node->favorite ? tr("Favorite") : tr("Telemetry"));
+        const bool self=selectedNode==s.own;
+        rows.title(self?tr("My position"):node?shortName(*node):tr("Node unavailable"),sensorPage?"2 / 2":node&&node->favorite?tr("Favorite"):"1 / 2");
         if (node) {
-            auto m = mesh.sensors(selectedNode);
-            auto &pos = node->position;
-            rows.row(37, 30, false, icons::Map, pos.hasCoordinates() ?
-                     format("%.5f, %.5f", pos.latitude / 1e7, pos.longitude / 1e7) : tr("Position unavailable"));
-            rows.row(67, 30, false, icons::Peak, tr("Altitude"), m.position ? format("%d m", m.altitude) : "--");
-            rows.row(97, 30, false, icons::Power, tr("Voltage"), m.power ? format("%.2f V", m.volts) : "--");
-            rows.row(127, 30, false, icons::Temperature, tr("Temperature"), m.temperature ? format("%.1f C", m.celsius) : "--");
-            rows.row(157, 30, false, icons::Humidity, tr("Humidity"), m.humidity ? format("%.0f %%", m.percent) : "--");
-            rows.row(187, 30, false, icons::Speed, tr("Pressure"), m.pressure ? format("%.1f hPa", m.hpa) : "--");
+            auto m=mesh.sensors(selectedNode);
+            const auto &pos=node->position;
+            const bool us=mesh.imperial();
+            if(sensorPage) {
+                rows.row(37,30,false,icons::Detector,tr("Air quality"),m.air?format("IAQ %u",m.iaq):"--");
+                rows.row(67,30,false,icons::Power,tr("Sensor voltage"),m.environmentPower?format("%.2f V",m.sensorVolts):"--");
+                rows.row(97,30,false,icons::Bolt,tr("Sensor current"),m.current?format("%.1f mA",m.milliamps):"--");
+                rows.row(127,30,false,icons::Map,"GPS",pos.satellites?format(tr("%u sats"),pos.satellites):"--");
+                rows.row(157,30,false,icons::Channel,tr("Channel"),name(node->channel));
+                rows.row(187,30,false,icons::Node,"ID",format("!%08x",selectedNode));
+            } else {
+                rows.row(37,30,false,icons::Map,pos.hasCoordinates()?format("%.5f, %.5f",pos.latitude/1e7,pos.longitude/1e7):tr("Position unavailable"));
+                rows.row(67,30,false,icons::Peak,tr("Altitude"),m.position?(us?format("%.0f ft",m.altitude*3.28084):format("%d m",m.altitude)):"--");
+                rows.row(97,30,false,icons::Power,tr("Voltage"),m.power?format("%.2f V",m.volts):"--");
+                rows.row(127,30,false,icons::Temperature,tr("Temperature"),m.temperature?(us?format("%.1f F",m.celsius*1.8+32):format("%.1f C",m.celsius)):"--");
+                rows.row(157,30,false,icons::Humidity,tr("Humidity"),m.humidity?format("%.0f %%",m.percent):"--");
+                rows.row(187,30,false,icons::Speed,tr("Pressure"),m.pressure?(us?format("%.2f inHg",m.hpa*.02952998):format("%.1f hPa",m.hpa)):"--");
+            }
         }
-        rows.footer("Back", "Map", "F Star", "Signal");
+        rows.footer("Back","Map",self?"Up / Dn":"F Star","Close");
     } else if (page == Page::Setup && setup)
         setup->draw(rows);
     else if (instrument())

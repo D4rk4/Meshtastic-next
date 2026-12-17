@@ -36,7 +36,8 @@ template <typename Step, typename Save> void testActiveTools(TestMesh &mesh, Ste
     now += 50;
     step();
     assert(mesh.detectorPings == 2);
-    assert(!mesh.active.observe(11, UINT32_MAX, 4, 10, now));
+    assert(mesh.active.observe(11, UINT32_MAX, 4, 10, now));
+    assert(mesh.active.lastHeard() == 11);
     assert(mesh.active.mode() == Mode::Detector);
     assert(mesh.active.observe(11, 10, 4, 10, now));
     step();
@@ -101,7 +102,25 @@ template <typename Step, typename Save> void testActiveTools(TestMesh &mesh, Ste
     step(Enter);
     assert(lastScreen == Page::Info && mesh.lastInfo == Action::Scanner);
     step(' ');
-    assert(mesh.requests == 1 && mesh.active.mode() == Mode::Idle && mesh.active.sent() == 1);
+    assert(mesh.requests == 1 && mesh.active.mode() == Mode::Scanner && mesh.active.sent() == 1);
+    assert(!mesh.active.observeScan(12, 10, 1, 10, -95, 4, true, now));
+    assert(!mesh.active.observeScan(13, 10, 1, 10, -95, 4, false, now));
+    auto &scanPeer = mesh.peers.at(13);
+    scanPeer.rssi = -95;
+    scanPeer.snr = 4;
+    scanPeer.signalAt = now;
+    scanPeer.signalValid = true;
+    scanPeer.lastHeard = mesh.status().now;
+    ++scanPeer.signalSequence;
+    ++mesh.revision;
+    assert(mesh.active.observeScan(13, 10, 1, 10, -95, 4, true, now));
+    step();
+    assert(mesh.active.mode() == Mode::Idle);
+    save("scanner-reply");
+    step(Escape);
+    assert(lastScreen == Page::Tools && !mesh.active.scanSample() && !mesh.active.total());
+    step(Enter);
+    assert(lastScreen == Page::Info && mesh.lastInfo == Action::Scanner);
     step('R');
     assert(mesh.requests == 2 && mesh.active.mode() == Mode::Scanner);
     save("scanner-active");
@@ -115,7 +134,14 @@ template <typename Step, typename Save> void testActiveTools(TestMesh &mesh, Ste
         now += 4950;
         step();
     }
-    assert(mesh.requests == 7 && mesh.active.mode() == Mode::Idle && mesh.active.sent() == 6);
+    assert(mesh.requests == 7 && mesh.active.mode() == Mode::Scanner && mesh.active.sent() == 6);
+    assert(mesh.active.observeScan(13, 10, 6, 10, -90, 2, true, now));
+    assert(!mesh.active.observeScan(13, 10, 6, 10, -90, 2, true, now));
+    assert(mesh.active.observeScan(13, 10, 7, 10, -90, 2, true, now));
+    for (uint32_t id = 2; id <= 5; ++id)
+        assert(mesh.active.observeScan(13, 10, id, 10, -90, 2, true, now));
+    step();
+    assert(mesh.active.mode() == Mode::Idle);
     now += 10000;
     step();
     assert(mesh.requests == 7);
@@ -131,12 +157,27 @@ template <typename Step, typename Save> void testActiveTools(TestMesh &mesh, Ste
         step(Down);
     step(Enter);
     assert(lastScreen == Page::Info && mesh.lastInfo == Action::Packets);
-    for (unsigned i = 0; i < 207; ++i)
-        mesh.packets.append(100 + i, 3, -95);
+    for (unsigned i = 0; i < 207; ++i) {
+        if (i == 200) {
+            tools::PacketLog::Extra extra{};
+            extra.towardsCount = 2;
+            extra.towards[0] = 0x11223344;
+            extra.towards[1] = 0x55667788;
+            extra.backCount = 1;
+            extra.back[0] = 0x99aabbcc;
+            mesh.packets.append(13, 70, -95, true, 16, 1, 1700000000, 7.5f, 0x12345678, extra);
+        } else {
+            mesh.packets.append(100 + i, 3, -95);
+        }
+    }
     step();
     assert(mesh.packets.count() == 207 && mesh.packets.size() == 200);
-    step(Down);
+    for (unsigned i = 0; i < 6; ++i)
+        step(Down);
     save("packet-page-2");
+    step(Enter);
+    save("packet-details");
+    step(Escape);
     step('C');
     assert(mesh.packets.count() == 0 && mesh.packets.size() == 0 && mesh.packets.statisticsCount() == 207);
     mesh.packets.append(11, 67, -90);

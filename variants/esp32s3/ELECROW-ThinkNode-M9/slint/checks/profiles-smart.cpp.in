@@ -1,0 +1,192 @@
+// Exercise the captured production smart-position paths with a deterministic clock and fake transport.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+using std::max;
+constexpr uint32_t RUNONCE_INTERVAL = 1000, FIVE_SECONDS_MS = 5000;
+constexpr uint32_t default_broadcast_interval_secs = 3600, default_broadcast_smart_minimum_interval_secs = 300;
+constexpr uint32_t default_position_stationary_broadcast_secs = 43200;
+enum Role { CLIENT, TRACKER, TAK_TRACKER, LOST_AND_FOUND };
+constexpr Role meshtastic_Config_DeviceConfig_Role_TRACKER = TRACKER;
+constexpr Role meshtastic_Config_DeviceConfig_Role_TAK_TRACKER = TAK_TRACKER;
+constexpr Role meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND = LOST_AND_FOUND;
+constexpr int meshtastic_PortNum_POSITION_APP = 3;
+enum class TrafficType { POSITION };
+#define IS_ONE_OF(value, a, b) ((value) == (a) || (value) == (b))
+template <class... Args> void logIgnore(const char *, Args...) {}
+#define LOG_DEBUG(...) logIgnore(__VA_ARGS__)
+#define LOG_DEBUG_GPS(...) logIgnore(__VA_ARGS__)
+#define LOG_INFO(...) logIgnore(__VA_ARGS__)
+
+static uint32_t clockMs = 0;
+static float distanceMeters = 0;
+static bool sharing = true, sendOkay = true, validPosition = true;
+static unsigned sent = 0, historyWrites = 0;
+struct Config {
+    struct {
+        Role role = CLIENT;
+    } device;
+    struct {
+        bool position_broadcast_smart_enabled = false, fixed_position = false;
+        uint32_t position_broadcast_secs = 100000, broadcast_smart_minimum_distance = 100,
+                 broadcast_smart_minimum_interval_secs = 5;
+    } position;
+} config;
+struct meshtastic_PositionLite {
+    int32_t latitude_i = 0, longitude_i = 0;
+};
+struct meshtastic_NodeInfoLite {
+    uint32_t num = 10;
+} node;
+struct {
+    uint32_t timestamp = 0;
+} localPosition;
+struct SmartPosition {
+    float distanceTraveled;
+    uint32_t distanceThreshold;
+    bool hasTraveledOverThreshold;
+};
+struct FakeNodeDB {
+    uint32_t getNodeNum() { return 10; }
+    const meshtastic_NodeInfoLite *getMeshNode(uint32_t) { return &node; }
+    bool hasValidPosition(const meshtastic_NodeInfoLite *) { return validPosition; }
+    bool copyNodePosition(uint32_t, meshtastic_PositionLite &out)
+    {
+        out = {1000, 2000};
+        return true;
+    }
+} database, *nodeDB = &database;
+struct FakeService {
+    bool isToPhoneQueueEmpty() { return false; }
+    const meshtastic_NodeInfoLite *refreshLocalMeshNode() { return &node; }
+} serviceObject, *service = &serviceObject;
+struct FakeAir {
+    bool isTxAllowedChannelUtil(bool) { return true; }
+} air, *airTime = &air;
+struct FakeHistory {
+    void setLastSentToMesh(int) { ++historyWrites; }
+} history, *transmitHistory = &history;
+bool findPositionChannel(uint8_t &channel)
+{
+    channel = 0;
+    return sharing;
+}
+bool recentInputHoldsOffSleep()
+{
+    return false;
+}
+void doDeepSleep(uint32_t, bool, bool)
+{
+    assert(false);
+}
+struct Time {
+    static uint32_t stampMillis() { return clockMs; }
+    static uint32_t skipZero(uint32_t value) { return value ? value : 1; }
+};
+struct Throttle {
+    static bool hasElapsed(uint32_t at, uint32_t interval) { return uint32_t(clockMs - at) >= interval; }
+};
+struct Default {
+    static uint32_t getConfiguredOrDefault(uint32_t value, uint32_t fallback) { return value ? value : fallback; }
+    static uint32_t getConfiguredOrDefaultMs(uint32_t value, uint32_t fallback = default_broadcast_interval_secs)
+    {
+        return getConfiguredOrDefault(value, fallback) * 1000;
+    }
+    static uint32_t getConfiguredOrDefaultMsScaled(uint32_t value, uint32_t fallback, unsigned, TrafficType)
+    {
+        return getConfiguredOrDefaultMs(value, fallback);
+    }
+};
+struct GeoCoord {
+    static float latLongToMeter(double, double, double, double) { return distanceMeters; }
+};
+struct PositionModule {
+    bool sleepOnNextExecution = false, sleepHeldOff = false, hasSentPositionToPhone = false, sharingOffAnnounced = false;
+    uint32_t lastPhoneSendMs = 0, sendToPhoneIntervalMs = 1000, lastGpsSend = 1000, precision = 32;
+    int32_t lastGpsLatitude = 0, lastGpsLongitude = 0;
+    unsigned numOnlineNodes = 1;
+    void announceSleep() {}
+    void sendLostAndFoundText() { assert(false); }
+    bool shouldSendPositionToPhone(bool, bool, bool, uint32_t, uint32_t, uint32_t) { return false; }
+    bool sendOurPositionToPhone() { return false; }
+    bool sendOurPosition()
+    {
+        if (sendOkay)
+            ++sent;
+        return sendOkay;
+    }
+    bool positionUnchangedSinceLastSend(const meshtastic_PositionLite &, bool) { return false; }
+    uint32_t effectiveBroadcastIntervalMs(uint32_t interval, bool stationary, uint32_t floor)
+    {
+        return stationary ? std::max(interval, floor) : interval;
+    }
+    int32_t runOnce();
+    SmartPosition getDistanceTraveledSinceLastSend(meshtastic_PositionLite);
+    bool positionSharingEnabled(bool);
+    void trySmartBroadcast(const meshtastic_PositionLite &, uint32_t);
+    void handleNewPosition();
+};
+
+#include "captured.inc"
+
+int main()
+{
+    constexpr uint32_t minSeconds = USERPREFS_EVENT_MODE ? 300 : 5;
+    PositionModule module;
+    config.position.broadcast_smart_minimum_interval_secs = 5;
+    distanceMeters = 100;
+    clockMs = 1000 + minSeconds * 1000;
+    module.handleNewPosition();
+    module.runOnce();
+    assert(!sent);
+
+    config.position.position_broadcast_smart_enabled = true;
+    distanceMeters = 99.9f;
+    module.handleNewPosition();
+    module.runOnce();
+    assert(!sent);
+    distanceMeters = 100;
+    --clockMs;
+    module.handleNewPosition();
+    module.runOnce();
+    assert(!sent);
+    ++clockMs;
+    module.handleNewPosition();
+    assert(sent == 1 && historyWrites == 1 && module.lastGpsSend == clockMs);
+
+    config.position.broadcast_smart_minimum_interval_secs = minSeconds * 2;
+    clockMs += minSeconds * 2000 - 1;
+    module.handleNewPosition();
+    module.runOnce();
+    assert(sent == 1);
+    ++clockMs;
+    module.runOnce();
+    assert(sent == 2 && historyWrites == 2);
+
+    config.position.position_broadcast_smart_enabled = false;
+    clockMs += minSeconds * 3000;
+    module.handleNewPosition();
+    module.runOnce();
+    assert(sent == 2);
+    config.position.position_broadcast_smart_enabled = true;
+    sharing = false;
+    module.handleNewPosition();
+    assert(sent == 2);
+    sharing = true;
+    sendOkay = false;
+    const auto previous = module.lastGpsSend;
+    module.handleNewPosition();
+    assert(sent == 2 && module.lastGpsSend == previous);
+    sendOkay = true;
+    config.position.broadcast_smart_minimum_distance = 0;
+    distanceMeters = 99.9f;
+    module.handleNewPosition();
+    assert(sent == 2);
+    distanceMeters = 100;
+    module.handleNewPosition();
+    assert(sent == 3);
+    std::printf("Production Smart Position gates passed (event mode %d)\n", USERPREFS_EVENT_MODE);
+}

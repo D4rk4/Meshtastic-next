@@ -4,6 +4,9 @@
 #include "graphics/Screen.h"
 #include "graphics/SharedUIDisplay.h"
 #include "input/InputBroker.h"
+#ifdef M9_SLINT
+#include "../../variants/esp32s3/ELECROW-ThinkNode-M9/slint/ToolRoute.h"
+#endif
 #if HAS_SCREEN
 #include "OLEDDisplayUi.h"
 #endif
@@ -26,6 +29,9 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     bool startTraceRoute(NodeNum node);
 #ifdef M9_SLINT
     const char *displayText() const { return resultText.isEmpty() ? bannerText.c_str() : resultText.c_str(); }
+    unsigned routeHops() const { return m9Route.count; }
+    NodeNum routeHop(unsigned i) const { return m9Route.node(i); }
+    bool routeReturning(unsigned i) const { return m9Route.returning(i); }
 #endif
     void launch(NodeNum node);
     void handleTraceRouteResult(const String &result);
@@ -82,7 +88,12 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     unsigned long resultShowTime = 0;
     unsigned long cooldownMs = 30000;
     unsigned long resultDisplayMs = 10000;
+#ifdef M9_SLINT
+    unsigned long trackingTimeoutMs = 30000;
+    flipctl::tools::RoutePath m9Route;
+#else
     unsigned long trackingTimeoutMs = 10000;
+#endif
     String bannerText;
     String resultText;
     std::vector<String> resultLines;

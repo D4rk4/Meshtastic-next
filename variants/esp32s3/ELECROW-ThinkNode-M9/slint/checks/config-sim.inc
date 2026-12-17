@@ -1,3 +1,4 @@
+#include "profiles-sim.inc"
     AccessGate gate;
     unsigned protectionBits = 0;
     uint32_t testCode = 0;
@@ -26,6 +27,7 @@
 
     std::string setting(Pref pref, unsigned channel) const override
     {
+        if(pref==Pref::Mqtt)return testBroker.enabled?"On":"Off";
         return pref == Pref::ChannelName ? names.at(channel) : prefs.at(unsigned(pref));
     }
     unsigned choices(Pref pref) const override
@@ -75,9 +77,54 @@
         ++writes;
         return true;
     }
+    Criteria prefsFilter;
+    Place saved, fixedPlace;
+    bool us=false, banners=true;
+    unsigned generated=0, shared=0;
+    Criteria criteria() const override {return prefsFilter;}
+    bool saveCriteria(const Criteria &c) override {
+        if(!saveOk||settingsLocked)return false;
+        prefsFilter=c;
+        return true;
+    }
+    bool saveHome(Place place) override {
+        if(!saveOk||settingsLocked)return false;
+        saved=place;
+        return true;
+    }
+    bool setFixed(Place place) override {
+        if(!saveOk||settingsLocked)return false;
+        fixedPlace=place;
+        return true;
+    }
+    Place homePosition()const override{return saved;}
+    bool fixed()const override{return fixedPlace.valid();}
+    bool imperial()const override{return us;}
+    IPv4 storedIp{};
+    Connection network{true,true,true,false,true,true,-61,6,"Skadar Lake",{false,{0x2a0200c0,0x00ffffff,0x010200c0,0x09090909}}};
+    Connection connection()const override{return network;}
+    IPv4 networkAddress()const override{return storedIp;}
+    bool storeAddress(const IPv4 &value)override{
+        if(!saveOk||settingsLocked||!value.valid())return false;
+        storedIp=value;return true;
+    }
+    bool shareContact(ShareQr &out)override {
+        if(settingsLocked || !saveOk)return false;
+        QRCode qr{};
+        uint8_t bytes[128]{};
+        char text[]="M9 / simulated public contact";
+        ++shared;
+        return lgfx_qrcode_initBytes(&qr,bytes,3,ECC_LOW,reinterpret_cast<uint8_t *>(text),strlen(text))==0 &&
+               out.set(qr.size,bytes,lgfx_qrcode_getBufferSize(3));
+    }
+    bool shareChannel(unsigned slot,ShareQr &out)override {return channelName(slot)&&shareContact(out);}
+    bool generateChannelKey(unsigned slot)override {
+        if(settingsLocked||!saveOk||!channelName(slot))return false;
+        ++generated;return true;
+    }
     NodeSensors sensors(uint32_t id) const override
     {
-        return id == 11 ? NodeSensors{true,true,true,true,true,48,3.98f,13.4f,68.0f,1012.4f} : NodeSensors{};
+        return (id==11||id==10) ? NodeSensors{true,true,true,true,true,48,3.98f,13.4f,68.0f,1012.4f,true,true,true,42,3.31f,81.0f} : NodeSensors{};
     }
     ImportState importState() const override { return ImportState::Done; }
     MapTransferStatus transfer{};
@@ -98,6 +145,9 @@
     std::string describe(DeviceOp op) const override
     {
         switch (op) {
+        case DeviceOp::TimeoutSeconds:return std::to_string(settings.screen_timeout);
+        case DeviceOp::BannerAlert:return banners?"On":"Off";
+        case DeviceOp::Units:return us?"Imperial":"Metric";
         case DeviceOp::Theme: return light ? "Inverted" : "Classic";
         case DeviceOp::Language: return localeInfo(uiLanguage()).name;
         case DeviceOp::Ringtone: return ringtone == 0 ? "Bell" : ringtone == 1 ? "Pulse" : "Chirp";
@@ -115,6 +165,9 @@
             peers.at(id).favorite = !peers.at(id).favorite;
             ++revision;
         }
+        if(op==DeviceOp::BannerAlert)banners=!banners;
+        if(op==DeviceOp::Units)us=!us;
+        if(op==DeviceOp::TimeoutSeconds){if(id>900)return false;settings.screen_timeout=id;}
         if (op == DeviceOp::Theme)
             light = !light;
         if (op == DeviceOp::Language) {

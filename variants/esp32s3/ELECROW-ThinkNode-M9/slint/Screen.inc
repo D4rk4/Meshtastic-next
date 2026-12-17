@@ -3,6 +3,7 @@ slint::Display display;
 geo::Atlas atlas;
 uint32_t mapNode = 0;
 
+
 bool trackSelf(geo::View &view, const Status &s)
 {
     if (!view.following() || !s.gps || !s.localFix)
@@ -71,7 +72,7 @@ void enterAtlas(uint32_t id)
         return;
     }
     if (!atlas.focus(find(status.own)))
-        atlas.next(mesh.nodes(), status.own);
+        atlas.next(mesh.nodes(), status.own,[&](const auto &n){return mapVisible(n);});
     atlas.view.follow();
 }
 
@@ -109,7 +110,7 @@ void atlasKey(Key key)
         break;
     case 'n':
     case 'N':
-        if (!atlas.next(mesh.nodes(), own))
+        if (!atlas.next(mesh.nodes(), own,[&](const auto &n){return mapVisible(n);}))
             notify("No peer positions");
         break;
     case 'c':
@@ -139,7 +140,10 @@ bool present(slint::Frame &f, const Status &s)
     f.battery = s.battery ? s.battery : "--";
     f.batteryLevel = std::clamp(atoi(f.battery), 0, 100);
     f.charging = s.charging;
-    f.notice = notice;
+    const auto incoming=bannerText();
+    f.notice = !incoming.empty()?incoming.c_str():notice;
+    f.bars=tools::freshSignal(mesh.lastRadio.valid,mesh.lastRadio.at,ticks()) ?
+        std::max(1u,(tools::signalPercent(mesh.lastRadio.rssi,mesh.lastRadio.snr)+19)/20) : 0;
     f.language = unsigned(language());
     return display.render(f);
 }
@@ -158,18 +162,18 @@ bool renderSlint()
         f.name = s.name && *s.name ? s.name : "ThinkNode M9";
         f.selected = static_cast<int32_t>(cursor.index);
         unsigned peers = 0, nearby = 0, channels = 0;
-        const NodeRecord *last = nullptr;
+        const auto *last=tools::freshSignal(mesh.lastRadio.valid,mesh.lastRadio.at,ticks())?&mesh.lastRadio:nullptr;
         for (const auto &entry : mesh.nodes()) {
             const auto &node = entry.second;
             if (node.id == s.own)
                 continue;
             ++peers;
             nearby += online(node, s.now);
-            if (node.rssi && (!last || node.lastHeard > last->lastHeard))
-                last = &node;
+
         }
         for (unsigned i = 0; i < CHANNELS; ++i)
             channels += mesh.channelName(i) != nullptr;
+
         const auto radio = value(s.preset) + (last ? format("   %d dBm   SNR %.1f", last->rssi, last->snr) : std::string("   ") + tr("No signal"));
         f.radio = radio.c_str();
         const auto *self = find(s.own);
@@ -213,9 +217,9 @@ bool renderSlint()
             }
         }
         f.heading = heading.c_str();
-        const auto extra = moving ? format("%s%03d°  %u km/h", node->motion.estimated ? "~" : "",
-                                          int(node->motion.course), unsigned(node->motion.speed))
-                           : stopped ? std::string("Stopped")
+        const auto extra = moving ? format(mesh.imperial() ? "%s%03d°  %u mph" : "%s%03d°  %u km/h", node->motion.estimated ? "~" : "",
+                                          int(node->motion.course), unsigned(mesh.imperial()?std::lround(node->motion.speed*.621371):node->motion.speed))
+                           : stopped ? std::string(tr("Stopped"))
                            : mapNode && node ? age(s.now, node->lastHeard)
                                              : format("Z%d / %s", s.zoom, zoom ? tr("Zoom") : following ? tr("Follow") : tr("Pan"));
         f.extra = extra.c_str();
@@ -230,7 +234,7 @@ bool renderSlint()
         atlas.target = s.own;
         f.buttons[0] = tr("Follow GPS");
     } else if (atlas.view.following()) {
-        if (!atlas.view.ready() && atlas.next(mesh.nodes(), s.own))
+        if (!atlas.view.ready() && atlas.next(mesh.nodes(), s.own,[&](const auto &n){return mapVisible(n);}))
             atlas.view.follow();
         f.buttons[0] = tr("GPS wait");
     } else {
@@ -241,7 +245,7 @@ bool renderSlint()
         atlas.target = 0;
         peer = nullptr;
     }
-    const unsigned visible = atlas.markers(mesh.nodes(), s.own, f);
+    const unsigned visible = atlas.markers(mesh.nodes(), s.own, f,[&](const auto &n){return mapVisible(n);});
     f.gridX = atlas.view.gridX();
     f.gridY = atlas.view.gridY();
     const auto extra = format("Z%d %s  %u/%u", atlas.view.zoom(), atlas.zoomKeys ? tr("Zoom") : atlas.view.following() ? tr("Follow") : tr("Pan"), f.count, visible);

@@ -1,6 +1,7 @@
 #include "../Atlas.h"
 #include "../Display.h"
 #include "../Motion.h"
+#include "../ToolSignal.h"
 #include <cassert>
 #include <cstdio>
 #include <ctime>
@@ -23,6 +24,7 @@ struct Position {
 struct NodeRecord {
     uint32_t id;
     Position position{};
+    uint32_t signalAt=0;
     int rssi = -90;
     uint32_t lastHeard = 0;
     float snr = 8;
@@ -37,6 +39,8 @@ struct Status {
     const char *role = "Client", *name = "M9", *preset = "LongFast";
 };
 struct Mesh {
+    bool imperial() const { return false; }
+    struct {uint32_t at=0; int rssi=-90; float snr=8;bool valid=true;} lastRadio;
     std::map<uint32_t, NodeRecord> data;
     Status state;
     geo::View camera;
@@ -82,6 +86,10 @@ extern "C" bool m9_render(void *, const slint::Frame *f, void *target, slint::Li
     return true;
 }
 struct Screen {
+    uint32_t elapsed(uint32_t value)const {return ticks()-value;}
+    bool fresh(const NodeRecord &node) const {return node.rssi!=0;}
+    bool mapVisible(const NodeRecord &) const {return true;}
+    std::string bannerText() const {return {};}
     unsigned language() const { return 0; }
     static const char *tr(const char *text) { return text; }
     Mesh mesh;

@@ -1,14 +1,54 @@
 // Pin packet-driven sampling, bounded history, animated dirty regions and
 // unchanged-frame suppression for the actual 1-bit instrument renderer.
 #include "../Scope.h"
+#include "../ToolRoute.h"
+#include "../ToolSignal.h"
 #include "chaos.h"
 #include <cassert>
 #include <deque>
+#include <limits>
 
 using namespace flipctl;
 
 int main()
 {
+    assert(tools::directSignal(true, true, 0));
+    assert(!tools::directSignal(false, true, 0) && !tools::directSignal(true, false, 0));
+    assert(!tools::directSignal(true, true, -1) && !tools::directSignal(true, true, 1));
+    const uint32_t signalAt = UINT32_MAX - 1000;
+    assert(tools::freshSignal(true, signalAt, signalAt + tools::signalLifetimeMs - 1));
+    assert(!tools::freshSignal(true, signalAt, signalAt + tools::signalLifetimeMs));
+    assert(!tools::freshSignal(true, signalAt, signalAt + 0x80000000u));
+    assert(!tools::freshSignal(false, signalAt, signalAt));
+    assert(tools::signalPercent(-125, -18) == 0 && tools::signalPercent(-25, 8) == 100);
+    assert(tools::signalPercent(-200, -50) == 0 && tools::signalPercent(100, 50) == 100);
+    assert(tools::signalPercent(-125, std::numeric_limits<float>::quiet_NaN()) == 0);
+    assert(tools::level(std::numeric_limits<int>::min(), 40) == 1);
+    assert(tools::level(std::numeric_limits<int>::max(), 40) == 40);
+    assert(tools::level(-90, 0) == 0);
+    tools::SignalTrace aging;
+    const uint32_t firstAt = UINT32_MAX - 1000;
+    aging.sample(11, 1, -100, true, firstAt);
+    aging.sample(11, 2, -80, true, firstAt + 1000);
+    aging.discardExpired(firstAt + tools::signalLifetimeMs - 1);
+    assert(aging.size == 2);
+    aging.discardExpired(firstAt + tools::signalLifetimeMs);
+    assert(aging.size == 1 && aging.samples[0] == -80);
+    aging.discardExpired(firstAt + tools::signalLifetimeMs + 1000);
+    assert(!aging.size);
+    struct Route { unsigned route_count, route_back_count; uint32_t route[8], route_back[8]; };
+    Route route{2, 2, {11, 12}, {21, 22}};
+    tools::RoutePath path;
+    path.set(route, 10, 13);
+    const uint32_t expectedPath[] = {10, 11, 12, 13, 22, 21, 10};
+    assert(path.count == std::size(expectedPath));
+    for (unsigned i = 0; i < path.count; ++i) {
+        assert(path.node(i) == expectedPath[i]);
+        assert(path.returning(i) == (i >= 4));
+    }
+    route.route_count = route.route_back_count = 100;
+    path.set(route, 10, 13);
+    assert(path.count == path.nodes.size() && !path.node(path.count) && !path.returning(path.count));
     tools::SignalTrace trace;
     trace.sample(11, 1, -96);
     trace.sample(11, 1, -80);
@@ -17,6 +57,8 @@ int main()
     assert(trace.size == 1 && trace.samples[0] == -101);
     trace.sample(13, 2, 0);
     assert(trace.size == 1);
+    trace.sample(13, 2, 0, true);
+    assert(trace.size == 2 && trace.samples[1] == 0);
     Raster frame{};
     auto unchanged = [](auto...) { assert(false); };
     for (unsigned phase = 0; phase < 48; ++phase) {

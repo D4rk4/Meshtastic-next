@@ -1,7 +1,10 @@
 #pragma once
 #include "../FlipCtl.h"
 #include "ListFrame.h"
+#include "ProfilePanel.h"
+#include "Share.h"
 #include <algorithm>
+#include <memory>
 #include <span>
 
 namespace flipctl
@@ -9,7 +12,22 @@ namespace flipctl
 namespace setup_detail
 {
 enum class Group { Main, Owner, Radio, Network, Slots, Channel, Security, Display, Storage, Power };
-enum class Mode { List, Edit, Pick, Verify, NewPin, RepeatPin, Confirm, Transfer, Importing };
+enum class Mode {
+    List,
+    Edit,
+    Pick,
+    Verify,
+    NewPin,
+    RepeatPin,
+    Confirm,
+    Transfer,
+    Importing,
+    Status,
+    Qr,
+    Address,
+    AddressEdit,
+    AddressConfirm
+};
 struct Item {
     Icon icon;
     const char *label;
@@ -28,31 +46,48 @@ class Setup
                                     {icons::Detector, "LoRa radio", Pref::Count, Group::Radio},
                                     {icons::Channel, "Channels", Pref::Count, Group::Slots},
                                     {icons::Wifi, "Wi-Fi and MQTT", Pref::Count, Group::Network},
+                                    {profile_art::Pin, "Smart Position", Pref::Count, Group::Main, DeviceOp::SmartProfile},
                                     {icons::Lock, "PIN and locks", Pref::Count, Group::Security},
                                     {icons::Screen, "Display and sound", Pref::Count, Group::Display},
                                     {icons::Folder, "Storage", Pref::Count, Group::Storage},
                                     {icons::Power, "Power and reset", Pref::Count, Group::Power}};
     static constexpr Item owner[] = {{icons::Owner, "Short name", Pref::ShortName},
-                                     {icons::Keyboard, "Long name", Pref::LongName}};
+                                     {icons::Keyboard, "Long name", Pref::LongName},
+                                     {icons::Owner, "My contact QR", Pref::Count, Group::Main, DeviceOp::ShareContact}};
     static constexpr Item radio[] = {{icons::Map, "Region", Pref::Region},
                                      {icons::Speed, "Modem preset", Pref::Preset},
                                      {icons::Channel, "Frequency slot", Pref::Slot},
-                                     {icons::Detector, "Transmit", Pref::Tx}};
-    static constexpr Item network[] = {{icons::Wifi, "Wi-Fi", Pref::Wifi},
-                                       {icons::Node, "Network name", Pref::SSID},
-                                       {icons::Key, "Password", Pref::Password},
-                                       {icons::Network, "MQTT", Pref::Mqtt}};
-    static constexpr Item channels[] = {{icons::Keyboard, "Name / create", Pref::ChannelName},
-                                        {icons::Key, "Channel key", Pref::ChannelKey},
-                                        {icons::Alert, "Mute alerts", Pref::ChannelMute},
-                                        {icons::Remove, "Delete channel", Pref::ChannelDelete, Group::Main, DeviceOp::Reboot,
-                                         "Delete this channel and its settings?"}};
+                                     {icons::Detector, "Transmit", Pref::Tx},
+                                     {profile_art::Hops, "LoRa options", Pref::Count, Group::Main, DeviceOp::RadioProfileMenu}};
+    static constexpr Item network[] = {
+        {icons::Wifi, "Wi-Fi", Pref::Wifi},
+        {icons::Node, "Network name", Pref::SSID},
+        {icons::Key, "Password", Pref::Password},
+        {profile_art::Cloud, "MQTT", Pref::Mqtt, Group::Main, DeviceOp::BrokerProfile},
+        {icons::Info, "Connection status", Pref::Count, Group::Main, DeviceOp::Connectivity},
+        {icons::Bluetooth, "Bluetooth off", Pref::Count, Group::Main, DeviceOp::DisableBle, "Turn Bluetooth off and restart?"},
+        {icons::Network, "Wi-Fi / IPv4", Pref::Count, Group::Main, DeviceOp::Address}};
+    static constexpr Item channels[] = {
+        {icons::Keyboard, "Name / create", Pref::ChannelName},
+        {icons::Key, "Channel key", Pref::ChannelKey},
+        {icons::Alert, "Mute alerts", Pref::ChannelMute},
+        {icons::Remove, "Delete channel", Pref::ChannelDelete, Group::Main, DeviceOp::Reboot,
+         "Delete this channel and its settings?"},
+        {profile_art::Hops, "Channel routing", Pref::Count, Group::Main, DeviceOp::RoutingProfile},
+        {icons::Channel, "Share channel", Pref::Count, Group::Main, DeviceOp::ShareChannel,
+         "Show a QR with the channel key? This may reveal the primary key."},
+        {icons::Key, "Generate key", Pref::Count, Group::Main, DeviceOp::GenerateKey,
+         "Replace the channel key? Other devices must update it too."}};
     static constexpr Item security[] = {
         {icons::Key, "Set new PIN"}, {icons::Lock, "Lock after sleep"}, {icons::Settings, "Protect settings"}};
-    static constexpr Item appearance[] = {{icons::Keyboard, "Key backlight", Pref::Count, Group::Main, DeviceOp::Backlight},
-                                          {icons::Map, "Language", Pref::Count, Group::Main, DeviceOp::Language},
-                                          {icons::Theme, "Theme", Pref::Count, Group::Main, DeviceOp::Theme},
-                                          {icons::Tone, "Ringtone", Pref::Count, Group::Main, DeviceOp::Ringtone}};
+    static constexpr Item appearance[] = {
+        {icons::Keyboard, "Key backlight", Pref::Count, Group::Main, DeviceOp::Backlight},
+        {icons::Map, "Language", Pref::Count, Group::Main, DeviceOp::Language},
+        {icons::Theme, "Theme", Pref::Count, Group::Main, DeviceOp::Theme},
+        {icons::Tone, "Ringtone", Pref::Count, Group::Main, DeviceOp::Ringtone},
+        {icons::Alert, "Message banner", Pref::Count, Group::Main, DeviceOp::BannerAlert},
+        {icons::Screen, "Screen timeout, s", Pref::Count, Group::Main, DeviceOp::TimeoutSeconds},
+        {icons::Map, "Units", Pref::Count, Group::Main, DeviceOp::Units}};
     static constexpr Item storage[] = {
         {icons::Key, "Key backup", Pref::Count, Group::Main, DeviceOp::Backup,
          "Save identity keys to SD? The file is not encrypted. Keep it private."},
@@ -65,21 +100,35 @@ class Setup
         {icons::Wifi, "Receive map", Pref::Count, Group::Main, DeviceOp::FileServer,
          "Allow an FTP upload to replace the SD map? Use only trusted Wi-Fi. FTP is unencrypted."},
         {icons::Role, "Repair SD", Pref::Count, Group::Main, DeviceOp::Repair,
-         "Format an unreadable card? This can erase all files on the card."}};
+         "Format an unreadable card? This can erase all files on the card."},
+        {icons::Key, "Replace backup", Pref::Count, Group::Main, DeviceOp::RefreshBackup,
+         "Replace the existing key backup? The file is unencrypted."}};
     static constexpr Item power[] = {
         {icons::Restart, "Restart", Pref::Count, Group::Main, DeviceOp::Reboot, "Restart the M9 now?"},
         {icons::Power, "Power off", Pref::Count, Group::Main, DeviceOp::Shutdown, "Shut down this device?"},
         {icons::Bluetooth, "BLE setup", Pref::Count, Group::Main, DeviceOp::Program,
          "Disable Wi-Fi, enable Bluetooth with a new pairing PIN and restart?"},
         {icons::Remove, "Reset config", Pref::Count, Group::Main, DeviceOp::ResetConfig,
-         "Erase settings, channels, chats, nodes and waypoints? Keeps identity key."}};
+         "Erase settings, channels, chats, nodes and waypoints? Keeps identity key."},
+        {icons::Node, "Reset node list", Pref::Count, Group::Main, DeviceOp::ClearNodes, "Remove all other nodes?"},
+        {icons::Chat, "Clear all chats", Pref::Count, Group::Main, DeviceOp::ClearChats, "Erase all chat history?"}};
     Mesh &mesh;
+    std::unique_ptr<ProfilePanel> profile;
+    void openProfile(ProfilePage page)
+    {
+        profile.reset(new (std::nothrow) ProfilePanel(mesh, page, slot));
+        if (!profile)
+            feedback = "Not enough memory";
+    }
     Group group = Group::Main;
     Mode mode = Mode::List;
     unsigned index = 0, slot = 0, parent = 0, option = 0;
     Editor input;
+    ShareQr qr;
+    uint32_t qrOpened = 0;
     std::string firstPin;
     const char *feedback = nullptr;
+#include "ConnectionPanel.inc"
 
     std::span<const Item> items() const
     {
@@ -148,6 +197,8 @@ class Setup
     void select()
     {
         if (group == Group::Main) {
+            if (menu[index].action == DeviceOp::SmartProfile)
+                return openProfile(ProfilePage::Position);
             parent = index;
             group = menu[index].group;
             index = 0;
@@ -168,15 +219,47 @@ class Setup
             feedback = "Set the channel name first";
             return;
         }
+        if (item.action == DeviceOp::BrokerProfile)
+            return openProfile(ProfilePage::Broker);
+        if (item.action == DeviceOp::RoutingProfile)
+            return openProfile(ProfilePage::Route);
+        if (item.action == DeviceOp::RadioProfileMenu)
+            return openProfile(ProfilePage::Radio);
         if (item.warning) {
-            if ((mesh.protection() & 4) && (item.action == DeviceOp::Backup || item.action == DeviceOp::Restore ||
-                                            item.action == DeviceOp::ResetConfig || item.action == DeviceOp::Repair)) {
+            if ((mesh.protection() & 4) &&
+                (item.action == DeviceOp::Backup || item.action == DeviceOp::Restore || item.action == DeviceOp::ResetConfig ||
+                 item.action == DeviceOp::Repair || item.action == DeviceOp::ClearChats || item.action == DeviceOp::ClearNodes ||
+                 item.action == DeviceOp::GenerateKey || item.action == DeviceOp::ShareChannel ||
+                 item.action == DeviceOp::RefreshBackup)) {
                 mode = Mode::Verify;
                 return;
             }
             if (item.pref == Pref::ChannelDelete)
                 input.set("Delete");
             mode = Mode::Confirm;
+            return;
+        }
+        if (item.action == DeviceOp::Address) {
+            address = mesh.networkAddress();
+            option = 0;
+            mode = Mode::Address;
+            return;
+        }
+        if (item.action == DeviceOp::Connectivity) {
+            mode = Mode::Status;
+            return;
+        }
+        if (item.action == DeviceOp::TimeoutSeconds) {
+            input.set(mesh.describe(item.action));
+            mode = Mode::Edit;
+            return;
+        }
+        if (item.action == DeviceOp::ShareContact) {
+            if (mesh.shareContact(qr)) {
+                mode = Mode::Qr;
+                qrOpened = ticks();
+            } else
+                feedback = "Unavailable";
             return;
         }
         if (item.action == DeviceOp::Language) {
@@ -240,6 +323,10 @@ class Setup
         if (code == Enter) {
             if (pinMode())
                 return acceptPin();
+            if (items()[index].action == DeviceOp::TimeoutSeconds) {
+                uint16_t seconds = 0;
+                return finish(radio_settings::slot(input.text, 900, seconds) && mesh.perform(DeviceOp::TimeoutSeconds, seconds));
+            }
             if (secret(pref) && !input.text.empty()) {
                 mode = Mode::Confirm;
                 return;
@@ -273,6 +360,8 @@ class Setup
         }
         if (group == Group::Main)
             return ">";
+        if (item.action == DeviceOp::RoutingProfile || item.action == DeviceOp::RadioProfileMenu)
+            return ">";
         if (item.pref != Pref::Count)
             return secret(item.pref) ? "Hidden" : mesh.setting(item.pref, slot);
         return mesh.describe(item.action);
@@ -294,9 +383,56 @@ class Setup
         slot = id;
         parent = 2;
     }
+    bool expireQr(uint32_t now)
+    {
+        if (mode != Mode::Qr || now - qrOpened < 30000)
+            return false;
+        qr.clear();
+        mode = Mode::List;
+        return true;
+    }
+    bool animateProfile(uint32_t now) const { return profile && profile->animate(now); }
+    void paintOverlay(Raster &r) const
+    {
+        if (profile)
+            return profile->paint(r);
+        if (mode == Mode::Status)
+            return paintWifi(r);
+        if (mode != Mode::Qr || !qr.size())
+            return;
+        const int pitch = 178 / int(qr.size()), side = pitch * int(qr.size());
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x)
+                r.put((320 - side) / 2 + x, 37 + (180 - side) / 2 + y, r.inverted == qr.dark(x / pitch, y / pitch));
+    }
     bool key(Key k)
     {
         feedback = nullptr;
+        if (profile) {
+            if (!profile->key(k))
+                profile.reset();
+            return true;
+        }
+        if (mode == Mode::Address || mode == Mode::AddressEdit || mode == Mode::AddressConfirm) {
+            addressKey(k);
+            return true;
+        }
+        if (mode == Mode::Status && k.code == Right) {
+            const auto link = mesh.connection();
+            address = mesh.networkAddress();
+            if (!address.manual && link.wifi)
+                address.values = link.ip.values;
+            mode = Mode::Address;
+            option = 0;
+            return true;
+        }
+        if (mode == Mode::Qr || mode == Mode::Status) {
+            if (k.code == Escape || k.code == Left || k.code == Enter) {
+                qr.clear();
+                mode = Mode::List;
+            }
+            return true;
+        }
         if (mode == Mode::Importing) {
             if (k.code == Escape || k.code == Left || (k.code == Enter && mesh.importState() != ImportState::Reading)) {
                 mesh.cancelImport();
@@ -333,6 +469,18 @@ class Setup
         if (mode == Mode::Confirm) {
             if (k.code == Enter && k.held) {
                 const auto &item = items()[index];
+                if (item.action == DeviceOp::GenerateKey) {
+                    finish(mesh.generateChannelKey(slot), "New key saved");
+                    return true;
+                }
+                if (item.action == DeviceOp::ShareChannel) {
+                    if (mesh.shareChannel(slot, qr)) {
+                        mode = Mode::Qr;
+                        qrOpened = ticks();
+                    } else
+                        finish(false);
+                    return true;
+                }
                 if (item.action == DeviceOp::FileServer) {
                     if (mesh.startMapTransfer())
                         mode = Mode::Transfer;
@@ -380,6 +528,8 @@ class Setup
 
     void draw(slint::ListFrame &p) const
     {
+        if (profile)
+            return profile->draw(p);
         const auto tr = [&](const char *s) { return trStatic(p.language, s); };
         if (mode == Mode::List || mode == Mode::Pick) {
             const unsigned n = count(), pos = mode == Mode::Pick ? option : index;
@@ -418,6 +568,15 @@ class Setup
         }
         p.frame.mode = slint::Work;
         const auto &item = items()[index];
+        if (mode == Mode::Address || mode == Mode::AddressEdit || mode == Mode::AddressConfirm)
+            return addressPanel(p);
+        if (mode == Mode::Status)
+            return networkPanel(p);
+        if (mode == Mode::Qr) {
+            p.title(tr(item.label), mode == Mode::Qr ? "30 s" : "M9");
+            p.footer("Back", "", "", "Close");
+            return;
+        }
         if (mode == Mode::Importing) {
             const auto state = mesh.importState();
             p.title(tr("Import MUI chats"), "LittleFS");
@@ -485,7 +644,11 @@ class Setup
                            : item.pref == Pref::ChannelKey ? "32/64 hex, Default, Open or Inherit"
                            : item.pref == Pref::Password   ? "Blank keeps password. Open clears it."
                                                            : "Hold Delete to clear";
-        p.text(12, 144, 296, tr(feedback ? feedback : hint), 14, INK, Align::Start, 48);
+        p.text(12, 144, 296,
+               tr(feedback                                  ? feedback
+                  : item.action == DeviceOp::TimeoutSeconds ? "0 - 900 s"
+                                                            : hint),
+               14, INK, Align::Start, 48);
         p.footer("Cancel", "Left", "Right", "Save");
     }
 };

@@ -89,6 +89,10 @@ int main()
     strcpy(peer.user.short_name, "TEST");
     fleet.update(frame, view, peers, 42, 81, 15500, true);
     assert(fleet.nextPeer(0) == 81);
+    fleet.update(frame,view,peers,42,81,15500,true,[](const auto &){return false;});
+    assert(!fleet.nextPeer(0) && pixel(160,90)==0);
+    fleet.update(frame,view,peers,42,81,15500,true);
+    assert(fleet.nextPeer(0)==81);
     uint16_t line[320];
     for (int angle = 0; angle < 360; angle += 9) {
         p.ground_track = angle * 100000;

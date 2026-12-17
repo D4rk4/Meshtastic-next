@@ -18,6 +18,7 @@
 #include <deque>
 #include <string>
 #ifdef M9_SLINT
+#include <cstddef>
 #include <vector>
 #endif
 
@@ -41,7 +42,11 @@
 
 // Maximum text payload size per message in bytes.
 // This still defines the max message length, but we no longer reserve this space per message.
+#ifdef M9_SLINT
+#define MAX_MESSAGE_SIZE (meshtastic_Constants_DATA_PAYLOAD_LEN + 1)
+#else
 #define MAX_MESSAGE_SIZE 220
+#endif
 
 // Total shared text pool size for all messages combined.
 // The text pool is RAM-only. Text is re-stored from flash into the pool on boot.
@@ -100,6 +105,21 @@ struct M9ImportedMessage {
     uint8_t channel = 0, status = 0;
     std::string text;
 };
+
+struct M9HistoryEntry {
+    uint32_t timestamp = 0, sender = 0, dest = 0, packetId = 0;
+    uint8_t channel = 0;
+    AckStatus status = AckStatus::NONE;
+    bool isBootRelative = false, xeddsaSigned = false;
+    const char *text = nullptr;
+    size_t textLength = 0;
+};
+
+struct M9ChatSummary {
+    uint32_t id = 0, timestamp = 0;
+    bool isBootRelative = false;
+    char snippet[65]{};
+};
 #endif
 
 class MessageStore
@@ -119,6 +139,12 @@ class MessageStore
     void applyM9Ack(uint32_t packetId, uint32_t from, bool failed);
     bool containsM9Message(const M9ImportedMessage &message) const;
     bool importM9Messages(const std::vector<M9ImportedMessage> &messages);
+    void visitM9Chats(void *context, void (*visit)(void *, const M9ChatSummary &)) const;
+    void visitM9History(uint32_t id, void *context, void (*visit)(void *, const M9HistoryEntry &)) const;
+    bool deleteM9Chat(uint32_t id);
+    bool clearM9Chats();
+    bool m9HistoryReady() const;
+    bool m9HistoryDurable() const;
 #endif
     // Persistence methods (used only on boot/shutdown)
     void saveToFlash();   // Save messages to flash

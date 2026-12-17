@@ -727,6 +727,17 @@ bool PositionModule::positionSharingEnabled(bool announceOff)
 
 void PositionModule::trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs)
 {
+#ifdef M9_SLINT
+    if (!config.position.position_broadcast_smart_enabled)
+        return;
+    const uint32_t configuredMinimum = Default::getConfiguredOrDefaultMs(config.position.broadcast_smart_minimum_interval_secs,
+                                                                         default_broadcast_smart_minimum_interval_secs);
+#if USERPREFS_EVENT_MODE
+    const uint32_t minimumTimeThreshold = max(uint32_t(300000), configuredMinimum);
+#else
+    const uint32_t minimumTimeThreshold = configuredMinimum;
+#endif
+#endif
     if (!positionSharingEnabled(false))
         return; // quiet: runOnce() announces the policy skip
 

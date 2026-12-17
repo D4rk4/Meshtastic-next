@@ -1,0 +1,415 @@
+// Exercise the real native adapter with synthetic config storage. No network or device I/O.
+#include "../MqttProfile.h"
+#include "chaos.h"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <string>
+
+#ifndef MESHTASTIC_EXCLUDE_MQTT
+#define MESHTASTIC_EXCLUDE_MQTT 0
+#endif
+#ifndef USERPREFS_EVENT_MODE
+#define USERPREFS_EVENT_MODE 0
+#endif
+#define HAS_NETWORKING 1
+#define MQTT_SUPPORTS_TLS 1
+#define default_mqtt_root "msh"
+#define default_mqtt_username "meshdev"
+#define default_mqtt_password "fixture"
+#define default_mqtt_tls_enabled false
+#define default_mqtt_encryption_enabled true
+#define default_mqtt_address "mqtt.meshtastic.org"
+
+struct meshtastic_ModuleSettings {
+    uint32_t position_precision = 0;
+    bool is_muted = false;
+};
+#define meshtastic_ModuleSettings_init_zero                                                                                      \
+    meshtastic_ModuleSettings {}
+struct ChannelSettings {
+    bool uplink_enabled = false, downlink_enabled = false, has_module_settings = false;
+    meshtastic_ModuleSettings module_settings{};
+    bool publicKey = false, inherit = false;
+};
+enum { meshtastic_Channel_Role_DISABLED, meshtastic_Channel_Role_PRIMARY, meshtastic_Channel_Role_SECONDARY };
+struct Channel {
+    int role = meshtastic_Channel_Role_DISABLED;
+    bool has_settings = false;
+    ChannelSettings settings;
+};
+struct meshtastic_ChannelFile {
+    unsigned channels_count = 8;
+    Channel channels[8]{};
+    unsigned unrelated = 0;
+} channelFile;
+struct MapSettings {
+    uint32_t publish_interval_secs = 0, position_precision = 0;
+    bool should_report_location = false;
+};
+struct MqttConfig {
+    bool enabled = false;
+    char address[64]{}, username[64]{}, password[32]{};
+    bool encryption_enabled = false, json_enabled = false, tls_enabled = false;
+    char root[32]{};
+    bool proxy_to_client_enabled = false, map_reporting_enabled = false, has_map_report_settings = false;
+    MapSettings map_report_settings{};
+};
+struct meshtastic_LocalModuleConfig {
+    MqttConfig mqtt;
+    bool has_mqtt = false;
+    unsigned unrelated = 0;
+} moduleConfig;
+struct {
+    bool is_licensed = false;
+} owner;
+struct {
+    struct {
+        bool is_managed = false;
+    } security;
+} config;
+struct {
+    unsigned stopped = 0;
+    void stop() { ++stopped; }
+} active;
+struct {
+    unsigned saves = 0;
+    void saveToFlash() { ++saves; }
+} messageStore;
+uint32_t rebootAtMsec = 0, shutdownAtMsec = 0;
+namespace Time
+{
+uint32_t timerEndsAtMillis(uint32_t delay)
+{
+    return 1000 + delay;
+}
+} // namespace Time
+namespace meshtastic_security
+{
+unsigned wipes = 0;
+void secure_zero(void *p, size_t n)
+{
+    volatile auto *b = static_cast<volatile uint8_t *>(p);
+    while (n--)
+        *b++ = 0;
+    ++wipes;
+}
+} // namespace meshtastic_security
+const char *moduleConfigFileName = "module", *channelFileName = "channels";
+[[maybe_unused]] constexpr size_t meshtastic_LocalModuleConfig_size = sizeof(meshtastic_LocalModuleConfig);
+[[maybe_unused]] constexpr size_t meshtastic_ChannelFile_size = sizeof(meshtastic_ChannelFile);
+[[maybe_unused]] const int meshtastic_LocalModuleConfig_msg = 1, meshtastic_ChannelFile_msg = 2;
+struct FakeNodeDB {
+    bool fail = false, atomic = false;
+    unsigned writes = 0;
+    meshtastic_LocalModuleConfig savedModule{};
+    meshtastic_ChannelFile savedChannels{};
+    bool saveProto(const char *file, size_t, const int *, const void *value, bool fullAtomic)
+    {
+        ++writes;
+        atomic = fullAtomic;
+        if (fail)
+            return false;
+        if (std::strcmp(file, "module") == 0)
+            savedModule = *static_cast<const meshtastic_LocalModuleConfig *>(value);
+        else
+            savedChannels = *static_cast<const meshtastic_ChannelFile *>(value);
+        return true;
+    }
+} database, *nodeDB = &database;
+int serviceObject = 1, *service = &serviceObject;
+struct FakeChannels {
+    bool event[8]{};
+    uint32_t revision = 0;
+    uint32_t channelRevision() const { return revision; }
+    unsigned getNumChannels() const { return channelFile.channels_count; }
+    Channel &getByIndex(unsigned i) const { return channelFile.channels[i]; }
+    bool isEventChannel(unsigned i) const { return event[i]; }
+} channels;
+bool channelFileUsesPublicKey(const meshtastic_ChannelFile &file, unsigned i)
+{
+    const auto &c = file.channels[i];
+    if (c.settings.inherit)
+        for (const auto &primary : file.channels)
+            if (primary.role == meshtastic_Channel_Role_PRIMARY)
+                return primary.settings.publicKey;
+    return c.settings.publicKey;
+}
+uint32_t getPositionPrecisionForChannel(uint8_t i)
+{
+    const auto &c = channelFile.channels[i];
+    const auto value = c.settings.has_module_settings ? c.settings.module_settings.position_precision : 0;
+    return channels.event[i] ? 0 : channelFileUsesPublicKey(channelFile, i) && value > 15 ? 15 : value;
+}
+
+namespace flipctl
+{
+struct Status {
+    bool locked = false;
+};
+struct Mesh {
+    virtual ~Mesh() = default;
+    virtual MqttProfile brokerDefaults() const = 0;
+    virtual MqttProfile mqttProfile() const = 0;
+    virtual ChannelRoute channelRoute(unsigned) const = 0;
+    virtual unsigned channelPrecisionLimit(unsigned) const = 0;
+    virtual bool saveMqtt(const MqttProfile &, const std::string &, bool) = 0;
+    virtual bool saveRoute(unsigned, const ChannelRoute &) = 0;
+};
+struct Native : Mesh {
+    bool lit = true, hidden = false, locked = false, pairingState = false;
+    bool redacted() const { return hidden; }
+    bool screenLocked() const { return locked; }
+    bool pairing() const { return pairingState; }
+    Status status() const { return {locked}; }
+#include "../MqttNative.inc"
+};
+} // namespace flipctl
+
+static void setup()
+{
+    channelFile = {};
+    channelFile.channels[0].role = meshtastic_Channel_Role_PRIMARY;
+    channelFile.channels[0].has_settings = true;
+    channelFile.channels[0].settings.publicKey = true;
+    channelFile.channels[0].settings.has_module_settings = true;
+    channelFile.channels[0].settings.module_settings.position_precision = 15;
+    channelFile.channels[0].settings.module_settings.is_muted = true;
+    channelFile.channels[1].role = meshtastic_Channel_Role_SECONDARY;
+    channelFile.channels[1].has_settings = true;
+    channelFile.channels[1].settings.inherit = true;
+    channelFile.channels[2].role = meshtastic_Channel_Role_SECONDARY;
+    channelFile.channels[2].has_settings = true;
+    channelFile.channels[2].settings.publicKey = false;
+    channelFile.unrelated = 123;
+    moduleConfig = {};
+    std::strcpy(moduleConfig.mqtt.address, "alpha.local:1884");
+    std::strcpy(moduleConfig.mqtt.username, "operator");
+    std::strcpy(moduleConfig.mqtt.password, "synthetic");
+    std::strcpy(moduleConfig.mqtt.root, "mesh/example");
+    moduleConfig.mqtt.encryption_enabled = true;
+    moduleConfig.unrelated = 777;
+    database = {};
+    owner.is_licensed = false;
+    config.security.is_managed = false;
+    channels = {};
+    active = {};
+    messageStore = {};
+    rebootAtMsec = shutdownAtMsec = 0;
+}
+
+#if !MESHTASTIC_EXCLUDE_MQTT
+static void chaos()
+{
+    using namespace flipctl;
+    Chaos rng(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const unsigned steps = Chaos::setting("M9_MQTT_NATIVE_STEPS", 4000);
+    for (rng.step = 0; rng.step < steps; ++rng.step) {
+        setup();
+        Native native;
+        const auto live = moduleConfig;
+        const auto before = native.mqttProfile();
+        auto draft = before;
+        const auto choice = rng.pick(8);
+        if (choice == 0)
+            draft.host = "other.local";
+        if (choice == 1)
+            draft.root = "bad/+";
+        if (choice == 2)
+            draft.interval = 3599;
+        if (choice == 3)
+            draft.precision = 16;
+        if (choice == 4)
+            draft.proxy = true;
+        if (choice == 5)
+            draft.json = true;
+        if (choice == 6)
+            draft.tls = true;
+        if (choice == 7)
+            draft.enabled = true;
+        const std::string replacement = rng.pick(3) == 0 ? "sample" : "";
+        const bool clear = rng.pick(3) == 0;
+        native.locked = rng.pick(12) == 0;
+        native.pairingState = rng.pick(12) == 0;
+        native.hidden = rng.pick(12) == 0;
+        native.lit = rng.pick(12) != 0;
+        config.security.is_managed = rng.pick(12) == 0;
+        database.fail = rng.pick(10) == 0;
+        const bool unlocked =
+            !native.locked && !native.pairingState && !native.hidden && native.lit && !config.security.is_managed;
+        const bool valid = mqtt_profile::validate(draft, before, replacement, clear) == mqtt_profile::Error::None;
+        const bool expected = unlocked && valid && !database.fail;
+        rng.check(native.saveMqtt(draft, replacement, clear) == expected, "profile commit");
+        rng.check((rebootAtMsec != 0) == expected, "profile restart");
+        rng.check(std::memcmp(&moduleConfig, &live, sizeof(live)) == 0, "profile must not change live state");
+        if (expected) {
+            rng.check(database.atomic && database.savedModule.unrelated == live.unrelated, "profile persisted atomically");
+            rng.check(database.savedModule.mqtt.enabled == draft.enabled && database.savedModule.mqtt.tls_enabled == draft.tls &&
+                          database.savedModule.mqtt.proxy_to_client_enabled == draft.proxy,
+                      "profile persisted values");
+        }
+
+        setup();
+        Native router;
+        const auto channelsBefore = channelFile;
+        const unsigned slot = rng.pick(10);
+        ChannelRoute route{bool(rng.pick(2)), bool(rng.pick(2)), rng.pick(36)};
+        if (slot < 8)
+            channels.event[slot] = rng.pick(4) == 0;
+        router.locked = rng.pick(12) == 0;
+        database.fail = rng.pick(10) == 0;
+        bool expectedRoute = false;
+#if !USERPREFS_EVENT_MODE
+        if (slot < channels.getNumChannels()) {
+            const auto &c = channels.getByIndex(slot);
+            expectedRoute = !router.locked && !database.fail &&
+                            mqtt_profile::validRoute(route, c.role != meshtastic_Channel_Role_DISABLED && c.has_settings,
+                                                     channelFileUsesPublicKey(channelFile, slot), channels.isEventChannel(slot));
+        }
+#endif
+        rng.check(router.saveRoute(slot, route) == expectedRoute, "channel commit");
+        rng.check((rebootAtMsec != 0) == expectedRoute && std::memcmp(&channelFile, &channelsBefore, sizeof(channelFile)) == 0,
+                  "channel remains unchanged until restart");
+    }
+    std::printf("MQTT native seed=%u steps=%u passed\n", rng.seed, steps);
+}
+#endif
+
+int main()
+{
+    using namespace flipctl;
+    setup();
+    Native native;
+#if MESHTASTIC_EXCLUDE_MQTT
+    assert(!native.saveMqtt({}, "", false));
+    assert(!native.saveRoute(0, {}));
+    return 0;
+#else
+    auto stale = native.channelRoute(2);
+    stale.uplink = true;
+    ++channels.revision;
+    assert(!native.saveRoute(2, stale) && database.writes == 0);
+    setup();
+    const auto factory = native.brokerDefaults();
+    assert(factory.host == default_mqtt_address && factory.root == default_mqtt_root && factory.user == default_mqtt_username);
+    assert(factory.hasPassword && !factory.enabled && !factory.tls && factory.encryption && !factory.report);
+    assert(native.saveMqtt(factory, "", false));
+    assert(std::strcmp(database.savedModule.mqtt.password, default_mqtt_password) == 0);
+    setup();
+    moduleConfig.mqtt.address[0] = 0;
+    auto inherited = native.mqttProfile();
+    assert(inherited.host == default_mqtt_address && inherited.user == default_mqtt_username && inherited.useDefaultAccount);
+    inherited.host = "other.example";
+    assert(!native.saveMqtt(inherited, "", false));
+    setup();
+    const auto original = moduleConfig;
+    const auto before = native.mqttProfile();
+    assert(before.host == "alpha.local" && before.port == 1884 && before.hasPassword && before.encryption);
+    auto draft = before;
+    draft.host = "beta.local";
+    assert(mqttNeedsPasswordChoice(before, draft));
+    assert(!native.saveMqtt(draft, "", false) && database.writes == 0 && !rebootAtMsec);
+    assert(native.saveMqtt(draft, "replacement", false));
+    assert(database.atomic && database.writes == 1 && rebootAtMsec == 1250 && active.stopped == 1 && messageStore.saves == 1);
+    assert(std::strcmp(database.savedModule.mqtt.address, "beta.local:1884") == 0 && database.savedModule.unrelated == 777);
+    assert(std::strcmp(database.savedModule.mqtt.password, "replacement") == 0);
+    assert(!database.savedModule.mqtt.has_map_report_settings);
+    assert(std::memcmp(&moduleConfig, &original, sizeof(moduleConfig)) == 0 && meshtastic_security::wipes);
+    assert(!native.saveMqtt(draft, "", true));
+    rebootAtMsec = 0;
+    moduleConfig = database.savedModule;
+    draft = native.mqttProfile();
+    draft.user = "updated";
+    assert(native.saveMqtt(draft, "", false));
+    assert(std::strcmp(database.savedModule.mqtt.password, "replacement") == 0);
+    rebootAtMsec = 0;
+    moduleConfig = database.savedModule;
+    draft = native.mqttProfile();
+    draft.proxy = true;
+    assert(!native.saveMqtt(draft, "", false));
+    assert(native.saveMqtt(draft, "", true));
+    assert(database.savedModule.mqtt.password[0] == 0 && database.savedModule.mqtt.proxy_to_client_enabled);
+    rebootAtMsec = 0;
+    moduleConfig = database.savedModule;
+    draft = native.mqttProfile();
+    assert(!draft.hasPassword);
+    draft.report = true;
+    draft.location = true;
+    draft.interval = 3600;
+    draft.precision = 14;
+    assert(native.saveMqtt(draft, "", false));
+    assert(database.savedModule.mqtt.has_map_report_settings &&
+           database.savedModule.mqtt.map_report_settings.should_report_location);
+    rebootAtMsec = 0;
+    database.fail = true;
+    const auto oldWrites = database.writes;
+    const auto wipes = meshtastic_security::wipes;
+    draft = native.mqttProfile();
+    assert(!native.saveMqtt(draft, "", false));
+    assert(database.writes == oldWrites + 1 && meshtastic_security::wipes == wipes + 1 && !rebootAtMsec);
+    database.fail = false;
+    native.locked = true;
+    assert(!native.saveMqtt(draft, "", false));
+    native.locked = false;
+    native.pairingState = true;
+    assert(!native.saveMqtt(draft, "", false));
+    native.pairingState = false;
+    config.security.is_managed = true;
+    assert(!native.saveMqtt(draft, "", false));
+    config.security.is_managed = false;
+    native.hidden = true;
+    assert(!native.saveMqtt(draft, "", false));
+    native.hidden = false;
+    native.lit = false;
+    assert(!native.saveMqtt(draft, "", false));
+    native.lit = true;
+    shutdownAtMsec = 1;
+    assert(!native.saveMqtt(draft, "", false));
+    shutdownAtMsec = 0;
+    nodeDB = nullptr;
+    assert(!native.saveMqtt(draft, "", false));
+    nodeDB = &database;
+    service = nullptr;
+    assert(!native.saveMqtt(draft, "", false));
+    service = &serviceObject;
+    assert(native.channelPrecisionLimit(0) == 15 && native.channelPrecisionLimit(1) == 15 &&
+           native.channelPrecisionLimit(2) == 32);
+    assert(native.channelPrecisionLimit(3) == 0 && native.channelPrecisionLimit(8) == 0);
+    channelFile.channels_count = 100;
+    assert(native.channelPrecisionLimit(0) == 0 && !native.saveRoute(0, {true, true, 0}));
+    channelFile.channels_count = 8;
+    channels.event[2] = true;
+    assert(native.channelPrecisionLimit(2) == 0);
+    channels.event[2] = false;
+    ChannelRoute route{true, true, 16};
+    assert(!native.saveRoute(0, route));
+    assert(!native.saveRoute(3, route) && !native.saveRoute(8, route));
+    channels.event[2] = true;
+    assert(!native.saveRoute(2, route));
+    channels.event[2] = false;
+    route.precision = 15;
+#if USERPREFS_EVENT_MODE
+    assert(!native.saveRoute(0, route));
+#else
+    const auto originalChannels = channelFile;
+    assert(native.saveRoute(0, route));
+    assert(database.savedChannels.channels[0].settings.uplink_enabled &&
+           database.savedChannels.channels[0].settings.downlink_enabled);
+    assert(database.savedChannels.channels[0].settings.module_settings.position_precision == 15);
+    assert(database.savedChannels.channels[0].settings.module_settings.is_muted && database.savedChannels.unrelated == 123);
+    assert(std::memcmp(&channelFile, &originalChannels, sizeof(channelFile)) == 0 && rebootAtMsec == 1250);
+    rebootAtMsec = 0;
+    database.fail = true;
+    assert(!native.saveRoute(0, route) && !rebootAtMsec &&
+           std::memcmp(&channelFile, &originalChannels, sizeof(channelFile)) == 0);
+    database.fail = false;
+    route.precision = 32;
+    owner.is_licensed = true;
+    assert(!native.saveRoute(2, route));
+#endif
+    chaos();
+    std::puts("MQTT native staging, privacy and offline commit passed");
+#endif
+}

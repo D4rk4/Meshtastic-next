@@ -26,6 +26,8 @@ template <typename Step, typename Save, typename Idle> void replayTools(TestMesh
         peer.rssi = value;
         peer.snr = (value + 105) / 3.f;
         ++peer.signalSequence;
+        peer.signalAt = now;
+        peer.signalValid = true;
         peer.lastHeard = mesh.clock;
         ++mesh.revision;
     };
@@ -75,7 +77,7 @@ template <typename Step, typename Save, typename Idle> void replayTools(TestMesh
     unsigned scannerPeak = 0;
     for (int value : levels) {
         now += 150;
-        signal(11, value);
+        signal(13, value);
         scannerPeak = std::max(scannerPeak, step());
         capture();
     }

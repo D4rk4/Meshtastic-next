@@ -1,0 +1,161 @@
+// Exercise offline MQTT validation, password decisions and channel privacy limits.
+#include "../MqttProfile.h"
+#include "chaos.h"
+#include <cassert>
+#include <string>
+
+using namespace flipctl;
+using mqtt_profile::Error;
+
+static void checkAddress()
+{
+    std::string hostname = "unchanged";
+    uint16_t port = 17;
+    assert(mqtt_profile::splitAddress("broker.local:1884", hostname, port) && hostname == "broker.local" && port == 1884);
+    assert(mqtt_profile::splitAddress("", hostname, port) && hostname.empty() && port == 0);
+    assert(mqtt_profile::splitAddress("test.example:65535", hostname, port) && port == 65535);
+    assert(!mqtt_profile::splitAddress("[::1]:1883", hostname, port));
+    assert(!mqtt_profile::splitAddress("test:0", hostname, port));
+    assert(!mqtt_profile::splitAddress("test:65536", hostname, port));
+    assert(!mqtt_profile::splitAddress("test:12x", hostname, port));
+    assert(!mqtt_profile::splitAddress("test:", hostname, port));
+    assert(!mqtt_profile::splitAddress("https://test", hostname, port));
+    MqttProfile p;
+    assert(mqtt_profile::address(p).empty());
+    p.port = 8883;
+    assert(mqtt_profile::address(p) == "mqtt.meshtastic.org:8883");
+    p.host = "test.local";
+    assert(mqtt_profile::address(p) == "test.local:8883");
+}
+
+static void checkProfile()
+{
+    MqttProfile before, p;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::None);
+    p.host = "mqtts://test";
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Host);
+    p.host = std::string(64, 'h');
+    assert(mqtt_profile::validate(p, before, "", false) == Error::AddressLength);
+    p.host = std::string(58, 'h');
+    p.port = 65535;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::AddressLength);
+    p = before;
+    p.host = "broker.local";
+    p.user = std::string(64, 'x');
+    assert(mqtt_profile::validate(p, before, "", false) == Error::User);
+    p.user = "operator";
+    assert(mqtt_profile::validate(p, before, std::string(31, 'x'), false) == Error::None);
+    assert(mqtt_profile::validate(p, before, std::string(32, 'x'), false) == Error::Password);
+    p.user = std::string("bad\0user", 8);
+    assert(mqtt_profile::validate(p, before, "", false) == Error::User);
+    p.user = "operator";
+    assert(mqtt_profile::validate(p, before, std::string("x\ny", 3), false) == Error::Password);
+    assert(mqtt_profile::validate(p, before, "sample", true) == Error::Password);
+    p.root = "msh/+/bad";
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Root);
+    p.root = "msh/#";
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Root);
+    p.root = std::string(32, 'x');
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Root);
+    p.root = "msh/test";
+    p.interval = 3599;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Interval);
+    p.interval = mqtt_profile::minInterval;
+    p.precision = 16;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::Precision);
+    p.precision = 15;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::None);
+    p.json = true;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::JsonUnsupported);
+    before.json = true;
+    assert(mqtt_profile::validate(p, before, "", false) == Error::None);
+    p.enabled = true;
+    assert(mqtt_profile::validate(p, before, "", false, mqtt_profile::defaultHost, false) == Error::ProxyRequired);
+    p.proxy = true;
+    assert(mqtt_profile::validate(p, before, "", false, mqtt_profile::defaultHost, false) == Error::None);
+    p.proxy = false;
+    p.tls = true;
+    assert(mqtt_profile::validate(p, before, "", false, mqtt_profile::defaultHost, true, false) == Error::TlsUnsupported);
+    p = {};
+    p.host = "MQTT.MESHTASTIC.ORG";
+    p.port = 1884;
+    assert(mqtt_profile::validate(p, {}, "", false) == Error::Host);
+    p = {};
+    p.user = "other";
+    assert(mqtt_profile::validate(p, {}, "", false) == Error::CredentialsNeedHost);
+}
+
+static void checkPasswordChoice()
+{
+    MqttProfile before, draft;
+    before.host = "broker.local";
+    before.hasPassword = true;
+    draft = before;
+    draft.host = "BROKER.LOCAL";
+    assert(!mqttNeedsPasswordChoice(before, draft));
+    draft.host = "other.local";
+    assert(mqttNeedsPasswordChoice(before, draft));
+    assert(mqtt_profile::validate(draft, before, "", false) == Error::PasswordChoice);
+    assert(mqtt_profile::validate(draft, before, "sample", false) == Error::None);
+    assert(mqtt_profile::validate(draft, before, "", true) == Error::None);
+    draft = before;
+    draft.port = 1884;
+    assert(mqttNeedsPasswordChoice(before, draft));
+    draft = before;
+    draft.tls = true;
+    assert(mqttNeedsPasswordChoice(before, draft));
+    draft = before;
+    draft.proxy = true;
+    assert(mqttNeedsPasswordChoice(before, draft));
+    before.proxy = true;
+    draft.proxy = false;
+    assert(mqttNeedsPasswordChoice(before, draft));
+    before = {};
+    before.hasPassword = true;
+    draft = before;
+    draft.port = 1883;
+    assert(mqttNeedsPasswordChoice(before, draft));
+    before.hasPassword = false;
+    assert(!mqttNeedsPasswordChoice(before, draft));
+}
+
+static void chaos()
+{
+    Chaos rng(Chaos::setting("M9_CHAOS_SEED", 0x4d39));
+    const auto steps = Chaos::setting("M9_MQTT_STEPS", 10000);
+    for (rng.step = 0; rng.step < steps; ++rng.step) {
+        ChannelRoute route{bool(rng.pick(2)), bool(rng.pick(2)), rng.pick(40)};
+        const bool active = rng.pick(2), publicKey = rng.pick(2), event = rng.pick(2);
+        const unsigned limit = !active || event ? 0 : publicKey ? 15 : 32;
+        rng.check(mqtt_profile::precisionLimit(active, publicKey, event) == limit, "precision ceiling");
+        rng.check(mqtt_profile::validRoute(route, active, publicKey, event) == (active && route.precision <= limit),
+                  "route validation");
+        MqttProfile p;
+        p.host = std::string(rng.pick(70), 'a');
+        p.port = uint16_t(rng.pick(65536));
+        const auto addressLength = p.host.size() + (p.port ? 1 + std::to_string(p.port).size() : 0);
+        const bool expected = !p.host.empty() && addressLength <= mqtt_profile::addressBytes;
+        if (!p.host.empty())
+            rng.check((mqtt_profile::validate(p, {}, "", false) == Error::None) == expected, "address length");
+    }
+    std::printf("MQTT profile seed=%u steps=%u passed\n", rng.seed, steps);
+}
+
+int main()
+{
+    {
+        flipctl::MqttProfile secure;
+        secure.host = "broker.example";
+        secure.hasPassword = true;
+        secure.port = 8883;
+        secure.tls = true;
+        auto plain = secure;
+        plain.tls = false;
+        assert(flipctl::mqttNeedsPasswordChoice(secure, plain));
+    }
+
+    checkAddress();
+    checkProfile();
+    checkPasswordChoice();
+    chaos();
+}

@@ -371,6 +371,10 @@ bool Channels::ensurePrimary()
 
 void Channels::onConfigChanged()
 {
+#ifdef M9_SLINT
+    // Also invalidates draft routes for secondary channels inheriting the primary key.
+    ++m9ChannelRevision;
+#endif
     // Make sure the phone hasn't mucked anything up. Settle the primary first: fixupChannel()
     // hashes through getKey(), which follows a keyless secondary to primaryIndex.
     ensurePrimary();
@@ -410,6 +414,10 @@ meshtastic_Channel &Channels::getByName(const char *chName)
 
 void Channels::setChannel(const meshtastic_Channel &c)
 {
+#ifdef M9_SLINT
+    // Also invalidates draft routes for secondary channels inheriting the primary key.
+    ++m9ChannelRevision;
+#endif
     meshtastic_Channel &old = getByIndex(c.index);
 
     // if this is the new primary, demote any existing roles

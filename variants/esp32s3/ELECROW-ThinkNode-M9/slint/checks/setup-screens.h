@@ -105,6 +105,7 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
     step(Escape);
     step(Escape);
     step(Down);
+    step(Down);
     step(Enter);
     step(Down);
     step(Enter);
@@ -148,6 +149,7 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
     save("backup-warning");
     step(Escape);
     assert(mesh.operations == 1);
+    step(Up);
     step(Up);
     step(Up);
     step(Enter);
@@ -332,11 +334,11 @@ template <class Step> void setupChaos(TestMesh &mesh, Step step)
         step(Enter);
         step(Right);
         chaos.check(lastScreen == Page::Setup, "setup unreachable");
-        const auto area = chaos.pick(8);
+        const auto area = chaos.pick(9);
         for (unsigned i = 0; i < area; ++i)
             step(Down);
         step(Enter);
-        const auto previous = mesh.operations, writes = mesh.writes;
+        const auto previous = mesh.operations, writes = mesh.writes, profiles = mesh.profileWrites;
         mesh.saveOk = false;
         for (unsigned i = 0; i < 10; ++i) {
             const auto code = keys[chaos.pick(std::size(keys))];
@@ -344,12 +346,13 @@ template <class Step> void setupChaos(TestMesh &mesh, Step step)
                 break;
             step(code, chaos.pick(2) != 0);
         }
-        chaos.check(mesh.operations == previous && mesh.writes == writes, "failed persistence applied");
+        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles,
+                    "failed persistence applied");
         mesh.settingsLocked = true;
         mesh.saveOk = true;
         if (lastScreen == Page::Setup)
             step(Enter, true);
-        chaos.check(mesh.operations == previous && mesh.writes == writes, "lock bypass");
+        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles, "lock bypass");
     }
     mesh.settingsLocked = false;
     step(HOME_KEY);

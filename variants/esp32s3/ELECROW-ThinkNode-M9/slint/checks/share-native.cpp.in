@@ -1,0 +1,221 @@
+// Pins public-only own contact sharing, one-channel export, inherited key and
+// frequency handling, access gates, and transactional random-key generation.
+// Every identity and key in this test is synthetic.
+#include "../Share.h"
+#include "../RadioSettings.h"
+#include <lgfx/utility/lgfx_qrcode.h>
+#include <meshtastic/admin.pb.h>
+#include <meshtastic/apponly.pb.h>
+#include <pb_decode.h>
+#include <pb_encode.h>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace flipctl;
+static std::string captured;
+static int8_t capturingQr(QRCode *qr, uint8_t *bits, uint8_t version, uint8_t ecc, uint8_t *text, uint16_t length)
+{
+    captured.assign(reinterpret_cast<char *>(text), length);
+    return lgfx_qrcode_initBytes(qr, bits, version, ecc, text, length);
+}
+struct NodeDB {
+    uint32_t getNodeNum() const { return 0x12345678; }
+};
+static NodeDB node;
+static NodeDB *nodeDB = &node;
+static int serviceObject;
+[[maybe_unused]] static void *service = &serviceObject;
+static meshtastic_User owner{};
+struct FakeConfig {
+    struct { bool is_managed = false; } security;
+    bool has_lora = true;
+    meshtastic_Config_LoRaConfig lora{};
+};
+static FakeConfig config;
+struct FakeChannels {
+    meshtastic_Channel items[3]{};
+    unsigned getNumChannels() const { return 3; }
+    unsigned getPrimaryIndex() const { return 0; }
+    meshtastic_Channel &getByIndex(unsigned index) { return items[index]; }
+    const char *getName(unsigned index) { return items[index].settings.name; }
+} channels;
+struct RadioInterface {
+    static uint32_t frequencySlotCount(const meshtastic_Config_LoRaConfig &) { return 100; }
+    static uint32_t resolveFrequencySlot(const meshtastic_Config_LoRaConfig &lora, const char *)
+    {
+        return lora.channel_num && lora.channel_num <= 100 ? lora.channel_num : 42;
+    }
+};
+namespace HardwareRNG
+{
+static bool works = true;
+[[maybe_unused]] static bool fill(uint8_t *bytes, size_t count)
+{
+    if (!works)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+        bytes[i] = uint8_t(i);
+    return true;
+}
+} // namespace HardwareRNG
+struct Status { bool locked = false; };
+struct Mesh {
+    virtual ~Mesh() = default;
+    virtual bool shareContact(ShareQr &) = 0;
+    virtual bool shareChannel(unsigned, ShareQr &) = 0;
+    virtual bool generateChannelKey(unsigned) = 0;
+};
+class Native : public Mesh
+{
+  public:
+    bool hide = false, screen = false, pairingState = false;
+    Status state;
+    unsigned savedSlot = 99;
+    std::string saved;
+    bool redacted() const { return hide; }
+    bool screenLocked() const { return screen; }
+    bool pairing() const { return pairingState; }
+    Status status() const { return state; }
+    bool apply(Pref pref, unsigned slot, const std::string &value)
+    {
+        assert(pref == Pref::ChannelKey);
+        savedSlot = slot;
+        saved = value;
+        return true;
+    }
+#define lgfx_qrcode_initBytes capturingQr
+#include "../ShareNative.inc"
+#undef lgfx_qrcode_initBytes
+};
+
+static std::vector<uint8_t> payload(std::string_view prefix)
+{
+    assert(captured.starts_with(prefix));
+    std::vector<uint8_t> out;
+    unsigned accumulator = 0, count = 0;
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (char c : std::string_view(captured).substr(prefix.size())) {
+        const auto digit = alphabet.find(c);
+        assert(digit != std::string_view::npos);
+        accumulator = (accumulator << 6) | unsigned(digit);
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out.push_back(uint8_t(accumulator >> count));
+        }
+    }
+    return out;
+}
+template <class T> static T decode(std::string_view prefix, const pb_msgdesc_t *descriptor)
+{
+    auto bytes = payload(prefix);
+    T value{};
+    auto stream = pb_istream_from_buffer(bytes.data(), bytes.size());
+    assert(pb_decode(&stream, descriptor, &value) && stream.bytes_left == 0);
+    return value;
+}
+static void image(const ShareQr &qr, const char *path)
+{
+    FILE *f = std::fopen(path, "wb");
+    assert(f);
+    const unsigned scale = 2, side = qr.size() * scale;
+    std::fprintf(f, "%u\n%s\n", side, captured.c_str());
+    for (unsigned y = 0; y < side; ++y)
+        for (unsigned x = 0; x < side; ++x)
+            std::fputc(qr.dark(x / scale, y / scale) ? 0 : 150, f);
+    assert(std::fclose(f) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc >= 1 && argc <= 3);
+    Native native;
+    ShareQr qr;
+    owner.public_key.size = 32;
+    for (unsigned i = 0; i < 32; ++i)
+        owner.public_key.bytes[i] = uint8_t(i + 1);
+    std::strcpy(owner.id, "!12345678");
+    std::strcpy(owner.long_name, "Synthetic user");
+    std::strcpy(owner.short_name, "TEST");
+    assert(native.shareContact(qr) && qr.size() >= 29);
+    auto contact = decode<meshtastic_SharedContact>("https://meshtastic.org/v/#", &meshtastic_SharedContact_msg);
+    assert(contact.node_num == node.getNodeNum() && contact.has_user && !contact.should_ignore && !contact.manually_verified);
+    assert(!std::strcmp(contact.user.id, owner.id) && !std::strcmp(contact.user.long_name, owner.long_name));
+    assert(contact.user.public_key.size == 32 && !std::memcmp(contact.user.public_key.bytes, owner.public_key.bytes, 32));
+    if (argc >= 2)
+        image(qr, argv[1]);
+    native.hide = true;
+    assert(!native.shareContact(qr) && qr.size() == 0);
+    native.hide = false;
+    native.screen = true;
+    assert(!native.shareContact(qr));
+    native.screen = false;
+    native.state.locked = true;
+    assert(!native.shareContact(qr));
+    native.state.locked = false;
+    native.pairingState = true;
+    assert(!native.shareContact(qr));
+    native.pairingState = false;
+    owner.public_key.size = 0;
+    assert(!native.shareContact(qr));
+    owner.public_key.size = 32;
+
+    auto &primary = channels.items[0];
+    primary.has_settings = true;
+    primary.role = meshtastic_Channel_Role_PRIMARY;
+    std::strcpy(primary.settings.name, "Primary");
+    primary.settings.psk.size = 32;
+    for (unsigned i = 0; i < 32; ++i)
+        primary.settings.psk.bytes[i] = uint8_t(i + 50);
+    auto &secondary = channels.items[1];
+    secondary.has_settings = true;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    std::strcpy(secondary.settings.name, "Selected");
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+#if USERPREFS_EVENT_MODE
+    assert(!native.shareChannel(0, qr) && !native.generateChannelKey(0));
+#else
+    assert(native.shareChannel(0, qr));
+    auto channel = decode<meshtastic_ChannelSet>("https://meshtastic.org/e/#", &meshtastic_ChannelSet_msg);
+    assert(channel.settings_count == 1 && channel.has_lora_config && channel.lora_config.channel_num == 0);
+    assert(!std::strcmp(channel.settings[0].name, "Primary"));
+    assert(channel.settings[0].psk.size == 32 && !std::memcmp(channel.settings[0].psk.bytes, primary.settings.psk.bytes, 32));
+    assert(native.shareChannel(1, qr));
+    channel = decode<meshtastic_ChannelSet>("https://meshtastic.org/e/#", &meshtastic_ChannelSet_msg);
+    assert(channel.settings_count == 1 && !std::strcmp(channel.settings[0].name, "Selected"));
+    assert(channel.settings[0].psk.size == 32 && !std::memcmp(channel.settings[0].psk.bytes, primary.settings.psk.bytes, 32));
+    assert(channel.lora_config.channel_num == 42);
+    if (argc == 3)
+        image(qr, argv[2]);
+    config.lora.channel_num = 23;
+    assert(native.shareChannel(1, qr));
+    channel = decode<meshtastic_ChannelSet>("https://meshtastic.org/e/#", &meshtastic_ChannelSet_msg);
+    assert(channel.lora_config.channel_num == 23);
+    config.lora.channel_num = 101;
+    assert(native.shareChannel(1, qr));
+    channel = decode<meshtastic_ChannelSet>("https://meshtastic.org/e/#", &meshtastic_ChannelSet_msg);
+    assert(channel.lora_config.channel_num == 42);
+    secondary.settings.psk.size = 1;
+    secondary.settings.psk.bytes[0] = 7;
+    assert(native.shareChannel(1, qr));
+    channel = decode<meshtastic_ChannelSet>("https://meshtastic.org/e/#", &meshtastic_ChannelSet_msg);
+    assert(channel.settings[0].psk.size == 1 && channel.settings[0].psk.bytes[0] == 7);
+    assert(!native.shareChannel(2, qr) && qr.size() == 0);
+    assert(!native.shareChannel(3, qr));
+    config.security.is_managed = true;
+    assert(!native.shareChannel(0, qr) && !native.generateChannelKey(0));
+    config.security.is_managed = false;
+    owner.is_licensed = true;
+    assert(!native.generateChannelKey(0));
+    owner.is_licensed = false;
+    HardwareRNG::works = false;
+    assert(!native.generateChannelKey(1) && native.saved.empty());
+    HardwareRNG::works = true;
+    assert(native.generateChannelKey(1) && native.savedSlot == 1);
+    assert(native.saved == "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+#endif
+}

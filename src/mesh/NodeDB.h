@@ -350,6 +350,11 @@ class NodeDB
 
     /// write to flash
     /// @return true if the save was successful
+#ifdef M9_SLINT
+    // A user-edited position must never trigger the filesystem recovery path.
+    bool saveM9Position() { return saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_NODEDATABASE); }
+    bool saveM9Nodes() { return saveToDiskNoRetry(SEGMENT_NODEDATABASE); }
+#endif
     bool saveToDisk(int saveWhat = SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                    SEGMENT_NODEDATABASE);
 

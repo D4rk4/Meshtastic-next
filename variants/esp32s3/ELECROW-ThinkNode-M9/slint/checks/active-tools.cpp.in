@@ -13,7 +13,7 @@ struct Fake {
     unsigned channel = 0;
     bool okay = true;
     bool detectorPing() { ++pings; return okay; }
-    bool requestPosition(uint32_t id, unsigned ch) { ++requests; peer = id; channel = ch; return okay; }
+    uint32_t requestPosition(uint32_t id, unsigned ch) { ++requests; peer = id; channel = ch; return okay ? requests : 0; }
 };
 using Mode = ActiveTools::Mode;
 using Result = ActiveTools::Result;
@@ -39,7 +39,15 @@ static void timing()
     assert(!tools.startScan(0, 11, 8, 10, true, scanner, fake));
     assert(fake.requests == 0);
     assert(tools.startScan(100, 11, 3, 10, false, scanner, fake));
-    assert(fake.requests == 1 && fake.peer == 11 && fake.channel == 3 && tools.state() == Result::Complete);
+    assert(fake.requests == 1 && fake.peer == 11 && fake.channel == 3 && tools.state() == Result::Running);
+    assert(!tools.observeScan(12, 10, 1, 10, -90, 2, true, 110));
+    assert(!tools.observeScan(11, 12, 1, 10, -90, 2, true, 110));
+    assert(!tools.observeScan(11, 10, 2, 10, -90, 2, true, 110));
+    assert(!tools.observeScan(11, 10, 1, 10, -90, 2, false, 110));
+    assert(tools.observeScan(11, 10, 1, 10, -90, 2, true, 110));
+    assert(tools.state() == Result::Complete && tools.scanSample()->rssi == -90 && tools.scanSample()->snr == 2);
+    tools.stop();
+    assert(tools.state() == Result::Idle && !tools.peer() && !tools.total() && !tools.scanSample());
     assert(!tools.tick(100000, scanner, fake) && fake.requests == 1);
     const uint32_t nearWrap = UINT32_MAX - ActiveTools::scanPeriodMs + 1;
     assert(tools.startScan(nearWrap, 11, 3, 10, true, scanner, fake));
@@ -47,12 +55,65 @@ static void timing()
         const uint32_t due = i * ActiveTools::scanPeriodMs;
         assert(!tools.tick(due - 1, scanner, fake));
         assert(tools.tick(due, scanner, fake));
+        if (!i) {
+            assert(tools.observeScan(11, 10, 2, 10, -83, 4, true, 1000));
+            assert(!tools.observeScan(11, 10, 2, 10, -83, 4, true, 1001));
+        }
     }
-    assert(fake.requests == 7 && tools.sent() == 6 && tools.total() == 6 && tools.state() == Result::Complete);
+    assert(fake.requests == 7 && tools.sent() == 6 && tools.total() == 6 && tools.state() == Result::Running);
+    assert(tools.pendingCount() == 5 && tools.responseCount() == 1);
+    assert(!tools.observeScan(11, 10, 2, 10, -80, 3, true, 25000));
+    assert(tools.observeScan(11, 10, 7, 10, -81, 3, true, 25000));
+    for (uint32_t id = 3; id <= 6; ++id)
+        assert(tools.observeScan(11, 10, id, 10, -82, 3, true, 25000));
+    assert(tools.state() == Result::Complete && tools.scanSample()->request == 6 && tools.responseCount() == 6);
+    const uint32_t received[] = {2, 7, 3, 4, 5, 6};
+    for (unsigned i = 0; i < std::size(received); ++i)
+        assert(tools.scanSample(i) && tools.scanSample(i)->request == received[i]);
+    assert(!tools.scanSample(std::size(received)));
     assert(!tools.tick(1000000, scanner, fake) && fake.requests == 7);
     assert(tools.startScan(2000000, 11, 2, 10, true, scanner, fake));
     assert(tools.tick(2100000, scanner, fake) && fake.requests == 9);
     assert(!tools.tick(2100000, scanner, fake) && fake.requests == 9);
+    tools.stop();
+    assert(!tools.peer() && !tools.total() && !tools.scanSample());
+    assert(!tools.observeScan(11, 10, 9, 10, -81, 3, true, 2100001));
+    const uint32_t timeoutStart = UINT32_MAX - 10000;
+    assert(tools.startScan(timeoutStart, 11, 2, 10, false, scanner, fake));
+    assert(!tools.tick(timeoutStart + ActiveTools::scanTimeoutMs - 1, scanner, fake));
+    assert(tools.tick(timeoutStart + ActiveTools::scanTimeoutMs, scanner, fake));
+    assert(tools.state() == Result::Timeout && !tools.pendingRequest());
+    assert(tools.startScan(50000, 11, 2, 10, false, scanner, fake));
+    const auto late = tools.pendingRequest();
+    assert(!tools.observeScan(11, 10, late, 10, -70, 5, true, 50000 + ActiveTools::scanTimeoutMs));
+    assert(tools.state() == Result::Timeout && !tools.scanSample());
+}
+
+static void pendingWindow()
+{
+    ActiveTools tools;
+    Fake fake;
+    ActiveTools::Gate gate{Mode::Scanner, true, false, true};
+    assert(tools.startScan(0, 11, 0, 10, true, gate, fake));
+    for (unsigned i = 1; i < ActiveTools::repeatedScans; ++i)
+        assert(tools.tick(i * ActiveTools::scanPeriodMs, gate, fake));
+    assert(tools.pendingCount() == 6 && tools.sent() == 6);
+    assert(tools.tick(30000, gate, fake) && tools.pendingCount() == 5 && tools.timeoutCount() == 1);
+    assert(!tools.observeScan(11, 10, 1, 10, -80, 5, true, 30000));
+    assert(tools.observeScan(11, 10, 2, 10, -81, 5, true, 30000));
+    assert(!tools.observeScan(11, 10, 2, 10, -81, 5, true, 30001));
+    for (uint32_t now = 40000; now <= 55000; now += 5000)
+        tools.tick(now, gate, fake);
+    assert(tools.state() == Result::Complete && tools.responseCount() == 1 && tools.timeoutCount() == 5);
+    assert(!tools.observeScan(11, 10, 6, 10, -80, 5, true, 55001));
+
+    struct Duplicate {
+        bool detectorPing() { return true; }
+        uint32_t requestPosition(uint32_t, uint8_t) { return 7; }
+    } duplicate;
+    assert(tools.startScan(0, 11, 0, 10, true, gate, duplicate));
+    assert(tools.tick(5000, gate, duplicate));
+    assert(tools.state() == Result::Failed && !tools.pendingCount());
 }
 
 static void gatesAndContacts()
@@ -78,13 +139,15 @@ static void gatesAndContacts()
     fake.okay = true;
     assert(tools.startDetector(0, gate, fake));
     fake.okay = false;
-    assert(!tools.tick(60000, gate, fake) && tools.state() == Result::Failed && tools.mode() == Mode::Idle);
+    assert(tools.tick(60000, gate, fake) && tools.state() == Result::Failed && tools.mode() == Mode::Idle);
     fake.okay = true;
     for (uint32_t i = 0; i < 12; ++i) {
         assert(tools.startDetector(i, gate, fake));
-        assert(!tools.observe(11, UINT32_MAX, 4, 10, i));
+        assert(tools.observe(11, UINT32_MAX, 4, 10, i));
+        assert(tools.lastHeard() == 11 && tools.lastHeardAt() == i);
         assert(!tools.observe(10, 10, 4, 10, i));
-        assert(!tools.observe(11, 10, 3, 10, i));
+        assert(tools.observe(11, 10, 3, 10, i));
+        assert(tools.observe(11, 12, 3, 10, i) && tools.lastHeard() == 12);
         assert(tools.observe(100 + i, 10, 4, 10, i));
         assert(tools.mode() == Mode::Idle && tools.state() == Result::Complete);
     }
@@ -107,22 +170,26 @@ static void chaos()
         now += chaos.pick(10000);
         ActiveTools::Gate gate{Mode(chaos.pick(3)), bool(chaos.pick(2)), bool(chaos.pick(2)), bool(chaos.pick(2))};
         const auto before = fake.pings + fake.requests;
-        switch (chaos.pick(6)) {
+        switch (chaos.pick(8)) {
         case 0: tools.startDetector(now, gate, fake); break;
         case 1: tools.startScan(now, chaos.pick(20), chaos.pick(10), 10, bool(chaos.pick(2)), gate, fake); break;
         case 2: tools.tick(now, gate, fake); break;
         case 3: tools.stop(); break;
         case 4: tools.observe(11, UINT32_MAX, 4, 10, now); break;
         case 5: tools.observe(11, 10, 4, 10, now); break;
+        case 6: tools.observeScan(11, 10, tools.pendingRequest(), 10, -98, 3.5f, true, now); break;
+        case 7: tools.observeScan(12, 10, tools.pendingRequest(), 10, -98, 3.5f, false, now); break;
         }
         if (fake.pings + fake.requests != before) {
             chaos.check(gate.awake && !gate.locked && gate.tx, "transmission without permission");
             chaos.check(gate.page != Mode::Idle, "transmission off tool page");
         }
         chaos.check(!tools.total() || tools.sent() <= tools.total(), "unbounded scan");
+        chaos.check(tools.pendingCount() <= ActiveTools::repeatedScans, "pending scan bound");
+        chaos.check(tools.mode() != Mode::Idle || !tools.pendingCount(), "pending scan after stop");
         chaos.check(tools.confirmed() <= ActiveTools::contactCapacity, "contact ring bound");
     }
     std::printf("Active tools chaos seed=%u steps=%u passed\n", chaos.seed, chaos.step);
 }
 
-int main() { timing(); gatesAndContacts(); chaos(); }
+int main() { timing(); pendingWindow(); gatesAndContacts(); chaos(); }

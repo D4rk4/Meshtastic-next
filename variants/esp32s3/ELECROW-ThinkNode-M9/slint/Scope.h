@@ -1,6 +1,8 @@
 #pragma once
 #include "Raster.h"
+#include "ToolSignal.h"
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 
 namespace flipctl::tools
@@ -75,27 +77,45 @@ template <int Width, int Height> struct Scope {
 
 inline int level(int rssi, int height)
 {
-    return rssi ? std::clamp((rssi + 130) * height / 70, 1, height) : 0;
+    if (!rssi || height <= 0)
+        return 0;
+    const int value = int(int64_t(std::clamp(rssi, -130, -60) + 130) * height / 70);
+    return std::clamp(value, 1, height);
 }
 
 struct SignalTrace {
     uint32_t peer = 0, last = 0;
     int samples[36]{};
+    uint32_t sampleAt[36]{};
     unsigned size = 0;
-    void sample(uint32_t id, uint32_t sequence, int value)
+    void sample(uint32_t id, uint32_t sequence, int value) { sample(id, sequence, value, value != 0); }
+    void sample(uint32_t id, uint32_t sequence, int value, bool valid, uint32_t at = 0)
     {
         if (id != peer) {
             size = 0;
             peer = id;
         }
-        if (!value || (size && last == sequence))
+        if (!valid || (size && last == sequence))
             return;
         last = sequence;
         if (size == std::size(samples)) {
             std::move(samples + 1, samples + size, samples);
+            std::move(sampleAt + 1, sampleAt + size, sampleAt);
             --size;
         }
-        samples[size++] = value;
+        samples[size] = value;
+        sampleAt[size++] = at;
+    }
+    void discardExpired(uint32_t now)
+    {
+        unsigned kept = 0;
+        for (unsigned i = 0; i < size; ++i) {
+            if (!freshSignal(true, sampleAt[i], now))
+                continue;
+            samples[kept] = samples[i];
+            sampleAt[kept++] = sampleAt[i];
+        }
+        size = kept;
     }
     void paint(Raster &out) const
     {
@@ -105,7 +125,7 @@ struct SignalTrace {
                 graph.dot(x, y);
         for (unsigned i = 0; i < size; ++i) {
             const int x = 287 - 8 * (size - i) + 1;
-            const int h = level(samples[i], 44);
+            const int h = level(samples[i] ? samples[i] : 1, 44);
             graph.rect(x, 47 - h, 5, h);
             graph.rect(x, 44 - h, 5, 1);
         }

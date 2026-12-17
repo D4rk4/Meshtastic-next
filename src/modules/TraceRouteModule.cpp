@@ -185,6 +185,10 @@ void TraceRouteModule::updateRoute(meshtastic_MeshPacket &p, meshtastic_RouteDis
         if (isResponseFromTarget || isRequestToUs || (containsTargetNode && hasCompleteRoute)) {
             LOG_INFO("TracRoute result detected: isResponseFromTarget=%d, isRequestToUs=%d", isResponseFromTarget, isRequestToUs);
 
+#ifdef M9_SLINT
+            m9Route.set(*r, nodeDB->getNodeNum(), tracingNode);
+#endif
+
             LOG_INFO("SNR arrays - towards_count=%d, back_count=%d", r->snr_towards_count, r->snr_back_count);
             for (int i = 0; i < r->snr_towards_count; i++) {
                 LOG_INFO("SNR towards[%d] = %d (%.1fdB)", i, r->snr_towards[i], (float)r->snr_towards[i] / 4.0f);
@@ -594,6 +598,9 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
     }
 
     tracingNode = node;
+#ifdef M9_SLINT
+    m9Route.clear();
+#endif
     lastTraceRouteTime = now;
     runState = TRACEROUTE_STATE_TRACKING;
     resultText = "";
@@ -635,7 +642,22 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
         if (service) {
             LOG_INFO("MeshService is available, sending packet");
+#ifdef M9_SLINT
+            const auto sent = service->sendToMesh(p, RX_SRC_USER);
+            if (sent != ERRNO_OK) {
+                runState = TRACEROUTE_STATE_RESULT;
+                setResultText("Failed to send");
+                resultShowTime = millis();
+                tracingNode = 0;
+                requestFocus();
+                UIFrameEvent e2;
+                e2.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+                notifyObservers(&e2);
+                return false;
+            }
+#else
             service->sendToMesh(p, RX_SRC_USER);
+#endif
             LOG_INFO("sendToMesh called for trace route to node 0x%08x", node);
         } else {
             LOG_ERROR("MeshService is NULL");
@@ -904,7 +926,9 @@ int32_t TraceRouteModule::runOnce()
         if (now - resultShowTime >= resultDisplayMs) {
             LOG_INFO("TraceRoute result display timeout, returning to IDLE");
             runState = TRACEROUTE_STATE_IDLE;
+#ifndef M9_SLINT
             resultText = "";
+#endif
             clearResultLines();
             bannerText = "";
             tracingNode = 0;

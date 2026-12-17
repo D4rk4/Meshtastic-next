@@ -22,7 +22,8 @@ else
 	set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
 fi
 "${CC:-cc}" "$@" -c "$deps/LovyanGFX/src/lgfx/utility/lgfx_miniz.c" -o "$out/miniz.o"
-set -- "$@" -x c++ checks/simulator.cpp.in -x none "$out/miniz.o" \
+"${CC:-cc}" "$@" -c "$deps/LovyanGFX/src/lgfx/utility/lgfx_qrcode.c" -o "$out/qrcode.o"
+set -- "$@" -x c++ checks/simulator.cpp.in -x none "$out/miniz.o" "$out/qrcode.o" \
 	../MeshWork.cpp ../MeshWorkProtocol.cpp ../MeshWorkObjects.cpp \
 	"$deps/Crypto/Crypto.cpp" "$deps/Crypto/SHA256.cpp" "$deps/Crypto/Hash.cpp" \
 	"$CARGO_TARGET_DIR/$profile/libm9_slint.a"

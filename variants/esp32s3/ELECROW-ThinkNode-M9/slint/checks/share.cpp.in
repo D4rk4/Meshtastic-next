@@ -1,0 +1,40 @@
+// Pins bounded QR storage, its mandatory quiet zone, and URL-safe unpadded base64
+// for Meshtastic share links. Invalid input must discard an earlier matrix.
+#include "../Share.h"
+#include <cassert>
+#include <cstring>
+#include <string_view>
+
+int main()
+{
+    using flipctl::ShareQr;
+    ShareQr qr;
+    assert(qr.size() == 0 && !qr.dark(0, 0));
+    uint8_t bits[(21 * 21 + 7) / 8]{};
+    bits[0] = 0x80;
+    bits[(21 * 21 - 1) / 8] |= uint8_t(1u << (7 - (21 * 21 - 1) % 8));
+    assert(qr.set(21, bits, sizeof(bits)));
+    assert(qr.size() == 29 && qr.dark(4, 4) && qr.dark(24, 24));
+    assert(!qr.dark(3, 4) && !qr.dark(4, 3) && !qr.dark(25, 24) && !qr.dark(24, 25));
+    assert(!qr.dark(29, 0) && !qr.dark(999, 999) && !qr.dark(5, 4));
+    assert(!qr.set(22, bits, sizeof(bits)) && qr.size() == 0);
+    assert(!qr.set(21, nullptr, sizeof(bits)));
+    assert(!qr.set(21, bits, sizeof(bits) - 1));
+    assert(!qr.set(61, bits, sizeof(bits)));
+    assert(qr.set(21, bits, sizeof(bits)));
+    qr.clear();
+    assert(qr.size() == 0 && !qr.dark(4, 4));
+
+    char out[64]{};
+    const uint8_t data[] = {0xfb, 0xff, 0x00, 0x62, 0x63};
+    assert(flipctl::share_detail::url(out, sizeof(out), "https://example/#", data, sizeof(data)));
+    assert(std::string_view(out) == "https://example/#-_8AYmM");
+    assert(flipctl::share_detail::url(out, sizeof(out), "P", data, 1));
+    assert(std::string_view(out) == "P-w");
+    assert(flipctl::share_detail::url(out, sizeof(out), "P", data, 2));
+    assert(std::string_view(out) == "P-_8");
+    assert(flipctl::share_detail::url(out, sizeof(out), "P", data, 3));
+    assert(std::string_view(out) == "P-_8A");
+    assert(!flipctl::share_detail::url(out, 3, "P", data, 1) && out[0] == 0);
+    assert(!flipctl::share_detail::url(out, sizeof(out), "P", nullptr, 1) && out[0] == 0);
+}

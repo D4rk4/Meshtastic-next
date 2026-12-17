@@ -87,7 +87,10 @@ static void checkLayout()
     input.text = std::string(217, 'a') + "🌍" + "tail";
     Reader longText{encode(input)};
     assert(read(longText, output) == Read::Record);
-    assert(output.text == std::string(217, 'a'));
+    assert(output.text == input.text);
+    input.text = std::string(228, 'a') + "🌍";
+    Reader fullPayload{encode(input)};
+    assert(read(fullPayload, output) == Read::Record && output.text == input.text);
 }
 
 static std::vector<Record> collect(const std::vector<Record> &records)
@@ -120,10 +123,11 @@ static void checkDeletionAndBounds()
     assert(collect(cleared).empty());
 
     std::vector<Record> many;
-    for (unsigned i = 0; i < 30; ++i)
+    for (unsigned i = 0; i < MAX_RECORDS + 10; ++i)
         many.push_back({i + 1, 10, UINT32_MAX, 0, 1, false, std::to_string(i)});
     const auto limited = collect(many);
-    assert(limited.size() == MAX_RECORDS && limited.front().text == "10" && limited.back().text == "29");
+    assert(limited.size() == MAX_RECORDS && limited.front().text == "10" &&
+           limited.back().text == std::to_string(MAX_RECORDS + 9));
     Collector collector(10);
     for (unsigned i = 0; i < MAX_DELETIONS; ++i)
         assert(collector.recordDeletion({0, 10, 100 + i, 0, 1, true, ""}, i + 1));

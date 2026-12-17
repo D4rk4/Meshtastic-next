@@ -1,0 +1,203 @@
+// Confirm that no draft reaches the radio until Apply + held Enter, including lock and failed-write paths.
+#include "../Setup.h"
+#include "chaos.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace flipctl;
+static uint32_t now;
+uint32_t flipctl::ticks()
+{
+    return now;
+}
+struct TestMesh final : Mesh {
+    bool locked = false, settingsLocked = false, pair = false, saveOk = true;
+    uint32_t writes = 0, operations = 0;
+    geo::View camera;
+    NodeStore::Records peers;
+    Status status() const override
+    {
+        Status s{};
+        s.locked = settingsLocked;
+        s.gps = s.localFix = true;
+        s.region = "EU_868";
+        s.preset = "LongFast";
+        return s;
+    }
+    const NodeStore::Records &nodes() const override { return peers; }
+    bool pairing() const override { return pair; }
+    bool redacted() const override { return locked; }
+    bool screenLocked() const override { return locked; }
+    const char *channelName(uint32_t i) const override { return i == 0 ? "LongFast" : i == 3 ? "Team" : nullptr; }
+    ChannelKey channelKey(uint32_t i) const override { return i ? ChannelKey::Custom : ChannelKey::Default; }
+    Panel panel() const override { return Panel::Home; }
+    uint32_t chatId() const override { return 0; }
+    unsigned chatCount() const override { return 0; }
+    uint32_t chatAt(unsigned) const override { return 0; }
+    const ChatHistory *history(uint32_t) const override { return nullptr; }
+    const char *reply(unsigned) const override { return nullptr; }
+    bool send(uint32_t, const std::string &) override
+    {
+        assert(false);
+        return false;
+    }
+    geo::View &mapView() override { return camera; }
+    bool drawMap(MapPixels &, bool, carto::Roads *) override { return false; }
+    bool unlock(const std::string &) override { return false; }
+    bool act(Action, uint32_t) override
+    {
+        assert(false);
+        return false;
+    }
+#include "profiles-sim.inc"
+};
+
+static void simulatePanel(TestMesh &mesh, ProfilePanel &panel, Raster &pixels)
+{
+    std::array<Icon, 6> symbols{};
+    slint::ListFrame::Storage storage;
+    slint::Frame f{};
+    slint::ListFrame screen(f, symbols, storage, mesh.uiLanguage());
+    panel.draw(screen);
+    screen.finish();
+    assert(f.heading && f.mode == slint::Work);
+    for (unsigned i = 0; i < f.blockCount; i++) {
+        const auto &b = f.blocks[i];
+        assert(b.x >= 0 && b.y >= 36 && b.x + b.width <= 320 && b.y + b.height <= 217);
+        if (b.label)
+            assert(!std::strstr(b.label, "mock-string"));
+    }
+    for (const auto &label : f.details)
+        if (label)
+            assert(!std::strstr(label, "mock-string"));
+    pixels.begin();
+    panel.paint(pixels);
+    if (panel.animate(now + 200)) {
+        now += 200;
+        pixels.begin();
+        panel.paint(pixels);
+        unsigned bytes = 0;
+        pixels.strips([&](unsigned x, unsigned y, unsigned w, unsigned h) {
+            assert(x >= 16 && x + w <= 112 && y >= 43 && y + h <= 87);
+            bytes += w * h * 2;
+        });
+        assert(bytes <= 96 * 44 * 2);
+    }
+}
+
+static void profileChaos()
+{
+    using Page = ProfilePage;
+    Chaos random(Chaos::setting("M9_CHAOS_SEED", 19769));
+    const unsigned runs = Chaos::setting("M9_PROFILE_STEPS", 2500);
+    constexpr Page starts[] = {Page::Broker, Page::Route, Page::Radio, Page::Position};
+    constexpr unsigned keys[] = {Enter, Right, Down, Up,  Down, Enter, Escape, Left, Backspace,
+                                 '-',   '0',   '9',  'a', '_',  '.',   '+',    ' ',  Enter};
+    TestMesh mesh;
+    Raster pixels{};
+    unsigned events = 0;
+    now = UINT32_MAX - 400;
+    for (; random.step < runs; ++random.step) {
+        mesh.seedProfiles();
+        auto start = starts[random.pick(std::size(starts))];
+        ProfilePanel panel(mesh, start, random.pick(2) ? 0 : 3);
+        for (unsigned t = 0; t < 24; t++) {
+            auto k = keys[random.pick(std::size(keys))];
+            bool held = random.pick(3) == 0;
+            mesh.locked = random.pick(100) == 0;
+            mesh.settingsLocked = random.pick(100) == 0;
+            mesh.pair = random.pick(100) == 0;
+            mesh.saveOk = random.pick(4) != 0;
+            const auto writes = mesh.profileWrites;
+            now += random.pick(5000);
+            bool more = panel.key({k, held});
+            ++events;
+            if (writes != mesh.profileWrites)
+                random.check(k == Enter && held && mesh.allowProfile() && mesh.profileWrites == writes + 1, "unguarded write");
+            if (!more)
+                break;
+            simulatePanel(mesh, panel, pixels);
+        }
+        mesh.locked = mesh.settingsLocked = mesh.pair = false;
+        mesh.saveOk = true;
+    }
+    printf("Profile UI chaos seed=%u scenarios=%u events=%u passed\n", random.seed, runs, events);
+}
+static void policies()
+{
+    TestMesh m;
+    m.seedProfiles();
+    ProfilePanel broker(m, ProfilePage::Broker);
+    Raster frame{};
+    auto press = [&](uint32_t key, bool held = false) {
+        assert(broker.key({key, held}));
+        simulatePanel(m, broker, frame);
+    };
+    press(Down);
+    press(Enter);
+    for (int i = 0; i < 3; i++)
+        press(Down);
+    press(Enter);
+    for (char c : std::string("mock-string"))
+        press(c);
+    press(Enter);
+    press(Escape);
+    press(Enter, true);
+    m.saveOk = false;
+    press(Enter, true);
+    assert(!m.passwordSubmitted && !m.profileWrites);
+    m.saveOk = true;
+    press(Enter, true);
+    m.pair = true;
+    assert(!broker.key({Enter, true}) && !m.profileWrites);
+    m.pair = false;
+    ProfilePanel server(m, ProfilePage::Broker);
+    assert(server.key({Down}) && server.key({Enter}));
+    assert(server.key({Up}) && server.key({Up}) && server.key({Enter}));
+    assert(server.key({Enter, true}) && server.key({Enter, true}));
+    assert(!m.profileWrites);
+    ProfilePanel route(m, ProfilePage::Route, 3);
+    assert(route.key({Enter}));
+    assert(route.key({Enter, true}));
+    ++m.testRoutes[3].revision;
+    assert(route.key({Enter, true}) && !m.profileWrites);
+    ProfilePanel position(m, ProfilePage::Position);
+    assert(position.key({Enter}));
+    assert(position.key({Enter}));
+    assert(position.key({Enter, true}));
+    assert(position.key({Enter, true}) && !m.profileWrites);
+    auto before = m.testBroker;
+    before.port = 8883;
+    before.tls = true;
+    before.useDefaultAccount = false;
+    auto draft = before;
+    draft.tls = false;
+    assert(mqtt_profile::validate(draft, before, "", false) == mqtt_profile::Error::PasswordChoice);
+}
+
+int main()
+{
+    profileChaos();
+    policies();
+    TestMesh mesh;
+    mesh.seedProfiles();
+    Setup setup(mesh);
+    auto step = [&](uint32_t code, bool held = false) {
+        now += 50;
+        assert(setup.key({code, held}));
+    };
+    for (unsigned i = 0; i < 3; i++)
+        step(Down);
+    step(Enter);
+    for (unsigned i = 0; i < 3; i++)
+        step(Down);
+    step(Enter);
+    step(Enter);
+    assert(!mesh.mqttProfile().enabled && !mesh.profileWrites);
+    step(Up);
+    step(Enter);
+    step(Enter);
+    assert(!mesh.profileWrites);
+    step(Enter, true);
+    assert(mesh.mqttProfile().enabled && mesh.profileWrites == 1);
+}

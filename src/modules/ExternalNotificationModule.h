@@ -87,6 +87,9 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     bool getMute() { return isSilenced; }
 
     bool canBuzz();
+#ifdef M9_SLINT
+    void enableM9Buzzer() { enabled = true; }
+#endif
     bool nagging();
 
     void stopNow();

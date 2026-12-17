@@ -90,6 +90,12 @@
         nodeDB->resetRadioConfig();
         service->configChanged.notifyObservers(nullptr);
         nodeDB->refreshCommittedLoraSlot();
+#if !MESHTASTIC_EXCLUDE_GPS
+        if(previous.region==meshtastic_Config_LoRaConfig_RegionCode_UNSET &&
+           candidate.region!=meshtastic_Config_LoRaConfig_RegionCode_UNSET && gps && !gps->isEnabled() &&
+           config.position.gps_mode==meshtastic_Config_PositionConfig_GpsMode_ENABLED)
+            gps->enable();
+#endif
         return true;
     }
 
@@ -232,10 +238,10 @@
 
     bool apply(Pref key, unsigned slot, const std::string &value) override
     {
-        if (!nodeDB || !service || redacted() || screenLocked() || status().locked || config.security.is_managed)
+        if (!writable() || !service)
             return false;
 #if USERPREFS_EVENT_MODE
-        if (key != Pref::ShortName && key != Pref::LongName && key != Pref::Mqtt)
+        if (key != Pref::ShortName && key != Pref::LongName)
             return false;
 #endif
         if (key == Pref::ShortName || key == Pref::LongName) {
@@ -324,26 +330,6 @@
                 return false;
             }
             return true;
-        }
-        if (key == Pref::Mqtt) {
-#if !MESHTASTIC_EXCLUDE_MQTT
-            bool enabled;
-            if (!radio_settings::onOff(value, enabled))
-                return false;
-            const bool previous = moduleConfig.mqtt.enabled, hadMqtt = moduleConfig.has_mqtt;
-            moduleConfig.mqtt.enabled = enabled;
-            moduleConfig.has_mqtt = true;
-            if ((enabled && !MQTT::isValidConfig(moduleConfig.mqtt)) ||
-                !nodeDB->saveProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size, &meshtastic_LocalModuleConfig_msg,
-                                   &moduleConfig)) {
-                moduleConfig.mqtt.enabled = previous;
-                moduleConfig.has_mqtt = hadMqtt;
-                return false;
-            }
-            return true;
-#else
-            return false;
-#endif
         }
         return false;
     }

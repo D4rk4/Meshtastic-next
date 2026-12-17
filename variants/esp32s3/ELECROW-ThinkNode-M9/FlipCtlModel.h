@@ -35,6 +35,9 @@ struct NodeSensors {
     bool position = false, power = false, temperature = false, humidity = false, pressure = false;
     int altitude = 0;
     float volts = 0, celsius = 0, percent = 0, hpa = 0;
+    bool air = false, environmentPower = false, current = false;
+    unsigned iaq = 0;
+    float sensorVolts = 0, milliamps = 0;
 };
 struct NodeRecord {
     uint32_t id = 0;
@@ -51,10 +54,11 @@ struct NodeRecord {
     struct {
         unsigned battery_level = 0;
     } deviceMetrics;
-    uint32_t lastHeard = 0, signalSequence = 0;
+    uint32_t lastHeard = 0, signalSequence = 0, signalAt = 0;
     int rssi = 0, hopsAway = -1;
     float snr = 0;
     unsigned channel = 0;
+    bool unknown = false, hasAir = false, hasChat = false, signalValid = false;
     bool favorite = false, hasDeviceMetrics = false, hasKey = false, hasBadKey = false, unmessagable = false, stale = false;
 };
 namespace NodeStore
@@ -68,8 +72,9 @@ struct ChatHistory {
         bool sent;
         uint32_t node;
         LogMessage status = LogMessage::eNone;
+        uint32_t timestamp = 0;
     };
-    std::vector<Entry> messages;
+    std::vector<Entry, NodeStoreAllocator<Entry>> messages;
     size_t size() const { return messages.size(); }
     const Entry &at(size_t i) const { return messages[i]; }
 };

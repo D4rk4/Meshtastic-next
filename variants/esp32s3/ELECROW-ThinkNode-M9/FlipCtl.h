@@ -3,14 +3,19 @@
 #include "FlipCtlInput.h"
 #include "FlipCtlModel.h"
 #include "meshtastic/channel.pb.h"
+#include "slint/Behavior.h"
+#include "slint/Connection.h"
 #include "slint/GeoView.h"
 #include "slint/Language.h"
 #include "slint/MapTransfer.h"
+#include "slint/MqttProfile.h"
+#include "slint/RadioProfile.h"
 #include "slint/RadioSettings.h"
 #include "slint/Raster.h"
 #include "slint/ScreenLock.h"
 #include "slint/ToolActions.h"
 #include "slint/ToolData.h"
+#include "slint/ToolSignal.h"
 #include <array>
 
 namespace flipctl
@@ -40,6 +45,22 @@ enum class DeviceOp : uint8_t {
     Language,
     Theme,
     Ringtone,
+    BannerAlert,
+    TimeoutSeconds,
+    Connectivity,
+    Address,
+    DisableBle,
+    ClearNodes,
+    ClearChats,
+    RefreshBackup,
+    ShareContact,
+    ShareChannel,
+    GenerateKey,
+    Units,
+    BrokerProfile,
+    RoutingProfile,
+    RadioProfileMenu,
+    SmartProfile,
     FileServer
 };
 enum class Panel { Home, Chat, Map };
@@ -82,6 +103,7 @@ struct Status {
     bool localFix = false;
 };
 
+class ShareQr;
 struct Mesh {
     virtual Status status() const = 0;
     virtual Panel panel() const = 0;
@@ -123,7 +145,45 @@ struct Mesh {
     virtual bool clearToolStats() { return false; }
     virtual bool clearPacketLog() { return false; }
     virtual bool detectorPing() { return false; }
-    virtual bool requestPosition(uint32_t, uint8_t) { return false; }
+    virtual uint32_t requestPosition(uint32_t, uint8_t) { return 0; }
+    virtual unsigned routeHops() const { return 0; }
+    virtual uint32_t routeHop(unsigned) const { return 0; }
+    virtual bool routeReturning(unsigned) const { return false; }
+    virtual MqttProfile brokerDefaults() const { return {}; }
+    virtual MqttProfile mqttProfile() const { return {}; }
+    virtual ChannelRoute channelRoute(unsigned) const { return {}; }
+    virtual unsigned channelPrecisionLimit(unsigned) const { return 0; }
+    virtual bool saveMqtt(const MqttProfile &, const std::string &, bool) { return false; }
+    virtual bool saveRoute(unsigned, const ChannelRoute &) { return false; }
+    virtual RadioProfile radioProfile() const { return {}; }
+    virtual PositionProfile positionProfile() const { return {}; }
+    virtual bool saveRadio(const RadioProfile &) { return false; }
+    virtual bool savePosition(const PositionProfile &) { return false; }
+    virtual Connection connection() const { return {}; }
+    virtual IPv4 networkAddress() const { return {}; }
+    virtual bool storeAddress(const IPv4 &) { return false; }
+    virtual Criteria criteria() const { return {}; }
+    virtual bool saveCriteria(const Criteria &) { return false; }
+    virtual Place homePosition() const { return {}; }
+    virtual bool saveHome(Place) { return false; }
+    virtual bool setFixed(Place) { return false; }
+    virtual bool fixed() const { return false; }
+    virtual bool imperial() const { return false; }
+    virtual bool shareContact(ShareQr &) { return false; }
+    virtual bool shareChannel(unsigned, ShareQr &) { return false; }
+    virtual bool generateChannelKey(unsigned) { return false; }
+    struct RadioSample {
+        uint32_t at = 0;
+        int rssi = 0;
+        float snr = 0;
+        bool valid = false;
+    } lastRadio;
+    Banner banner;
+    virtual std::string_view preview(uint32_t id) const
+    {
+        auto *h = history(id);
+        return h && h->size() ? std::string_view(h->at(h->size() - 1).text) : std::string_view{};
+    }
     virtual bool pairing() const { return false; }
     virtual std::string pairingCode() const { return {}; }
     virtual bool redacted() const { return false; }

@@ -1,0 +1,163 @@
+// Validate editable LoRa and Smart Position fields, preserving unrelated and unknown settings.
+#include "../RadioProfile.h"
+#include "chaos.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace flipctl;
+struct Lora {
+    uint32_t hop_limit = 3, spread_factor = 0;
+    uint16_t bandwidth = 0;
+    int8_t tx_power = 14;
+    uint8_t coding_rate = 0;
+    bool use_preset = true, ignore_mqtt = false, config_ok_to_mqtt = false, sx126x_rx_boosted_gain = false;
+    uint32_t untouched = 0x12345678;
+};
+enum class GpsMode : uint8_t { Disabled, Enabled, Absent };
+struct Position {
+    bool position_broadcast_smart_enabled = false, fixed_position = true;
+    uint32_t broadcast_smart_minimum_distance = 100, broadcast_smart_minimum_interval_secs = 300;
+    uint32_t position_broadcast_secs = 3600, gps_update_interval = 120, position_flags = 0x80000005;
+    GpsMode gps_mode = GpsMode::Enabled;
+    uint32_t untouched = 0x87654321;
+};
+
+int main()
+{
+    using namespace radio_profile;
+    RadioProfile original;
+    original.hopLimit = 3;
+    original.bandwidth = 250;
+    original.spreadFactor = 11;
+    original.codingRate = 5;
+    original.txPower = 14;
+    original.usePreset = true;
+    original.boostedSupported = true;
+    auto edit = original;
+    Lora candidate;
+    assert(sameRadio(original, edit));
+    edit.hopLimit = 4;
+    assert(mergeRadio(edit, original, -17, 14, true, candidate));
+    assert(candidate.hop_limit == 4 && !candidate.bandwidth && !candidate.spread_factor && !candidate.coding_rate);
+    assert(candidate.untouched == 0x12345678);
+    edit.usePreset = false;
+    edit.bandwidth = 62;
+    edit.spreadFactor = 5;
+    edit.codingRate = 4;
+    edit.txPower = 0;
+    assert(mergeRadio(edit, original, -17, 14, true, candidate));
+    assert(!candidate.use_preset && candidate.bandwidth == 62 && candidate.spread_factor == 5 && candidate.coding_rate == 4);
+    assert(candidate.tx_power == 0);
+    for (const int power : {-18, 15, 128, -129}) {
+        auto bad = edit;
+        bad.txPower = power;
+        assert(!validRadio(bad, original, -17, 14, true));
+    }
+    for (const int power : {-17, -1, 0, 1, 14}) {
+        auto good = edit;
+        good.txPower = power;
+        assert(validRadio(good, original, -17, 14, true));
+    }
+    for (unsigned bw : {0u, 31u, 63u, 126u, 501u, 65536u}) {
+        auto bad = edit;
+        bad.bandwidth = bw;
+        assert(!validRadio(bad, original, -17, 14, true));
+    }
+    for (unsigned bw : bandwidthCodes) {
+        auto good = edit;
+        good.bandwidth = bw;
+        assert(validRadio(good, original, -17, 14, true));
+    }
+    for (unsigned sf : {0u, 4u, 13u, UINT32_MAX}) {
+        auto bad = edit;
+        bad.spreadFactor = sf;
+        assert(!validRadio(bad, original, -17, 14, true));
+    }
+    for (unsigned cr : {0u, 3u, 9u, UINT32_MAX}) {
+        auto bad = edit;
+        bad.codingRate = cr;
+        assert(!validRadio(bad, original, -17, 14, true));
+    }
+    auto bad = original;
+    bad.hopLimit = 8;
+    assert(!validRadio(bad, original, -17, 14, true));
+    bad = original;
+    bad.boostedGain = true;
+    assert(!validRadio(bad, original, -17, 14, false));
+
+    PositionProfile position;
+    position.smartDistance = 100;
+    position.smartInterval = 300;
+    position.broadcastInterval = 3600;
+    position.gpsInterval = 120;
+    position.gpsMode = 1;
+    position.flags = 0x80000005;
+    position.fixed = true;
+    auto changed = position;
+    changed.smartEnabled = true;
+    changed.flags = 3;
+    changed.gpsMode = 0;
+    Position out;
+    assert(mergePosition(changed, position, 300, 3600, out));
+    assert(out.position_broadcast_smart_enabled && out.gps_mode == GpsMode::Disabled && out.fixed_position);
+    assert(out.position_flags == 0x80000003 && out.untouched == 0x87654321);
+    assert(samePosition(position, position));
+    for (unsigned v : {1u, 299u, UINT32_MAX}) {
+        auto invalid = changed;
+        invalid.smartInterval = v;
+        assert(!validPosition(invalid, position, 300, 3600));
+    }
+    for (unsigned v : {1u, 3599u, UINT32_MAX}) {
+        auto invalid = changed;
+        invalid.broadcastInterval = v;
+        assert(!validPosition(invalid, position, 300, 3600));
+    }
+    auto defaults = changed;
+    defaults.smartInterval = defaults.broadcastInterval = defaults.gpsInterval = defaults.smartDistance = 0;
+    assert(validPosition(defaults, position, 300, 3600));
+    auto absent = changed;
+    absent.gpsMode = 2;
+    assert(validPosition(absent, position, 300, 3600));
+    absent.gpsMode = 3;
+    assert(!validPosition(absent, position, 300, 3600));
+    auto legacy = position;
+    legacy.smartInterval = 15;
+    legacy.smartEnabled = false;
+    auto enableLegacy = legacy;
+    enableLegacy.smartEnabled = true;
+    assert(!validPosition(enableLegacy, legacy, 300, 3600));
+
+    Chaos chaos(Chaos::setting("M9_PROFILE_SEED", 0x5491));
+    for (chaos.step = 0; chaos.step < 10000; ++chaos.step) {
+        auto p = original;
+        p.usePreset = false;
+        p.hopLimit = chaos.pick(8);
+        p.bandwidth = bandwidthCodes[chaos.pick(bandwidthCodes.size())];
+        p.spreadFactor = 5 + chaos.pick(8);
+        p.codingRate = 4 + chaos.pick(5);
+        p.txPower = int(chaos.pick(32)) - 17;
+        p.ignoreMqtt = chaos.pick(2);
+        p.configOkToMqtt = chaos.pick(2);
+        p.boostedGain = chaos.pick(2);
+        Lora radio;
+        chaos.check(mergeRadio(p, original, -17, 14, true, radio), "valid radio rejected");
+        chaos.check(radio.untouched == 0x12345678 && radio.hop_limit == p.hopLimit && radio.tx_power == p.txPower &&
+                        radio.bandwidth == p.bandwidth && radio.spread_factor == p.spreadFactor &&
+                        radio.coding_rate == p.codingRate,
+                    "radio fields changed or lost");
+        auto q = position;
+        q.smartEnabled = chaos.pick(2);
+        q.smartDistance = chaos.pick(10000);
+        q.smartInterval = 300 + chaos.pick(5000);
+        q.broadcastInterval = 3600 + chaos.pick(10000);
+        q.gpsInterval = chaos.pick(5000);
+        q.gpsMode = chaos.pick(3);
+        q.flags = chaos.random();
+        Position pos;
+        chaos.check(mergePosition(q, position, 300, 3600, pos), "valid position rejected");
+        chaos.check(pos.untouched == 0x87654321 && pos.fixed_position &&
+                        pos.position_flags == ((0x80000005 & ~positionFlagMask) | (q.flags & positionFlagMask)),
+                    "position fields changed or lost");
+    }
+    std::printf("Profile validation chaos seed=%u steps=%u passed\n", chaos.seed, chaos.step);
+}

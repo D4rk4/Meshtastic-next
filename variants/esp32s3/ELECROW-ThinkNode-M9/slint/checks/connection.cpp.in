@@ -1,0 +1,36 @@
+// Confirm WiFi.config byte order, reject malformed static subnets, and pin RSSI field bounds.
+#include "../Connection.h"
+#include "chaos.h"
+#include <cassert>
+using namespace flipctl;
+int main()
+{
+    uint32_t value = 0;
+    assert(IPv4::parse("192.0.2.1", value) && value == 0x010200c0);
+    for (auto invalid : {"", "192.0.2", "192.0.2.1.", "-1.0.0.1", "0.1.2.256", "0..2.3", "1.2.3.4.5", "255.0000.1.1", "1.2.3. 4"})
+        assert(!IPv4::parse(invalid, value));
+    IPv4 addr{true, {0x2a0200c0, 0x00ffffff, 0x010200c0, 0x09090909}};
+    assert(addr.valid());
+    for (auto mask : {0u, 0xffffffffu, 0xffff00ffu}) {
+        auto bad = addr;
+        bad.values[1] = mask;
+        assert(!bad.valid());
+    }
+    for (auto ip : {0u, 0xff0200c0u, 0x010200c0u, 0x000200c0u, 0x0a0300c0u}) {
+        auto bad = addr;
+        bad.values[0] = ip;
+        assert(!bad.valid());
+    }
+    Chaos r(Chaos::setting("M9_CHAOS_SEED", 19769));
+    for (; r.step < 10000; ++r.step) {
+        uint32_t ip = r.random();
+        assert(IPv4::parse(IPv4::print(ip), value) && ip == value);
+        Connection c;
+        c.rssi = int(r.pick(300)) - 170;
+        c.wifi = true;
+        assert(c.strength() <= 100);
+        c.wifi = false;
+        assert(!c.strength());
+    }
+    printf("IPv4 / connection chaos %u passed\n", r.step);
+}

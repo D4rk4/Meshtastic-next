@@ -32,8 +32,15 @@ class Channels
     /// the precomputed hashes for each of our channels, or -1 for invalid
     int16_t hashes[MAX_NUM_CHANNELS] = {};
 
+#ifdef M9_SLINT
+    uint32_t m9ChannelRevision = 0;
+#endif
+
   public:
     Channels() {}
+#ifdef M9_SLINT
+    uint32_t channelRevision() const { return m9ChannelRevision; }
+#endif
 
     /// Well known channel names
     static const char *adminChannel, *gpioChannel, *serialChannel, *mqttChannel;

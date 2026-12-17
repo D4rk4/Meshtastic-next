@@ -9,7 +9,7 @@
 
 namespace flipctl::legacy
 {
-constexpr size_t HEADER = 24, MAX_PAYLOAD = 232, MAX_TEXT = 219, MAX_DELETIONS = 1024, MAX_RECORDS = 20;
+constexpr size_t HEADER = 24, MAX_PAYLOAD = 232, MAX_TEXT = 232, MAX_DELETIONS = 1024, MAX_RECORDS = 180;
 
 struct Record {
     uint32_t timestamp = 0, from = 0, to = 0;

@@ -58,6 +58,7 @@ export component M9Window inherits Window {
     default-font-size: 16px;
     in property <int> mode;
     in property <bool> international;
+    in property <int> bars;
     in property <string> history-caption;
     in property <string> empty-caption;
     property <string> small-font: international ? "M9 Text" : "HaxrCorp 4090";
@@ -90,7 +91,7 @@ export component M9Window inherits Window {
         x: 0; y: 0; width: 320px; height: 16px; background: FlipperTheme.black;
         for i in [0,1,2,3,4]: Rectangle {
             x: 4px + i * 2px; y: 9px - i * 1px; width: 1px; height: 3px + i * 1px;
-            background: root.indicator == "RX" ? #b55c00 : FlipperTheme.white;
+            background: i < root.bars ? FlipperTheme.white : FlipperTheme.black;
         }
         StatusText { x: 19px; width: 78px; text: root.region; }
         StatusText { x: 99px; width: 38px; text: root.indicator; }

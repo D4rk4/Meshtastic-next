@@ -2,6 +2,8 @@
 #include "active-tools-ui.h"
 #include "chaos.h"
 #include "meshwork-fixtures.h"
+#include "parity-ui.h"
+#include "profile-screens.h"
 #include "settings-screens.h"
 #include "setup-screens.h"
 
@@ -50,6 +52,8 @@ void exerciseScreens(TestMesh &mesh, Step step, Save save, Idle idle, const char
     settingsChaos(mesh, step);
     setupScreens(mesh, step, save);
     extraScreens(mesh, step, save);
+    parityScreens(mesh, step, save);
+    profileScreens(mesh, step, save);
     setupChaos(mesh, step);
     testActiveTools(mesh, step, save);
     mesh.pair = true;

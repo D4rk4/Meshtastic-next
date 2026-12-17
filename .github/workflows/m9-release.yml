@@ -39,18 +39,19 @@ jobs:
           chmod +x espup
           ./espup install --targets esp32s3 --toolchain-version 1.100.0.0 --skip-version-parse --export-file "$RUNNER_TEMP/esp.sh"
 
-      - name: Test map geometry, keyboard, fleet and Slint
-        env:
-          CXX: clang++
-        run: |
-          sh "$SLINT_DIR/checks/run.sh"
-          cargo test --locked --lib --manifest-path "$SLINT_DIR/Cargo.toml"
-
       - name: Build and verify M9 firmware
         run: |
           source "$RUNNER_TEMP/esp.sh"
           pio run -e "$TARGET"
           sh "$SLINT_DIR/checks/firmware.sh" "$TARGET" "$(python bin/buildinfo.py long)"
+
+      - name: Test map geometry, keyboard, fleet and Slint
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          sh "$SLINT_DIR/checks/run.sh"
+          cargo test --locked --lib --manifest-path "$SLINT_DIR/Cargo.toml"
 
       - name: Replay FlipCTL screens and seeded UI events
         env:

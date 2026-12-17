@@ -1526,8 +1526,11 @@ void RadioInterface::applyModemConfig()
                     // to 0, currently no region has an actual power limit of 0 [dBm] so we can assume regions which have this
                     // variable set to 0 don't have a valid power limit)
 
-    // Set final tx_power back onto config
-    loraConfig.tx_power = (int8_t)power; // cppcheck-suppress assignmentAddressToInteger
+#ifdef M9_SLINT
+    // Keep the user's Auto setting across unrelated config saves.
+    if (loraConfig.tx_power != 0)
+#endif
+        loraConfig.tx_power = static_cast<int8_t>(power);
 
     uint32_t channel_num;
     float freq;
@@ -1616,8 +1619,12 @@ uint32_t RadioInterface::computeSlotTimeMsec()
  */
 void RadioInterface::limitPower(int8_t loraMaxPower)
 {
-    power = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
-    uint8_t maxPower = 255;       // No limit
+    power = config.lora.tx_power;
+#ifdef M9_SLINT
+    if (!power)
+        power = myRegion->powerLimit ? myRegion->powerLimit : 17;
+#endif
+    uint8_t maxPower = 255; // No limit
 
     if (myRegion->powerLimit)
         maxPower = myRegion->powerLimit;

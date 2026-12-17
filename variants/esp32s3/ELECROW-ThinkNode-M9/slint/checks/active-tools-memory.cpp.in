@@ -4,7 +4,7 @@
 #include <cstdio>
 bool failPsram = true;
 unsigned allocationAttempts = 0, deallocations = 0;
-size_t storageBytes = 0;
+size_t storageBytes = 0, largestAllocation = 0;
 #include "../ToolData.h"
 #include <cassert>
 
@@ -22,13 +22,26 @@ int main()
         assert(log.available() && log.count() == 2 && !log.statisticsCount());
         failPsram = false;
         log.append(3, 67, -75);
-        assert(log.available() && log.count() == 3 && log.size() == 1 && allocationAttempts == 2);
+        assert(log.available() && log.count() == 3 && log.size() == 1 && allocationAttempts == 3);
         PacketLog moved(std::move(log));
         assert(moved.size() == 1 && !log.size());
         moved.clearLog();
         assert(!moved.count() && !moved.size() && moved.statisticsCount() == 1);
+        for (unsigned i = 0; i < 15; ++i)
+            moved.append(100 + i, 3, -95);
+        assert(moved.statisticsSize() == 16);
+        failPsram = true;
+        moved.append(999, 3, -95);
+        assert(moved.available() && moved.size() == 16 && moved.untrackedPackets() == 1);
+        const auto failedAttempts = allocationAttempts;
+        moved.append(1000, 3, -95);
+        assert(moved.untrackedPackets() == 2 && allocationAttempts == failedAttempts);
+        moved.clearStatistics();
+        failPsram = false;
+        moved.append(1001, 3, -95);
+        assert(moved.statisticsSize() == 1 && !moved.untrackedPackets());
     }
-    assert(deallocations == 1);
-    assert(storageBytes <= 10 * 1024);
-    std::printf("Packet ring and counters: %zu bytes in PSRAM, one allocation\n", storageBytes);
+    assert(deallocations == 3);
+    assert(largestAllocation <= 24 * 1024);
+    std::printf("Packet ring and scalable counters: largest PSRAM block %zu bytes\n", largestAllocation);
 }

@@ -1,4 +1,5 @@
 // Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
+#include "lgfx/utility/lgfx_qrcode.h"
 #include "../../FlipCtl.cpp"
 #include "file-source.h"
 #include "../Tools.h"
@@ -59,7 +60,7 @@ struct TestMesh final : Mesh {
     bool clearPacketLog() override { packets.clearLog(); return true; }
     tools::ActiveTools *activeTools() override { return &active; }
     bool detectorPing() override { ++detectorPings; return true; }
-    bool requestPosition(uint32_t, uint8_t) override { ++requests; return true; }
+    uint32_t requestPosition(uint32_t, uint8_t) override { return ++requests; }
     bool ping() { ++pings; return true; }
     bool toggleGps()
     {
@@ -69,6 +70,9 @@ struct TestMesh final : Mesh {
     }
     bool selectRole(unsigned id) { role = id; return true; }
     bool saveSettings() { ++saves; return saveOk; }
+    unsigned routeHops() const override {return tracing?0:4;}
+    uint32_t routeHop(unsigned i) const override {constexpr uint32_t route[]={13,11,16,10};return i<4?route[i]:0;}
+    bool routeReturning(unsigned i)const override {return i>=2;}
     bool startRoute(uint32_t id)
     {
         if (routeAvailable)
@@ -98,6 +102,8 @@ struct TestMesh final : Mesh {
     ChatHistory chat;
     TestMesh()
     {
+        seedProfiles();
+        lastRadio={now,-96,8.5f,true};
 
         const char *names[] = {"M9", "BRDG", "HILL", "NORD", "EAST", "BASE", "PORT"};
         const char *locations[] = {"Podgorica", "Millennium Bridge", "Gorica", "Север", "East Gate", "Base Camp", "Harbor"};
@@ -109,6 +115,7 @@ struct TestMesh final : Mesh {
             std::snprintf(n.user.long_name, sizeof(n.user.long_name), "%s", locations[i]);
             n.hasKey = n.hasDeviceMetrics = true;
             n.deviceMetrics.battery_level = 73;
+            n.signalValid=true; n.signalAt=now;
             n.rssi = -93;
             n.snr = 8.5f;
             n.lastHeard = 1700000000;
@@ -117,7 +124,7 @@ struct TestMesh final : Mesh {
             n.hopsAway = i % 3;
             peers.emplace(n.id, n);
         }
-        chat.messages = {{"Встречаемся у моста в 18:00?", false, 11}, {"On my way!", true, 10, LogMessage::eAcked}};
+        chat.messages = {{"Встречаемся у моста в 18:00?", false, 11,LogMessage::eAcked,1699999740}, {"On my way!", true, 10, LogMessage::eAcked,1699999800}};
     }
     Status status() const override
     {
@@ -135,7 +142,9 @@ struct TestMesh final : Mesh {
     uint32_t chatAt(unsigned) const override { return 11; }
     const ChatHistory *history(uint32_t) const override { return &chat; }
     const char *reply(unsigned i) const override { return i == 0 ? "OK" : i == 1 ? "Спасибо!" : nullptr; }
-    bool send(uint32_t, const std::string &) override { return false; }
+    bool sendOk=false;
+    std::string sent;
+    bool send(uint32_t, const std::string &body) override {if(!sendOk)return false;sent=body;return true;}
     bool drawMap(MapPixels &pixels, bool reset, carto::Roads *roads) override
     {
         if (!reset && !mapDirty)
@@ -549,6 +558,8 @@ int main(int argc, char **argv)
                 const auto fix = mesh.virpazar ? demo::virpazar(mesh.camera,frame,i) : demo::routes[i].fix(mesh.camera, (frame - pause) * rate, stop ? 0 : rate);
                 place(10 + i, fix.latitude_i, fix.longitude_i);
                 auto &node = mesh.peers[10 + i];
+                // A received position refreshes last-heard even when the online filter is active.
+                node.lastHeard=mesh.clock;
                 std::snprintf(node.user.short_name, sizeof(node.user.short_name), "%s", names[i]);
                 node.motion.observe(fix, now, i == 0);
                 assert(node.motion.moving(now, i == 0) == !stop);

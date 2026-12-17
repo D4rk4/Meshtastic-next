@@ -115,11 +115,12 @@ pub struct Frame {
     history_caption: *const c_char,
     empty_caption: *const c_char,
     language: u32,
+    bars: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Marker>() == 12);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Frame>() == 720);
+const _: () = assert!(core::mem::size_of::<Frame>() == 724);
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Frame>() == 864);
@@ -281,6 +282,7 @@ unsafe fn update_properties(ui: &M9Window, f: &Frame) -> bool {
     string_prop!(get_radio, set_radio, f.radio);
     prop!(get_battery_level, set_battery_level, f.battery_level);
     prop!(get_charging, set_charging, f.charging != 0);
+    prop!(get_bars, set_bars, f.bars.min(5) as i32);
     prop!(get_international, set_international, f.language != 0);
     string_prop!(get_history_caption, set_history_caption, f.history_caption);
     string_prop!(get_empty_caption, set_empty_caption, f.empty_caption);
@@ -650,6 +652,15 @@ mod tests {
         unsafe {
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
             assert!(!(*display).ui.get_international());
+            for bars in [1, 3, 5, 6, 0] {
+                frame.bars = bars;
+                assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
+                assert_eq!((*display).ui.get_bars(), bars.min(5) as i32);
+                for i in 0..5 {
+                    let lit = pixels[10 * 320 + 4 + 2 * i] == Rgb565Pixel(0xfc00);
+                    assert_eq!(lit, i < bars as usize);
+                }
+            }
             frame.language = 21;
             frame.history_caption = c"Історія".as_ptr();
             frame.empty_caption = c"Немає даних".as_ptr();

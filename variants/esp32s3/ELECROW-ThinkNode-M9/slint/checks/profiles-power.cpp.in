@@ -1,0 +1,93 @@
+// Compile the actual radio power-selection code with fake region and PA limits.
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+
+#define HAS_LORA_FEM 0
+#define NUM_PA_POINTS 1
+#define TX_GAIN_LORA TEST_GAIN
+template <class... Args> void logIgnore(const char *, Args...) {}
+#define LOG_INFO(...) logIgnore(__VA_ARGS__)
+struct Config {
+    struct {
+        int8_t tx_power = 0;
+    } lora;
+} config;
+struct DeviceState {
+    struct {
+        bool is_licensed = false;
+    } owner;
+} devicestate;
+struct Region {
+    uint8_t powerLimit = 0;
+} region, *myRegion = &region;
+struct RadioInterface {
+    int8_t power = 0;
+    void applyPowerBlock();
+    void limitPower(int8_t loraMaxPower);
+};
+void RadioInterface::applyPowerBlock()
+{
+    auto &loraConfig = config.lora;
+    const auto *newRegion = myRegion;
+#include "captured-power-apply.inc"
+}
+#include "captured-power-limit.inc"
+
+int main()
+{
+    RadioInterface radio;
+    config.lora.tx_power = 0;
+    region.powerLimit = 14;
+    radio.applyPowerBlock();
+    assert(radio.power == 14);
+#ifdef M9_SLINT
+    assert(config.lora.tx_power == 0);
+#else
+    assert(config.lora.tx_power == 14);
+#endif
+    radio.limitPower(22);
+    assert(radio.power == 14 - TEST_GAIN);
+    radio.limitPower(22);
+    assert(radio.power == 14 - TEST_GAIN);
+    radio.applyPowerBlock();
+    radio.limitPower(22);
+    assert(radio.power == 14 - TEST_GAIN);
+
+    config.lora.tx_power = 0;
+    region.powerLimit = 0;
+    radio.applyPowerBlock();
+    radio.limitPower(22);
+    assert(radio.power == 17 - TEST_GAIN);
+#ifdef M9_SLINT
+    assert(config.lora.tx_power == 0);
+#else
+    assert(config.lora.tx_power == 17);
+#endif
+    config.lora.tx_power = 0;
+    region.powerLimit = 30;
+    radio.applyPowerBlock();
+    radio.limitPower(22);
+    assert(radio.power == std::min(30 - TEST_GAIN, 22));
+
+    config.lora.tx_power = 10;
+    region.powerLimit = 14;
+    radio.applyPowerBlock();
+    radio.limitPower(22);
+    assert(config.lora.tx_power == 10 && radio.power == 10 - TEST_GAIN);
+    radio.limitPower(22);
+    assert(radio.power == 10 - TEST_GAIN);
+    config.lora.tx_power = 30;
+    radio.applyPowerBlock();
+    radio.limitPower(22);
+    assert(config.lora.tx_power == 14 && radio.power == 14 - TEST_GAIN);
+    std::printf("Production radio power passed (M9 %d, PA gain %d)\n",
+#ifdef M9_SLINT
+                1,
+#else
+                0,
+#endif
+                TEST_GAIN);
+}

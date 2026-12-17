@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for test in geo bridge packed roads fleet world updates damage pan map-chaos tools scope locks \
-	radio-settings active-tools active-tools-ui theme identity translations legacy map-transfer; do
+	parity connection profile-ui mqtt-profile mqtt-native radio-settings active-tools active-tools-ui theme identity translations legacy map-transfer; do
 	"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I simulator -I stubs -DM9_SLINT \
 		-fsanitize=address,undefined -x c++ "$test.cpp.in" ../Memory.cpp -o "$tmp/$test"
 	case "$test" in
@@ -21,6 +21,16 @@ done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I active-tools-alloc -I simulator -I stubs -DM9_SLINT \
 	-fsanitize=address,undefined -x c++ active-tools-memory.cpp.in -o "$tmp/active-tools-memory"
 "$tmp/active-tools-memory"
+for variant in USERPREFS_EVENT_MODE MESHTASTIC_EXCLUDE_MQTT; do
+	"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I simulator -I stubs -DM9_SLINT -D"$variant"=1 \
+		-fsanitize=address,undefined -x c++ mqtt-native.cpp.in ../Memory.cpp -o "$tmp/mqtt-$variant"
+	"$tmp/mqtt-$variant"
+done
 python3 legacy-store.py
+python3 history-store.py
+sh profiles.sh
+sh profiles-power.sh
+sh share.sh
+sh packet.sh
 sh meshwork-pager.sh
 sh meshwork-controller.sh

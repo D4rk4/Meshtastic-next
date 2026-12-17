@@ -1,0 +1,71 @@
+// Fixed seeds exercise notification expiry, filter boundaries, exact names and persistence rollback.
+#include "../Behavior.h"
+#include "chaos.h"
+#include <cassert>
+#include <cstdio>
+using namespace flipctl;
+struct External {
+    bool enabled = false, alert_message_buzzer = false, alert_bell_buzzer = true, use_pwm = false, use_i2s_as_buzzer = true;
+    uint32_t output_buzzer = 0, output_ms = 0;
+};
+int main()
+{
+    struct UI {
+        bool alert_enabled = false;
+    } ui;
+    struct Module {
+        bool has_external_notification = false;
+        External external_notification;
+    } mod;
+    assert(!audibleTone("Silent:") && !audibleTone("") && audibleTone("Bell:d=8,o=6,b=150:g,4c7"));
+    assert(!configureSound(ui, mod, 9, true, [] { return false; }, [] { return true; }));
+    assert(!ui.alert_enabled && !mod.external_notification.enabled);
+    assert(!configureSound(ui, mod, 9, true, [] { return true; }, [] { return false; }));
+    assert(!ui.alert_enabled && !mod.has_external_notification);
+    assert(configureSound(ui, mod, 9, true, [] { return true; }, [] { return true; }));
+    assert(mod.external_notification.alert_message_buzzer && mod.external_notification.use_pwm &&
+           mod.external_notification.output_buzzer == 9);
+    assert(configureSound(ui, mod, 9, false, [] { return true; }, [] { return true; }));
+    assert(!mod.external_notification.alert_message_buzzer && !mod.external_notification.alert_bell_buzzer &&
+           mod.external_notification.enabled);
+    NodeRecord n{};
+    n.id = 3;
+    n.channel = 2;
+    n.hopsAway = 3;
+    strcpy(n.user.short_name, "ABC");
+    Criteria c;
+    c.name = "!bc";
+    assert(!c.accept(n, true));
+    c.name = "abc";
+    assert(c.accept(n, true));
+    c.channel = 3;
+    assert(c.accept(n, true));
+    c.channel = 2;
+    assert(!c.accept(n, true));
+    c.channel = 0;
+    c.hops = 4;
+    assert(!c.accept(n, true));
+    c.hops = 3;
+    assert(c.accept(n, true));
+    c.hops = -2;
+    assert(!c.accept(n, true));
+    c.hops = 0;
+    c.known = true;
+    n.unknown = true;
+    assert(!c.accept(n, true));
+    Banner b;
+    Chaos random(Chaos::setting("M9_CHAOS_SEED", 19769));
+    for (; random.step < 10000; ++random.step) {
+        const uint32_t now = random.random(), id = random.pick(1000);
+        const bool muted = random.pick(2), active = random.pick(2);
+        b.clear();
+        b.receive(id, now, active, muted);
+        assert(b.visible(now) == (active && !muted));
+        assert(!b.visible(now + Banner::life));
+        const int32_t lat = int32_t(random.pick(1600000000)) - 800000000;
+        const int32_t lon = int32_t(int64_t(random.pick(3000000000U)) - 1500000000);
+        const auto place = Place::at(geo::project(lat, lon), 12);
+        assert(place.lat == lat && place.lon == lon);
+    }
+    printf("Parity chaos %u cases passed\n", random.step);
+}

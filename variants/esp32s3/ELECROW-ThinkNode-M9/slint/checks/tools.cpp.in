@@ -163,9 +163,12 @@ static std::string referenceSignals(Action action, uint32_t own, const NodeStore
         if (out.str().size() >= 230)
             break;
         const auto &node = entry.second;
-        if (entry.first == own || (scanner ? node.rssi == 0 : node.hopsAway != 0))
+        if (!entry.first || entry.first == UINT32_MAX || entry.first == own || node.hopsAway != 0)
             continue;
-        out << node.user.short_name << "   " << node.rssi << " dBm\n";
+        out << node.user.short_name << "   ";
+        if (node.signalValid && uint32_t(0 - node.signalAt) < tools::signalLifetimeMs) out << node.rssi;
+        else out << "--";
+        out << " dBm\n";
     }
     return out.str();
 }
@@ -224,8 +227,8 @@ static void checkPacketHistory()
         log.append(100 + i % 70, port, -int(i), true, 200 + i, i % 8, 1000 + i, 5.5f, 2000 + i);
     }
     assert(log.count() == 450 && log.size() == PacketLog::capacity && log.available());
-    assert(log.statisticsSize() == PacketLog::statsCapacity && log.statisticsCount() == 450);
-    assert(log.untrackedPackets() > 0);
+    assert(log.statisticsSize() == 70 && log.statisticsCount() == 450);
+    assert(!log.untrackedPackets());
     for (unsigned i = 0; i < PacketLog::capacity; ++i) {
         const unsigned original = 449 - i;
         const auto *entry = log.latest(i);
@@ -239,8 +242,17 @@ static void checkPacketHistory()
     assert(first->counts[unsigned(PacketLog::Kind::Telemetry)] == 7);
     assert(PacketLog::kind(1) == PacketLog::Kind::Text && PacketLog::kind(70) == PacketLog::Kind::Route);
     assert(PacketLog::kind(71) == PacketLog::Kind::Neighbor && PacketLog::kind(UINT_MAX) == PacketLog::Kind::Other);
+    assert(std::string(PacketLog::portLabel(70)) == "TRACEROUTE" && !PacketLog::portLabel(UINT_MAX));
+    assert(std::string(PacketLog::telemetryLabel(3)) == "ENVIRONMENT");
+    PacketLog::Extra extra{};
+    extra.telemetry = 3;
+    extra.towardsCount = 2;
+    extra.towards[0] = 123;
+    extra.towards[1] = 456;
+    log.append(999, 67, -70, true, 10, 2, 2000, 3.5f, 9000, extra);
+    assert(log.latest(0)->extra.telemetry == 3 && log.latest(0)->extra.towards[1] == 456);
     log.clearLog();
-    assert(!log.count() && !log.size() && !log.latest(0) && log.statisticsCount() == 450);
+    assert(!log.count() && !log.size() && !log.latest(0) && log.statisticsCount() == 451);
     log.append(11, 1, -92);
     log.clearStatistics();
     assert(log.count() == 1 && log.latest(0) && !log.statisticsCount() && !log.statisticsSize());
@@ -252,6 +264,15 @@ static void checkPacketHistory()
     assert(log.size() == 1 && moved.latest(0)->from == 11);
     moved = PacketLog{};
     assert(!moved.size() && !moved.count() && !moved.statisticsSize());
+
+    PacketLog many;
+    for (unsigned i = 0; i < 300; ++i)
+        many.append(1000 + i, 3, -95);
+    for (unsigned i = 0; i < 1200; ++i)
+        many.append(1299, 3, -95);
+    assert(many.statisticsSize() == 300 && !many.untrackedPackets());
+    assert(many.statistics(0)->node == 1299 && many.statistics(0)->total == 1201);
+    assert(many.statistics(0)->counts[unsigned(PacketLog::Kind::Position)] == 1201);
 }
 
 static std::string referenceStats(const Stats &s)
@@ -280,6 +301,7 @@ static void checkText()
     direct.id = 11;
     direct.rssi = -89;
     direct.hopsAway = 0;
+    direct.signalValid = true;
     std::snprintf(direct.user.short_name, sizeof(direct.user.short_name), "NEAR");
     peers.emplace(direct.id, direct);
     NodeRecord indirect{};
@@ -293,13 +315,14 @@ static void checkText()
     zero.hopsAway = 0;
     std::snprintf(zero.user.short_name, sizeof(zero.user.short_name), "ZERO");
     peers.emplace(zero.id, zero);
-    assert(signals(Action::Scanner, 10, peers) == "Recent signal levels\nNEAR   -89 dBm\nFAR   -101 dBm\n");
-    assert(signals(Action::Detector, 10, peers) == "Direct peers\nNEAR   -89 dBm\nZERO   0 dBm\n");
+    assert(signals(Action::Scanner, 10, peers) == "Recent signal levels\nNEAR   -89 dBm\nZERO   -- dBm\n");
+    assert(signals(Action::Detector, 10, peers) == "Direct peers\nNEAR   -89 dBm\nZERO   -- dBm\n");
     for (unsigned i = 0; i < 40; ++i) {
         NodeRecord node{};
         node.id = 100 + i;
         node.hopsAway = 0;
         node.rssi = -120;
+        node.signalValid = true;
         node.user.short_name[0] = 'N';
         node.user.short_name[1] = '0';
         node.user.short_name[2] = '0' + i / 10;
@@ -450,6 +473,8 @@ static void chaosRun()
             node.id = id;
             node.rssi = chaos.pick(4) ? int(chaos.pick(220)) - 200 : 0;
             node.hopsAway = int(chaos.pick(5)) - 1;
+            node.signalValid = chaos.pick(2);
+            node.signalAt = chaos.pick(2) ? 0 : UINT32_MAX - tools::signalLifetimeMs;
             std::snprintf(node.user.short_name, sizeof(node.user.short_name), "%s", names[chaos.pick(std::size(names))]);
             peers[id] = node;
         }
@@ -465,6 +490,39 @@ static void chaosRun()
     std::printf("Tools chaos seed=%u steps=%u passed\n", chaos.seed, steps);
 }
 
+static void chaosStatistics()
+{
+    Chaos chaos(Chaos::setting("M9_STATS_SEED", 0x7a71));
+    PacketLog log;
+    struct Expected { uint32_t node = 0, total = 0; std::array<uint32_t, 7> counts{}; };
+    std::array<Expected, 300> expected{};
+    constexpr unsigned ports[] = {1, 3, 4, 67, 70, 71, 200};
+    for (chaos.step = 0; chaos.step < 6000; ++chaos.step) {
+        const unsigned node = chaos.pick(expected.size()), category = chaos.pick(std::size(ports));
+        auto &e = expected[node];
+        e.node = node + 100;
+        ++e.total;
+        ++e.counts[category];
+        log.append(e.node, ports[category], -90);
+        if (chaos.step % 101)
+            continue;
+        auto sorted = expected;
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+            return a.total != b.total ? a.total > b.total : a.node < b.node;
+        });
+        unsigned seen = 0;
+        for (const auto &item : sorted) {
+            if (!item.total)
+                break;
+            const auto *actual = log.statistics(seen++);
+            chaos.check(actual && actual->node == item.node && actual->total == item.total && actual->counts == item.counts,
+                        "node statistics differ from independent model");
+        }
+        chaos.check(log.statisticsSize() == seen && !log.untrackedPackets(), "node statistics capacity");
+    }
+    std::printf("Statistics chaos seed=%u steps=%u passed\n", chaos.seed, chaos.step);
+}
+
 int main()
 {
     checkSettings();
@@ -472,4 +530,5 @@ int main()
     checkText();
     checkPacketHistory();
     chaosRun();
+    chaosStatistics();
 }

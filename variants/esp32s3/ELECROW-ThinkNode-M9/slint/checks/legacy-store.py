@@ -32,6 +32,10 @@ def extract(signature):
 
 record = source[source.index("struct __attribute__((packed)) StoredMessageRecord") :]
 record = record[: record.index("\n};") + 3]
+old_record = source[
+    source.index("struct __attribute__((packed)) M9LegacyMessageRecord") :
+]
+old_record = old_record[: old_record.index("\n};") + 3]
 prologue = r"""
 #include <algorithm>
 #include <cassert>
@@ -45,7 +49,7 @@ prologue = r"""
 #define M9_SLINT 1
 #define FSCom 1
 #define MAX_MESSAGES_SAVED 20
-#define MAX_MESSAGE_SIZE 220
+#define MAX_MESSAGE_SIZE 234
 #define MESSAGE_TEXT_POOL_SIZE ((MAX_MESSAGES_SAVED + 1) * MAX_MESSAGE_SIZE)
 enum class MessageType : uint8_t { BROADCAST, DM_TO_US };
 enum class AckStatus : uint8_t { NONE, ACKED, NACKED, TIMEOUT, RELAYED };
@@ -56,6 +60,19 @@ struct StoredMessage {
 };
 struct M9ImportedMessage { uint32_t timestamp=0,sender=0,dest=0; uint8_t channel=0,status=0; std::string text; };
 static char pool[MESSAGE_TEXT_POOL_SIZE]{}; static char *g_messagePool=pool; static size_t g_poolWritePos=0;
+static constexpr size_t M9_HISTORY_IMPORT_LIMIT=180,M9_HISTORY_CAPACITY=384;
+enum class M9Event { DeleteOne, DeleteNode };
+struct HistoryStub {
+ bool ready()const{return false;} size_t size()const{return 0;}
+ void remember(const StoredMessage&,const char*){}
+ bool contains(const M9ImportedMessage&)const{return false;}
+ bool import(const std::vector<const M9ImportedMessage*>&,uint32_t){return false;}
+ bool upgrade(uint32_t,uint32_t){return false;}
+ uint32_t oldest(unsigned,uint32_t,uint32_t)const{return 0;}
+ bool operation(M9Event,uint32_t,uint32_t){return false;}
+} g_m9History;
+static const char *getTextFromPool(uint16_t offset){return g_messagePool+offset;}
+static void m9RebuildLive(std::deque<StoredMessage>&){}
 static bool g_messageStoreHasUnsavedChanges=false; static uint32_t g_lastAutoSaveMs=0;
 static bool powerSafe=true; bool powerHAL_isPowerLevelSafe(){return powerSafe;}
 struct NodeDB { uint32_t getNodeNum(){return 10;} }; static NodeDB db; static NodeDB *nodeDB=&db;
@@ -86,6 +103,7 @@ class MessageStore {
  void addLiveMessage(const StoredMessage&);
  bool containsM9Message(const M9ImportedMessage&) const;
  bool importM9Messages(const std::vector<M9ImportedMessage>&);
+ bool deleteM9Chat(uint32_t){return false;}
  void upgradeBootRelativeTimestamps();
  void deleteOldestMessage();
  void deleteOldestMessageInChannel(uint8_t);
@@ -190,6 +208,17 @@ int main(){
  assert(s.liveMessages[0].timestamp==0&&!s.liveMessages[0].isBootRelative&&s.revisions==revision);
  assert(s.containsM9Message(unknown[0])&&s.importM9Messages(unknown));
  assert(s.liveMessages.size()==1&&disk==unknownDisk&&s.revisions==revision);
+ reset(s);const auto utf8=std::string(218,'a')+"\xc3\xa9";
+ assert(utf8.size()==220);
+ const std::vector<M9ImportedMessage> full={{42,20,10,0,1,utf8}};
+ assert(s.importM9Messages(full)&&text(s.liveMessages[0])==utf8&&s.containsM9Message(full[0]));
+ const auto fullRecord=disk;s.liveMessages.clear();resetMessagePool();
+ File fullFile{{fullRecord.begin()+1,fullRecord.end()}};StoredMessage loaded;
+ assert(readMessageRecord(fullFile,loaded)&&text(loaded)==utf8);
+ reset(s);M9LegacyMessageRecord old{};old.timestamp=123;old.sender=20;old.dest=10;
+ const auto oldText=std::string(218,'b');std::memcpy(old.text,oldText.data(),oldText.size());old.textLength=oldText.size();
+ File oldFile{{reinterpret_cast<const uint8_t*>(&old),reinterpret_cast<const uint8_t*>(&old)+sizeof(old)}};
+ StoredMessage migrated;assert(readM9LegacyMessageRecord(oldFile,migrated)&&text(migrated)==oldText&&migrated.timestamp==123);
  reset(s);existing(s,"boot time",50);s.liveMessages[0].isBootRelative=true;
  s.upgradeBootRelativeTimestamps();
  assert(s.liveMessages[0].timestamp==rtcNow-uptime+50&&!s.liveMessages[0].isBootRelative);
@@ -264,6 +293,8 @@ with tempfile.TemporaryDirectory(prefix="m9-legacy-store-") as temporary:
         + "\n"
         + record
         + "\n"
+        + old_record
+        + "\n"
         + extract("static inline void resetMessagePool(")
         + "\n"
         + extract("static inline uint16_t storeTextInPool(")
@@ -283,6 +314,8 @@ with tempfile.TemporaryDirectory(prefix="m9-legacy-store-") as temporary:
         + extract("bool MessageStore::containsM9Message(")
         + "\n"
         + extract("static inline bool readMessageRecord(")
+        + "\n"
+        + extract("static inline bool readM9LegacyMessageRecord(")
         + "\n"
         + extract("bool MessageStore::importM9Messages(")
         + "\n"
