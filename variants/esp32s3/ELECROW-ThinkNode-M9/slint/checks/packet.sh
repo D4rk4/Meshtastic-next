@@ -13,13 +13,13 @@ for unit in pb_common pb_decode pb_encode; do
 	"${CC:-cc}" -std=c11 -O1 -g -fsanitize=address,undefined -I "$nanopb" \
 		-c "$nanopb/$unit.c" -o "$tmp/$unit.o"
 done
-case "$(uname -s)" in
-Darwin) strip=-Wl,-dead_strip ;;
-*) strip=-Wl,--gc-sections ;;
-esac
+# ASan can retain FromRadio descriptors even when the test only decodes telemetry.
+gen="$root/src/mesh/generated/meshtastic"
+set --
+for unit in mesh telemetry channel config module_config device_ui xmodem; do
+	set -- "$@" "$gen/$unit.pb.cpp"
+done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-	-ffunction-sections -fdata-sections "$strip" -I "$nanopb" -I "$root/src/mesh/generated" \
-	-x c++ "$here/active-tools-packet.cpp.in" -x none \
-	"$root/src/mesh/generated/meshtastic/mesh.pb.cpp" "$root/src/mesh/generated/meshtastic/telemetry.pb.cpp" \
-	"$tmp/pb_common.o" "$tmp/pb_decode.o" "$tmp/pb_encode.o" -o "$tmp/test"
+	-I "$nanopb" -I "$root/src/mesh/generated" -x c++ "$here/active-tools-packet.cpp.in" -x none \
+	"$@" "$tmp/pb_common.o" "$tmp/pb_decode.o" "$tmp/pb_encode.o" -o "$tmp/test"
 "$tmp/test"
