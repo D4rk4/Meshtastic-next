@@ -288,11 +288,11 @@ static bool startStation()
     }
 #if defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT)
     const auto &profile = config.wifi_enterprise;
-    if (!wifiEnterprise::valid(profile) || getRTCQuality() == RTCQualityNone) {
-        LOG_WARN("Enterprise WiFi requires a valid profile and clock");
+    if (!wifiEnterprise::valid(profile) || (!profile.ignore_server_certificate && getRTCQuality() == RTCQualityNone)) {
+        LOG_WARN("Enterprise WiFi requires a valid profile and clock unless certificate validation is disabled");
         return false;
     }
-    if (profile.use_custom_ca) {
+    if (profile.use_custom_ca && !profile.ignore_server_certificate) {
         enterpriseCa = wifiEnterprise::loadCa();
         if (!enterpriseCa) {
             LOG_WARN("Enterprise WiFi CA missing or invalid");

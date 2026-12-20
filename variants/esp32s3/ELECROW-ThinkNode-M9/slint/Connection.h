@@ -17,6 +17,7 @@ struct WifiProfile {
     bool hasPassword = false;
     Method method = Method::Open;
     Ca ca = Ca::Builtin;
+    bool ignoreServerCertificate = false;
     bool operator==(const WifiProfile &) const = default;
 };
 struct WifiAccessPoint {
@@ -89,7 +90,8 @@ inline Error validate(const WifiProfile &draft, const WifiProfile &before, std::
             return Error::Username;
         if (!radio_settings::text(draft.identity, identityBytes, true))
             return Error::Identity;
-        if (!domain(draft.domain))
+        if ((!draft.ignoreServerCertificate && !domain(draft.domain)) ||
+            (draft.ignoreServerCertificate && !draft.domain.empty() && !domain(draft.domain)))
             return Error::Domain;
         if (!radio_settings::text(password, passwordBytes, true))
             return Error::Password;

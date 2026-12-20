@@ -69,6 +69,7 @@ enum class Field : uint8_t {
     WifiUser,
     WifiIdentity,
     WifiDomain,
+    WifiIgnoreServerCertificate,
     WifiPassword,
     WifiCa,
     Apply
@@ -151,15 +152,21 @@ inline constexpr Row wifiPeap[] = {{Field::WifiScan, "Scan networks", Wifi},
                                    {Field::WifiUser, "Username", Owner},
                                    {Field::WifiIdentity, "Outer identity", Owner},
                                    {Field::WifiDomain, "Server DNS name", Node},
+                                   {Field::WifiIgnoreServerCertificate, "Ignore server certificate", Info},
                                    {Field::WifiPassword, "Password", Lock},
                                    {Field::WifiCa, "CA certificate", icons::Key},
                                    save};
-inline constexpr Row wifiTtls[] = {
-    {Field::WifiScan, "Scan networks", Wifi},      {Field::WifiMethod, "Network type", Detector},
-    {Field::WifiSsid, "Network name", Node},       {Field::WifiInner, "TTLS inner method", Detector},
-    {Field::WifiUser, "Username", Owner},          {Field::WifiIdentity, "Outer identity", Owner},
-    {Field::WifiDomain, "Server DNS name", Node},  {Field::WifiPassword, "Password", Lock},
-    {Field::WifiCa, "CA certificate", icons::Key}, save};
+inline constexpr Row wifiTtls[] = {{Field::WifiScan, "Scan networks", Wifi},
+                                   {Field::WifiMethod, "Network type", Detector},
+                                   {Field::WifiSsid, "Network name", Node},
+                                   {Field::WifiInner, "TTLS inner method", Detector},
+                                   {Field::WifiUser, "Username", Owner},
+                                   {Field::WifiIdentity, "Outer identity", Owner},
+                                   {Field::WifiDomain, "Server DNS name", Node},
+                                   {Field::WifiIgnoreServerCertificate, "Ignore server certificate", Info},
+                                   {Field::WifiPassword, "Password", Lock},
+                                   {Field::WifiCa, "CA certificate", icons::Key},
+                                   save};
 
 inline bool decimal(std::string_view text, uint32_t &out)
 {
@@ -401,6 +408,8 @@ class ProfilePanel
             return wifi.identity.empty() ? tr("Use username") : wifi.identity;
         case F::WifiDomain:
             return wifi.domain.empty() ? "--" : wifi.domain;
+        case F::WifiIgnoreServerCertificate:
+            return toggle(wifi.ignoreServerCertificate);
         case F::WifiPassword:
             return !password.empty() ? tr("New") : wifi_profile::needsPassword(wifi, initialWifi) ? tr("Required") : tr("Hidden");
         case F::WifiCa: {
@@ -706,8 +715,9 @@ class ProfilePanel
                 warnings[warningCount++] = "Apply changes?";
         }
         if (isWifi())
-            warnings[warningCount++] =
-                wifi.method == WifiProfile::Method::Open ? "Open Wi-Fi does not encrypt traffic. Apply?" : "Save Wi-Fi settings?";
+            warnings[warningCount++] = wifi.method == WifiProfile::Method::Open ? "Open Wi-Fi does not encrypt traffic. Apply?"
+                                       : wifi.ignoreServerCertificate           ? "Server certificate will not be checked. Apply?"
+                                                                                : "Save Wi-Fi settings?";
         mode = Mode::Verify;
     }
     void submit()
@@ -727,6 +737,7 @@ class ProfilePanel
             wifiRequest.identity.clear();
             wifiRequest.domain.clear();
             wifiRequest.ca = WifiProfile::Ca::Builtin;
+            wifiRequest.ignoreServerCertificate = false;
         }
         if (wifiRequest.method == WifiProfile::Method::Open)
             wifiRequest.hasPassword = false;
@@ -815,6 +826,9 @@ class ProfilePanel
         case F::WifiCa:
             profile_ui::eraseSecret(password);
             wifi.ca = WifiProfile::Ca((unsigned(wifi.ca) + 1) % 3);
+            break;
+        case F::WifiIgnoreServerCertificate:
+            wifi.ignoreServerCertificate = !wifi.ignoreServerCertificate;
             break;
         case F::Enabled:
             mqtt.enabled = !mqtt.enabled;

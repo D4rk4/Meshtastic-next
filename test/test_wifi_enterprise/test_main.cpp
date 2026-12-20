@@ -1,7 +1,9 @@
 // wifiEnterprise::prepare() and apply() in mesh/wifi/WiFiEnterprise.h keep 802.1X
 // credentials separate from the network PSK. A masked read/write must not leak
-// the password or reuse it against a different server. The largest local admin
-// request must still fit a single Data.payload, without affecting older configs.
+// the password or reuse it against a different server. Explicitly ignoring the
+// server certificate may omit its DNS name, but must not be the default. The
+// largest local admin request must still fit a single Data.payload, without
+// affecting older configs.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "mesh/wifi/WiFiEnterprise.h"
@@ -95,6 +97,26 @@ void test_require_valid_method_server_and_account()
     TEST_ASSERT_FALSE(valid(p));
 }
 
+void test_ignoring_server_certificate_is_explicit()
+{
+    Profile p = example();
+    p.domain[0] = 0;
+    TEST_ASSERT_FALSE(valid(p));
+    p.ignore_server_certificate = true;
+    TEST_ASSERT_TRUE(valid(p));
+    strcpy(p.domain, "bad name");
+    TEST_ASSERT_FALSE(valid(p));
+
+    p = example();
+    p.domain[0] = 0;
+    p.ignore_server_certificate = true;
+    meshtastic_LocalConfig cfg{};
+    strcpy(cfg.network.wifi_ssid, "campus");
+    TEST_ASSERT_TRUE(prepare(cfg, p));
+    apply(cfg, p);
+    TEST_ASSERT_TRUE(publicProfile(cfg).ignore_server_certificate);
+}
+
 void test_maximum_local_admin_request_round_trips()
 {
     meshtastic_AdminMessage request{};
@@ -103,6 +125,7 @@ void test_maximum_local_admin_request_round_trips()
     auto &p = request.set_config.payload_variant.wifi_enterprise;
     p.method = meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_PAP;
     p.use_custom_ca = true;
+    p.ignore_server_certificate = true;
     memset(p.username, 'u', sizeof(p.username) - 1);
     memset(p.identity, 'i', sizeof(p.identity) - 1);
     memset(p.password, 'p', sizeof(p.password) - 1);
@@ -119,6 +142,7 @@ void test_maximum_local_admin_request_round_trips()
     TEST_ASSERT_EQUAL_STRING(p.password, decoded.password);
     TEST_ASSERT_EQUAL_STRING(p.domain, decoded.domain);
     TEST_ASSERT_TRUE(decoded.use_custom_ca);
+    TEST_ASSERT_TRUE(decoded.ignore_server_certificate);
 }
 
 void setup()
@@ -128,6 +152,7 @@ void setup()
     RUN_TEST(test_enterprise_is_explicit_and_never_uses_the_personal_password);
     RUN_TEST(test_redaction_and_password_binding);
     RUN_TEST(test_require_valid_method_server_and_account);
+    RUN_TEST(test_ignoring_server_certificate_is_explicit);
     RUN_TEST(test_maximum_local_admin_request_round_trips);
     exit(UNITY_END());
 }

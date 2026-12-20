@@ -57,6 +57,21 @@ static bool checked(esp_err_t err)
         LOG_WARN("Enterprise WiFi setup failed: %d", static_cast<int>(err));
     return err == ESP_OK;
 }
+
+static bool configureServerCertificate(const meshtastic_Config_WifiEnterpriseConfig &profile, const char *caPem)
+{
+    if (profile.ignore_server_certificate) {
+        LOG_WARN("Enterprise WiFi server certificate validation is disabled");
+        // ESP-IDF uses VERIFY_NONE when no trust anchor is configured.
+        esp_eap_client_clear_ca_cert();
+        return checked(esp_eap_client_set_domain_name(nullptr));
+    }
+
+    return checked(profile.use_custom_ca
+                       ? esp_eap_client_set_ca_cert(reinterpret_cast<const unsigned char *>(caPem), strlen(caPem) + 1)
+                       : esp_eap_client_use_default_cert_bundle(true)) &&
+           checked(esp_eap_client_set_domain_name(profile.domain));
+}
 #endif
 
 bool connect(const char *ssid, const meshtastic_Config_WifiEnterpriseConfig &profile, const char *caPem)
@@ -74,10 +89,11 @@ bool connect(const char *ssid, const meshtastic_Config_WifiEnterpriseConfig &pro
     esp_eap_method_t outer;
     esp_eap_ttls_phase2_types phase = ESP_EAP_TTLS_PHASE2_MSCHAPV2;
     if (!validString(ssid, sizeof(station.sta.ssid) + 1) || !validString(profile.username, sizeof(profile.username)) ||
-        !validString(profile.password, sizeof(profile.password)) || !validString(profile.domain, sizeof(profile.domain)) ||
+        !validString(profile.password, sizeof(profile.password)) ||
+        (!profile.ignore_server_certificate && !validString(profile.domain, sizeof(profile.domain))) ||
         strnlen(profile.identity, sizeof(profile.identity)) == sizeof(profile.identity) ||
-        profile.use_custom_ca != (caPem != nullptr) || (caPem && (!caPem[0] || strlen(caPem) >= INT_MAX)) ||
-        !selectMethod(profile.method, outer, phase))
+        (profile.use_custom_ca && !profile.ignore_server_certificate) != (caPem != nullptr) ||
+        (caPem && (!caPem[0] || strlen(caPem) >= INT_MAX)) || !selectMethod(profile.method, outer, phase))
         return false;
 
     memcpy(station.sta.ssid, ssid, strlen(ssid));
@@ -95,11 +111,9 @@ bool connect(const char *ssid, const meshtastic_Config_WifiEnterpriseConfig &pro
             esp_eap_client_set_username(reinterpret_cast<const unsigned char *>(profile.username), strlen(profile.username))) &&
         checked(
             esp_eap_client_set_password(reinterpret_cast<const unsigned char *>(profile.password), strlen(profile.password))) &&
-        checked(esp_eap_client_set_domain_name(profile.domain)) &&
-        checked(profile.use_custom_ca
-                    ? esp_eap_client_set_ca_cert(reinterpret_cast<const unsigned char *>(caPem), strlen(caPem) + 1)
-                    : esp_eap_client_use_default_cert_bundle(true)) &&
-        checked(esp_eap_client_set_disable_time_check(false)) && checked(esp_eap_client_set_eap_methods(outer)) &&
+        configureServerCertificate(profile, caPem) &&
+        checked(esp_eap_client_set_disable_time_check(profile.ignore_server_certificate)) &&
+        checked(esp_eap_client_set_eap_methods(outer)) &&
         (outer != ESP_EAP_TYPE_TTLS || checked(esp_eap_client_set_ttls_phase2_method(phase))) &&
         checked(esp_wifi_sta_enterprise_enable()) && checked(esp_wifi_connect());
     if (!configured) {

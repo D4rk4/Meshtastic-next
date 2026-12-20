@@ -238,6 +238,12 @@ static void enterpriseValidation()
     changed.identity = "anonymous";
     assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
     changed = p;
+    changed.ignoreServerCertificate = true;
+    changed.domain.clear();
+    assert(wifi_profile::validate(changed, before, "mock-string") == E::None);
+    changed.domain = "bad name";
+    assert(wifi_profile::validate(changed, before, "mock-string") == E::Domain);
+    changed = p;
     changed.ca = Profile::Ca::Import;
     assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
     auto stored = before;
@@ -290,7 +296,7 @@ static void enterpriseUi()
     press(Down); press(Enter); press(Enter); // Open -> Personal -> PEAP.
     press(Down); press(Down); press(Enter); type("user"); press(Enter);
     press(Down); press(Down); press(Enter); type("radius.example"); press(Enter);
-    press(Down); press(Down); press(Enter); press(Enter); // Import CA.
+    press(Down); press(Down); press(Down); press(Enter); press(Enter); // Import CA.
     press(Up); press(Enter); type("mock-string"); press(Enter);
     press(Down); press(Down); press(Enter);
     assert(!m.enterpriseWrites);
@@ -431,7 +437,7 @@ static void wifiSaveGates()
             seedWifi(m, variant);
             const auto before = m.testEnterprise;
             ProfilePanel panel(m, ProfilePage::Wifi);
-            const unsigned passwordRow = variant == 0 ? 3 : variant == 1 ? 6 : 7;
+            const unsigned passwordRow = variant == 0 ? 3 : variant == 1 ? 7 : 8;
             for (unsigned i = 0; i < passwordRow; ++i)
                 assert(panel.key({Down}));
             assert(panel.key({Enter}));

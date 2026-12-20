@@ -330,7 +330,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             bool supported = profile.method == meshtastic_Config_WifiEnterpriseConfig_Method_DISABLED;
 #if HAS_WIFI && defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT)
             if (mp.from == 0)
-                supported = supported || !profile.use_custom_ca || wifiEnterprise::loadCa() != nullptr;
+                supported = supported || profile.ignore_server_certificate || !profile.use_custom_ca ||
+                            wifiEnterprise::loadCa() != nullptr;
 #endif
             if (mp.from != 0 || !supported || !wifiEnterprise::prepare(config, profile)) {
                 myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);

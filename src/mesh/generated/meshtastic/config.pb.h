@@ -175,6 +175,15 @@ typedef enum _meshtastic_Config_NetworkConfig_ProtocolFlags {
     meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST = 1
 } meshtastic_Config_NetworkConfig_ProtocolFlags;
 
+typedef enum _meshtastic_Config_WifiEnterpriseConfig_Method {
+    meshtastic_Config_WifiEnterpriseConfig_Method_DISABLED = 0,
+    meshtastic_Config_WifiEnterpriseConfig_Method_PEAP_MSCHAPV2 = 1,
+    meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAPV2 = 2,
+    meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_PAP = 3,
+    meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_CHAP = 4,
+    meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAP = 5
+} meshtastic_Config_WifiEnterpriseConfig_Method;
+
 /* Unused. Kept so the deprecated gps_format field still has a type; when
  firmware stopped reading that field is recorded on the field itself. */
 typedef enum _meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat {
@@ -587,6 +596,25 @@ typedef struct _meshtastic_Config_NetworkConfig {
     bool ipv6_enabled;
 } meshtastic_Config_NetworkConfig;
 
+/* Optional 802.1X credentials for NetworkConfig.wifi_ssid. Kept separate so
+ old clients can update IP settings without replacing the EAP profile. */
+typedef struct _meshtastic_Config_WifiEnterpriseConfig {
+    /* DISABLED clears the profile. Enterprise authentication never uses wifi_psk. */
+    meshtastic_Config_WifiEnterpriseConfig_Method method;
+    /* Inner authentication username, including the realm when required. */
+    char username[49];
+    /* Outer EAP identity. If empty the username is sent outside the tunnel. */
+    char identity[33];
+    /* Write-only. Empty retains the password for the same account and server. */
+    char password[65];
+    /* Expected DNS name in the authentication server certificate. */
+    char domain[64];
+    /* Use the locally provisioned CA instead of the firmware trust store. */
+    bool use_custom_ca;
+    /* Skip authentication server certificate and DNS-name validation. */
+    bool ignore_server_certificate;
+} meshtastic_Config_WifiEnterpriseConfig;
+
 /* Display Config */
 typedef struct _meshtastic_Config_DisplayConfig {
     /* Number of seconds the screen stays on after pressing the user button or receiving a message
@@ -782,6 +810,7 @@ typedef struct _meshtastic_Config {
         meshtastic_Config_SecurityConfig security;
         meshtastic_Config_SessionkeyConfig sessionkey;
         meshtastic_DeviceUIConfig device_ui;
+        meshtastic_Config_WifiEnterpriseConfig wifi_enterprise;
     } payload_variant;
 } meshtastic_Config;
 
@@ -818,6 +847,10 @@ extern "C" {
 #define _meshtastic_Config_NetworkConfig_ProtocolFlags_MIN meshtastic_Config_NetworkConfig_ProtocolFlags_NO_BROADCAST
 #define _meshtastic_Config_NetworkConfig_ProtocolFlags_MAX meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST
 #define _meshtastic_Config_NetworkConfig_ProtocolFlags_ARRAYSIZE ((meshtastic_Config_NetworkConfig_ProtocolFlags)(meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST+1))
+
+#define _meshtastic_Config_WifiEnterpriseConfig_Method_MIN meshtastic_Config_WifiEnterpriseConfig_Method_DISABLED
+#define _meshtastic_Config_WifiEnterpriseConfig_Method_MAX meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAP
+#define _meshtastic_Config_WifiEnterpriseConfig_Method_ARRAYSIZE ((meshtastic_Config_WifiEnterpriseConfig_Method)(meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAP+1))
 
 #define _meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_MIN meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_UNUSED
 #define _meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_MAX meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_UNUSED
@@ -870,6 +903,8 @@ extern "C" {
 #define meshtastic_Config_NetworkConfig_address_mode_ENUMTYPE meshtastic_Config_NetworkConfig_AddressMode
 
 
+#define meshtastic_Config_WifiEnterpriseConfig_method_ENUMTYPE meshtastic_Config_WifiEnterpriseConfig_Method
+
 #define meshtastic_Config_DisplayConfig_gps_format_ENUMTYPE meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat
 #define meshtastic_Config_DisplayConfig_units_ENUMTYPE meshtastic_Config_DisplayConfig_DisplayUnits
 #define meshtastic_Config_DisplayConfig_oled_ENUMTYPE meshtastic_Config_DisplayConfig_OledType
@@ -893,6 +928,7 @@ extern "C" {
 #define meshtastic_Config_PowerConfig_init_default {0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0}
 #define meshtastic_Config_NetworkConfig_init_default {0, "", "", "", 0, _meshtastic_Config_NetworkConfig_AddressMode_MIN, false, meshtastic_Config_NetworkConfig_IpV4Config_init_default, "", 0, 0}
 #define meshtastic_Config_NetworkConfig_IpV4Config_init_default {0, 0, 0, 0}
+#define meshtastic_Config_WifiEnterpriseConfig_init_default {_meshtastic_Config_WifiEnterpriseConfig_Method_MIN, "", "", "", "", 0, 0}
 #define meshtastic_Config_DisplayConfig_init_default {0, _meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_MIN, 0, 0, 0, _meshtastic_Config_DisplayConfig_DisplayUnits_MIN, _meshtastic_Config_DisplayConfig_OledType_MIN, _meshtastic_Config_DisplayConfig_DisplayMode_MIN, 0, 0, _meshtastic_Config_DisplayConfig_CompassOrientation_MIN, 0, 0, 0, 0, 0}
 #define meshtastic_Config_LoRaConfig_init_default {0, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, 0, 0, 0, 0, _meshtastic_Config_LoRaConfig_RegionCode_MIN, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0}, 0, 0, _meshtastic_Config_LoRaConfig_FEM_LNA_Mode_MIN, 0, 0}
 #define meshtastic_Config_BluetoothConfig_init_default {0, _meshtastic_Config_BluetoothConfig_PairingMode_MIN, 0}
@@ -904,6 +940,7 @@ extern "C" {
 #define meshtastic_Config_PowerConfig_init_zero  {0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0}
 #define meshtastic_Config_NetworkConfig_init_zero {0, "", "", "", 0, _meshtastic_Config_NetworkConfig_AddressMode_MIN, false, meshtastic_Config_NetworkConfig_IpV4Config_init_zero, "", 0, 0}
 #define meshtastic_Config_NetworkConfig_IpV4Config_init_zero {0, 0, 0, 0}
+#define meshtastic_Config_WifiEnterpriseConfig_init_zero {_meshtastic_Config_WifiEnterpriseConfig_Method_MIN, "", "", "", "", 0, 0}
 #define meshtastic_Config_DisplayConfig_init_zero {0, _meshtastic_Config_DisplayConfig_DeprecatedGpsCoordinateFormat_MIN, 0, 0, 0, _meshtastic_Config_DisplayConfig_DisplayUnits_MIN, _meshtastic_Config_DisplayConfig_OledType_MIN, _meshtastic_Config_DisplayConfig_DisplayMode_MIN, 0, 0, _meshtastic_Config_DisplayConfig_CompassOrientation_MIN, 0, 0, 0, 0, 0}
 #define meshtastic_Config_LoRaConfig_init_zero   {0, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, 0, 0, 0, 0, _meshtastic_Config_LoRaConfig_RegionCode_MIN, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0}, 0, 0, _meshtastic_Config_LoRaConfig_FEM_LNA_Mode_MIN, 0, 0}
 #define meshtastic_Config_BluetoothConfig_init_zero {0, _meshtastic_Config_BluetoothConfig_PairingMode_MIN, 0}
@@ -960,6 +997,13 @@ extern "C" {
 #define meshtastic_Config_NetworkConfig_rsyslog_server_tag 9
 #define meshtastic_Config_NetworkConfig_enabled_protocols_tag 10
 #define meshtastic_Config_NetworkConfig_ipv6_enabled_tag 11
+#define meshtastic_Config_WifiEnterpriseConfig_method_tag 1
+#define meshtastic_Config_WifiEnterpriseConfig_username_tag 2
+#define meshtastic_Config_WifiEnterpriseConfig_identity_tag 3
+#define meshtastic_Config_WifiEnterpriseConfig_password_tag 4
+#define meshtastic_Config_WifiEnterpriseConfig_domain_tag 5
+#define meshtastic_Config_WifiEnterpriseConfig_use_custom_ca_tag 6
+#define meshtastic_Config_WifiEnterpriseConfig_ignore_server_certificate_tag 7
 #define meshtastic_Config_DisplayConfig_screen_on_secs_tag 1
 #define meshtastic_Config_DisplayConfig_gps_format_tag 2
 #define meshtastic_Config_DisplayConfig_auto_screen_carousel_secs_tag 3
@@ -1018,6 +1062,7 @@ extern "C" {
 #define meshtastic_Config_security_tag           8
 #define meshtastic_Config_sessionkey_tag         9
 #define meshtastic_Config_device_ui_tag          10
+#define meshtastic_Config_wifi_enterprise_tag    11
 
 /* Struct field encoding specification for nanopb */
 #define meshtastic_Config_FIELDLIST(X, a) \
@@ -1030,7 +1075,8 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,lora,payload_variant.lora), 
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,bluetooth,payload_variant.bluetooth),   7) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,security,payload_variant.security),   8) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,sessionkey,payload_variant.sessionkey),   9) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,device_ui,payload_variant.device_ui),  10)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,device_ui,payload_variant.device_ui),  10) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,wifi_enterprise,payload_variant.wifi_enterprise),  11)
 #define meshtastic_Config_CALLBACK NULL
 #define meshtastic_Config_DEFAULT NULL
 #define meshtastic_Config_payload_variant_device_MSGTYPE meshtastic_Config_DeviceConfig
@@ -1043,6 +1089,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,device_ui,payload_variant.de
 #define meshtastic_Config_payload_variant_security_MSGTYPE meshtastic_Config_SecurityConfig
 #define meshtastic_Config_payload_variant_sessionkey_MSGTYPE meshtastic_Config_SessionkeyConfig
 #define meshtastic_Config_payload_variant_device_ui_MSGTYPE meshtastic_DeviceUIConfig
+#define meshtastic_Config_payload_variant_wifi_enterprise_MSGTYPE meshtastic_Config_WifiEnterpriseConfig
 
 #define meshtastic_Config_DeviceConfig_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UENUM,    role,              1) \
@@ -1113,6 +1160,17 @@ X(a, STATIC,   SINGULAR, FIXED32,  subnet,            3) \
 X(a, STATIC,   SINGULAR, FIXED32,  dns,               4)
 #define meshtastic_Config_NetworkConfig_IpV4Config_CALLBACK NULL
 #define meshtastic_Config_NetworkConfig_IpV4Config_DEFAULT NULL
+
+#define meshtastic_Config_WifiEnterpriseConfig_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UENUM,    method,            1) \
+X(a, STATIC,   SINGULAR, STRING,   username,          2) \
+X(a, STATIC,   SINGULAR, STRING,   identity,          3) \
+X(a, STATIC,   SINGULAR, STRING,   password,          4) \
+X(a, STATIC,   SINGULAR, STRING,   domain,            5) \
+X(a, STATIC,   SINGULAR, BOOL,     use_custom_ca,     6) \
+X(a, STATIC,   SINGULAR, BOOL,     ignore_server_certificate,   7)
+#define meshtastic_Config_WifiEnterpriseConfig_CALLBACK NULL
+#define meshtastic_Config_WifiEnterpriseConfig_DEFAULT NULL
 
 #define meshtastic_Config_DisplayConfig_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   screen_on_secs,    1) \
@@ -1189,6 +1247,7 @@ extern const pb_msgdesc_t meshtastic_Config_PositionConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_PowerConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_NetworkConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_NetworkConfig_IpV4Config_msg;
+extern const pb_msgdesc_t meshtastic_Config_WifiEnterpriseConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_DisplayConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_LoRaConfig_msg;
 extern const pb_msgdesc_t meshtastic_Config_BluetoothConfig_msg;
@@ -1202,6 +1261,7 @@ extern const pb_msgdesc_t meshtastic_Config_SessionkeyConfig_msg;
 #define meshtastic_Config_PowerConfig_fields &meshtastic_Config_PowerConfig_msg
 #define meshtastic_Config_NetworkConfig_fields &meshtastic_Config_NetworkConfig_msg
 #define meshtastic_Config_NetworkConfig_IpV4Config_fields &meshtastic_Config_NetworkConfig_IpV4Config_msg
+#define meshtastic_Config_WifiEnterpriseConfig_fields &meshtastic_Config_WifiEnterpriseConfig_msg
 #define meshtastic_Config_DisplayConfig_fields &meshtastic_Config_DisplayConfig_msg
 #define meshtastic_Config_LoRaConfig_fields &meshtastic_Config_LoRaConfig_msg
 #define meshtastic_Config_BluetoothConfig_fields &meshtastic_Config_BluetoothConfig_msg
@@ -1220,7 +1280,8 @@ extern const pb_msgdesc_t meshtastic_Config_SessionkeyConfig_msg;
 #define meshtastic_Config_PowerConfig_size       96
 #define meshtastic_Config_SecurityConfig_size    180
 #define meshtastic_Config_SessionkeyConfig_size  0
-#define meshtastic_Config_size                   210
+#define meshtastic_Config_WifiEnterpriseConfig_size 221
+#define meshtastic_Config_size                   224
 
 #ifdef __cplusplus
 } /* extern "C" */

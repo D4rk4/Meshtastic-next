@@ -25,7 +25,7 @@ inline bool valid(const Profile &p)
 {
     return p.method >= meshtastic_Config_WifiEnterpriseConfig_Method_PEAP_MSCHAPV2 &&
            p.method <= meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAP && p.username[0] && p.password[0] &&
-           validDomain(p.domain);
+           (p.ignore_server_certificate ? (!p.domain[0] || validDomain(p.domain)) : validDomain(p.domain));
 }
 
 inline bool canUpdateNetwork(const meshtastic_LocalConfig &cfg, const char *ssid, const char *psk)

@@ -55,6 +55,7 @@ WifiProfile wifiProfile() const override
     result.domain = p.domain;
     result.hasPassword = p.password[0] != 0;
     result.ca = p.use_custom_ca ? WifiProfile::Ca::Stored : WifiProfile::Ca::Builtin;
+    result.ignoreServerCertificate = p.ignore_server_certificate;
     return result;
 }
 
@@ -91,15 +92,16 @@ bool saveWifi(const WifiProfile &draft, const std::string &password) override
         static_assert(wifi_profile::domainBytes + 1 == sizeof(p.domain) && wifi_profile::passwordBytes + 1 == sizeof(p.password));
         p.method = static_cast<decltype(p.method)>(draft.method);
         p.use_custom_ca = draft.ca != WifiProfile::Ca::Builtin;
+        p.ignore_server_certificate = draft.ignoreServerCertificate;
         std::memcpy(p.username, draft.username.data(), draft.username.size());
         std::memcpy(p.identity, draft.identity.data(), draft.identity.size());
         std::memcpy(p.domain, draft.domain.data(), draft.domain.size());
         std::memcpy(p.password, password.data(), password.size());
         if (!wifiEnterprise::prepare(next, p))
             return false;
-        if (draft.ca == WifiProfile::Ca::Import && !wifiEnterprise::importCa(SD))
+        if (!draft.ignoreServerCertificate && draft.ca == WifiProfile::Ca::Import && !wifiEnterprise::importCa(SD))
             return false;
-        if (draft.ca == WifiProfile::Ca::Stored && !wifiEnterprise::loadCa())
+        if (!draft.ignoreServerCertificate && draft.ca == WifiProfile::Ca::Stored && !wifiEnterprise::loadCa())
             return false;
         wifiEnterprise::apply(next, p);
     }

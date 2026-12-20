@@ -24,6 +24,9 @@ PB_BIND(meshtastic_Config_NetworkConfig, meshtastic_Config_NetworkConfig, AUTO)
 PB_BIND(meshtastic_Config_NetworkConfig_IpV4Config, meshtastic_Config_NetworkConfig_IpV4Config, AUTO)
 
 
+PB_BIND(meshtastic_Config_WifiEnterpriseConfig, meshtastic_Config_WifiEnterpriseConfig, AUTO)
+
+
 PB_BIND(meshtastic_Config_DisplayConfig, meshtastic_Config_DisplayConfig, AUTO)
 
 
