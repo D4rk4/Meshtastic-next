@@ -6,15 +6,36 @@ Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.c
   <img src="images/m9/thinknode-m9.png" width="760" alt="Two ThinkNode M9 mockups showing the FlipCTL home screen and an offline vector map of Virpazar near Lake Skadar">
 </p>
 
-_ThinkNode M9 mockups with 320 × 240 emulator captures. The map uses real OpenStreetMap data. Node positions and radio readings are simulated._
+_ThinkNode M9 mockups with 320 × 240 LCD captures from the ESP32-S3 running in esp-emu. The regional map uses OpenStreetMap data. Positions, network names and radio readings are simulated._
 
-**[Download the M9 user guide (PDF)](manual/ThinkNode-M9-User-Guide.pdf)** · [Firmware 2026.12.17.05](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.17.05) · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
+**[Download M9 firmware 2026.12.20.13](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13)** · **[Open the illustrated user guide](manual/ThinkNode-M9-User-Guide.pdf)** · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
 
-The illustrated guide identifies the physical controls on **page 4**. Start with **pages 20-23** for waypoints, **page 40** for installation and recovery, or **page 42** for keyboard shortcuts. The linked reference index on **page 44** leads to individual settings, valid ranges, confirmation steps and recovery actions.
+## What's new in 2026.12.20.13
+
+- **Join an enterprise Wi-Fi network from the keyboard.** Scan for access points, choose PEAP or TTLS and check your connection on the M9.
+- **Move through long node lists faster.** FlipCTL updates the selection and signal readings separately. It also redraws Home, Nodes and Settings faster than the stock MUI components in our [emulator comparison](#rendering-performance).
+- **Find instructions by task.** The [user guide](manual/ThinkNode-M9-User-Guide.pdf) explains when to use a feature, which keys to press and what to check if it does not work. Find the controls on page 4, maps on pages 19-24, Wi-Fi on pages 34-39 and installation on page 46. The linked settings index starts on page 50.
+
+## Install or update
+
+Download the **ThinkNode M9 ZIP** from the [release](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). Check the ZIP against `SHA256SUMS`, extract it into its own directory and keep the manifest, images and scripts together. Back up your identity keys before flashing. Connect the M9 with a USB data cable and identify its serial port.
+
+| Your situation                                     | File and installer                                                  | Effect                                                                                                     |
+| -------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Updating a working M9 on the same partition layout | `device-update.sh` or `device-update.bat` with the app `.bin`       | Keeps the existing filesystem, including any installed world map.                                          |
+| First installation or recovery                     | `device-install.sh` or `device-install.bat` with the `.factory.bin` | **Erases flash**, including local settings, history and identity. Installs the bundled LittleFS world map. |
+
+For a routine update on macOS or Linux, install `esptool` and run the following in the extracted directory. Replace the port and filename with your own. The build identifier in the filename differs from the release date.
+
+```sh
+bash device-update.sh -p SERIAL_PORT -f firmware-thinknode_m9-slint-BUILD.bin
+```
+
+For factory installation, follow the backup and installation instructions in the [user guide](manual/ThinkNode-M9-User-Guide.pdf). The factory script also needs `jq`. An app-only update cannot add a missing world map. Build the optional regional map separately.
 
 ## First field setup
 
-1. Install the ThinkNode M9 firmware from [Releases](https://github.com/D4rk4/Meshtastic-next/releases). Read the installation section below before choosing an image.
+1. Install the ThinkNode M9 firmware from [Releases](https://github.com/D4rk4/Meshtastic-next/releases). Choose the [installer](#install-or-update) that matches your current setup.
 2. On the home screen press **R** to set the LoRa region. Restart after initial setup, review the modem preset and frequency slot, then enable transmission explicitly.
 3. Open **Nodes** and select a peer. Press **U** for a fresh position or sensor request, favorites, contact management and invite trust. Press **B** in the node list to review ignored nodes.
 4. Open **Settings** and press **Right** for device setup. Configure radio, Wi-Fi, MQTT, per-channel uplink and downlink, GPS, Smart Position, display, power and time on the M9.
@@ -23,9 +44,9 @@ The illustrated guide identifies the physical controls on **page 4**. Start with
 
 The [FlipCTL](https://github.com/flipperdevices/flipctl-slint) interface runs on Slint and writes directly to the M9 display. The firmware keeps the black-and-orange UI in a 1-bit buffer and allocates a separate 16-color buffer only while a map is open. It sends changed parts of the screen over SPI.
 
-|                                  Node details                                  |                                Channels                                 |                               MeshWork demo                                |
-| :----------------------------------------------------------------------------: | :---------------------------------------------------------------------: | :------------------------------------------------------------------------: |
-| ![Peer distance, hop count, RSSI, SNR and battery level](images/m9/detail.png) | ![Channel list showing default and custom keys](images/m9/channels.png) | ![MeshWork demo showing approvals, tasks and projects](images/m9/work.png) |
+|                                      Node details                                       |                                Channels                                 |                                    MeshWork demo                                    |
+| :-------------------------------------------------------------------------------------: | :---------------------------------------------------------------------: | :---------------------------------------------------------------------------------: |
+| ![Direct peer with RSSI history, SNR, distance and battery level](images/m9/detail.png) | ![Channel list showing default and custom keys](images/m9/channels.png) | ![MeshWork demo showing approvals, tasks and the gateway queue](images/m9/work.png) |
 
 From **Nodes**, press **Right** to filter the list. Press **Enter** to inspect a peer, then **Enter** again to open a direct chat. In a conversation, hold **Enter** to read a long message one page at a time.
 
@@ -39,15 +60,47 @@ On the sender, select a private channel, press **Right**, then choose **Share vi
 
 The invite requires PKI and uses a separate application packet. Public and inherited keys are excluded. The QR option remains available for phones.
 
+## Wi-Fi on a campus or at work
+
+Use Wi-Fi when the M9 needs an IP connection, for example to reach an MQTT broker. Local LoRa messaging and offline maps work without Wi-Fi.
+
+| Scan nearby networks                                             | Set up PEAP                                 | Choose a TTLS inner method                  |
+| ---------------------------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
+| ![Detected networks and security types](images/m9/wifi-scan.png) | ![M9 PEAP profile](images/m9/wifi-peap.png) | ![M9 TTLS profile](images/m9/wifi-ttls.png) |
+
+1. From **Settings**, press **Right** and open **Wi-Fi and MQTT → Wi-Fi settings → Scan networks**. The M9 distinguishes open, personal and 802.1X networks. A scan cannot tell which EAP method your organization uses.
+2. For **WPA2 Enterprise**, choose **PEAP** with MSCHAPv2 or **TTLS** with MSCHAPv2, PAP, CHAP or MSCHAP. Enter the username, password and optional outer identity supplied by your administrator.
+3. Check the device clock and enter the authentication server's DNS name. Use the built-in trust store or import the administrator's CA certificate from `/wifi-ca.pem` on microSD. Keep **Ignore server certificate** off. Enabling it removes the server identity check and can expose credentials.
+4. Choose **Apply**, review the changes and hold the center control to confirm. Check that Wi-Fi is enabled. After the restart, open **Connection status** and check the assigned address, gateway and DNS.
+
+The M9 stores one station profile. If your network is labeled “WPA/WPA2 Enterprise”, it must accept WPA2. See the [Wi-Fi guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md#wi-fi-and-enterprise-networks) for certificate handling and troubleshooting.
+
+## Rendering performance
+
+Median time per update in **esp-emu 1.6.0** on an emulated ESP32-S3 with 8 MiB PSRAM. Each row uses five warmups and 50 measured updates. A full redraw writes all 153,600 bytes to a 320 × 240 RGB565 memory display.
+
+| Operation                 | FlipCTL-Slint | Stock MUI | Less time with FlipCTL |
+| ------------------------- | ------------: | --------: | ---------------------: |
+| Home, full redraw         |       8.86 ms |  11.38 ms |                    22% |
+| Nodes, full redraw        |      12.37 ms |  13.05 ms |                     5% |
+| Settings, full redraw     |       8.47 ms |  10.44 ms |                    19% |
+| Move the selection        |       6.88 ms |   8.36 ms |                    18% |
+| Update one RSSI reading   |       2.09 ms |   4.48 ms |                    53% |
+| Scroll a list of 70 nodes |       7.07 ms |  17.65 ms |                    60% |
+
+The [M9 benchmark](variants/esp32s3/ELECROW-ThinkNode-M9/slint/checks/esp-bench.inc) includes controller updates, rendering, pixel packing and LCD expansion. The comparison uses the [stock device-ui components](https://github.com/meshtastic/device-ui/tree/fb3c069926505c1d59a9ab7b547edfda9f82e70e) with LVGL 9.6.0. Layouts and controller paths differ. Physical SPI transfers and panel latency are outside this measurement.
+
+The monochrome UI keeps its 9,600-byte framebuffer. It now composites a full line in 320 bytes before packing it into one bit per pixel. The map retains its 16-color palette.
+
 ## Offline maps
 
 **Press Map to open the built-in world map without a microSD card.** The M9 LittleFS image includes `/Garmin/gmapbmap.img` with land, seas, lakes, rivers, country borders and cities from [Natural Earth](https://www.naturalearthdata.com/).
 
 For street detail, [build a Montenegro IMG](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md) or use another compatible Garmin IMG. Copy the file to `/Garmin/gmapsupp.img` at the root of the microSD card. When the scale bar reads **20 km** or less, the M9 automatically draws regional detail wherever it overlaps the screen. The world map remains visible beyond the regional file’s bounds. Both maps are vector-only. Legacy PNG tiles and raster PMTiles archives are no longer supported.
 
-|                               Node positions                                |                              Virpazar and Lake Skadar                               |                              Virpazar town center                              |
-| :-------------------------------------------------------------------------: | :---------------------------------------------------------------------------------: | :----------------------------------------------------------------------------: |
-| ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Drinking water and lodging in Virpazar at zoom 16](images/m9/virpazar16.png) |
+|                               Node positions                                |                              Virpazar and Lake Skadar                               |                                   Virpazar town center                                   |
+| :-------------------------------------------------------------------------: | :---------------------------------------------------------------------------------: | :--------------------------------------------------------------------------------------: |
+| ![Node map showing nearby peers and the selected node](images/m9/atlas.png) | ![Lake Skadar, wetlands and numbered highways at zoom 12](images/m9/virpazar12.png) | ![Local streets and points of interest in Virpazar at zoom 16](images/m9/virpazar16.png) |
 
 - Press **M** on the home screen to plot nodes that have shared their coordinates. Press **N** to cycle through peers and **D** to open the selected peer’s details.
 - **Follow GPS** keeps your position centered. Pan with the arrow keys to pause tracking, then press **C** to resume. **+** and **−** change zoom without changing the tracking mode. Press **T** or **Map** to switch views.
@@ -56,9 +109,9 @@ Press **L** on either map to open the legend. It covers 20 types of points of in
 
 On the vector map, street names follow the roads and route numbers appear in boxes. While you move, the header can show a nearby road that matches your course. The match is approximate and never moves your GPS position.
 
-|                                    Map legend                                     |                            Podgorica                            |                         Morača riverfront                         |
-| :-------------------------------------------------------------------------------: | :-------------------------------------------------------------: | :---------------------------------------------------------------: |
-| ![Symbols for 20 point categories and ten types of terrain](images/m9/legend.png) | ![Podgorica road network and rivers](images/m9/podgorica12.png) | ![Streets and places along the Morača](images/m9/podgorica15.png) |
+| Map legend                                       | Built-in overview                                                         | Regional detail                                                      |
+| ------------------------------------------------ | ------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| ![Map symbols and terrain](images/m9/legend.png) | ![Adriatic coast on the LittleFS world map](images/m9/world-adriatic.png) | ![Streets and river crossings in Podgorica](images/m9/podgorica.png) |
 
 ### Mark and share a waypoint
 
@@ -114,7 +167,7 @@ pio run -e thinknode_m9-slint
 
 The build produces firmware in `.pio/build/thinknode_m9-slint/`. The M9 can configure its own region and radio. The [M9 firmware guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md) covers the keyboard controls, memory layout, alternate build targets and host simulator.
 
-**Hardware status.** The firmware builds for ESP32-S3 and the UI has been tested in the host simulator. Display behavior, radio traffic and microSD performance still need verification on a physical M9.
+**Verification.** Host tests and ESP32-S3 emulation cover 31 UI pages, pairing, locking, map fallback and a 300-fix GPS replay from Virpazar to Zeta. The screenshots come from esp-emu. The animated route examples use the host simulator. Physical display timing, radio range, enterprise network interoperability and real microSD performance still need verification on an M9.
 
 ## Credits and license
 

@@ -1,6 +1,6 @@
 # Montenegro and the built-in world map
 
-This page describes release **2026.12.17.05**. See the
+This page describes [release **2026.12.20.13**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for all device controls.
 
 The **Montenegro** profile covers the country in one classic Garmin IMG.
@@ -10,10 +10,10 @@ woodland and campsites. The **Podgorica** profile shows a denser street network,
 river crossings and city services.
 
 <p align="center">
-  <img src="../../../../images/m9/thinknode-m9-maps.png" width="760" alt="ThinkNode M9 mockups showing M-2 across Lake Skadar and the M-2 and M-4 junction in Podgorica">
+  <img src="../../../../images/m9/thinknode-m9-maps.png" width="760" alt="ThinkNode M9 mockups showing Virpazar and Lake Skadar, and Podgorica">
 </p>
 
-_Both displays show 320 × 240 emulator captures from the generated IMG files._
+_Both displays show 320 × 240 esp-emu captures using the full Montenegro IMG. Node positions are simulated._
 
 ## Load a map
 
@@ -28,6 +28,27 @@ Up / Down keys between Pan and Zoom. Press **T** or the map key to switch
 between the vector map and the node map.
 Press **L** to open or close the legend. Follow GPS keeps the local fix centered.
 Panning suspends tracking. Press **C** to resume it without changing the zoom.
+
+### Transfer a regional map over Wi-Fi
+
+With Wi-Fi connected and microSD mounted, open **Settings**, press **Right**,
+then choose **Storage > Receive map**. Hold Enter after reading the warning.
+The screen shows the M9 IP address and port 2121, username `map` and a temporary
+password. On a computer on the same network, upload a compatible IMG as
+`gmapsupp.img` using passive FTP. For example, replace `M9_ADDRESS` below and
+enter the displayed password when prompted:
+
+```sh
+curl --ftp-pasv --user map --upload-file gmapsupp.img ftp://M9_ADDRESS:2121/gmapsupp.img
+```
+
+The service accepts only that map file, up to 1 GiB. It stages the upload on
+microSD, checks the IMG structure, and replaces the previous regional map only
+after validation. Leave enough free card space for both maps during the transfer.
+It stops after one successful upload; Back stops it earlier. The passive data
+connection uses port 2122. **FTP sends the password and map without encryption**;
+use only a trusted network. A structural check does not guarantee that the map
+covers the desired area or renders every feature.
 
 ## Waypoints and guidance
 
@@ -45,7 +66,7 @@ packet; delivery depends on the mesh.
 
 Press **W** to list waypoints. Enter centers the selected point; Right opens its
 card. When a waypoint is selected on the map, **D** also opens the card. Choose
-**Show on map**, **Go To**, **Forward**, **Delete locally** or **Info**.
+**Show on map**, **Go To**, **Forward**, **Delete locally** or **Details**.
 When a received waypoint banner appears, the dedicated Map key shows it; the
 waypoint remains available from W while it has not expired.
 
@@ -124,6 +145,15 @@ Multi-map archives, NT/GMP, arbitrary TYP styles, routing and turn instructions
 are outside this profile. The optional regional file is `/Garmin/gmapsupp.img` on microSD.
 The built-in map at `/Garmin/gmapbmap.img` comes from the M9 LittleFS image.
 The factory installer writes this image. App-only updates preserve the existing filesystem.
+
+## Checks
+
+From the `slint` directory, `sh checks/map-dynamic.sh /absolute/path/to/gmapsupp.img`
+exercises dynamic overlays and map behavior on the host. The optional card-image
+run of `sh checks/esp-emu.sh /absolute/path/to/card-fat.img` exercises the
+ESP32-S3 test build with a read-only FAT image containing `/Garmin/gmapsupp.img`.
+See the [firmware guide](../slint/README.md#checks) for prerequisites, frame
+comparisons and the distinction between emulator and physical-device checks.
 
 ## Attribution
 

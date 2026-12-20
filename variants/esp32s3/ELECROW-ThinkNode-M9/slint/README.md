@@ -1,6 +1,6 @@
 # FlipCTL-Slint on the ThinkNode M9
 
-This page describes release **2026.12.17.05**. See the
+This page describes [release **2026.12.20.13**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for the complete controls and settings.
 
 `thinknode_m9-slint` and the compatibility names `thinknode_m9-tft` and
@@ -35,7 +35,34 @@ that allocation fails. Each animated selection updates just its mask. Closing
 the map releases its indexed buffer. Slint uses a single-threaded platform and
 aborts on fatal Rust errors, including heap exhaustion.
 
-## Local build
+## Install and build
+
+Download the release ZIP and extract it. It contains the firmware, matching
+manifest, LittleFS image, OTA image and installation scripts. An application
+update preserves the existing filesystem; it does not add the built-in world
+map to an older installation. A factory installation erases the device flash,
+including settings, history and identity, and installs the matching world map.
+Back up anything you need first.
+
+On macOS or Linux, install `esptool` and `jq`, connect the M9 by USB, and run
+one of the following from the extracted ZIP. Replace `PORT` with the device's
+serial port and `BUILD` with the actual version in the extracted filenames.
+Use the update command for an existing compatible installation, or the factory
+command for a clean install. Do not run both.
+
+```sh
+# Application update
+bash device-update.sh -p PORT -f firmware-thinknode_m9-slint-BUILD.bin
+
+# Factory installation: erases flash
+bash device-install.sh -p PORT -f firmware-thinknode_m9-slint-BUILD.factory.bin
+```
+
+Keep the matching manifest and images together in the extracted directory.
+The ZIP also contains Windows scripts. See the illustrated guide for the full
+installation and recovery procedure.
+
+### Local build
 
 Use the complete firmware checkout with submodules initialized, the usual firmware
 PlatformIO environment and Espressif Rust installed through espup. Load the environment
@@ -111,6 +138,51 @@ The replay uses synthetic positions every second. Live update rates depend
 on the GNSS and mesh reporting intervals.
 See [building a Montenegro, Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
 
+## Wi-Fi and enterprise networks
+
+Open **Settings**, press **Right**, then choose **Wi-Fi and MQTT > Wi-Fi
+settings**. Choose **Scan networks** or enter the network name manually. The
+scan lists up to 20 supported visible networks by signal strength and labels
+them Open, Personal or 802.1X. Select one with Up / Down and Enter or Right.
+A newly selected 802.1X network starts as PEAP; choose TTLS explicitly if the
+network requires it. Scanning does not determine the EAP method or its inner
+method. Hidden networks can be entered manually.
+
+|                                             Scan                                             |                            PEAP                            |                            TTLS                            |                        Connection status                         |
+| :------------------------------------------------------------------------------------------: | :--------------------------------------------------------: | :--------------------------------------------------------: | :--------------------------------------------------------------: |
+| ![Network scan with security types and signal strength](../../../../images/m9/wifi-scan.png) | ![PEAP Wi-Fi profile](../../../../images/m9/wifi-peap.png) | ![TTLS Wi-Fi profile](../../../../images/m9/wifi-ttls.png) | ![Wi-Fi connection status](../../../../images/m9/connection.png) |
+
+_These esp-emu captures use simulated network data._
+
+**Network type** cycles through Open, Personal, PEAP and TTLS. For enterprise
+Wi-Fi, the supported methods are PEAP with MSCHAPv2 and TTLS with MSCHAPv2,
+PAP, CHAP or MSCHAP. Select the TTLS inner method specified by the network
+administrator. Client-certificate EAP-TLS is not offered.
+
+Enter the network name, username and password. **Outer identity** is optional;
+when blank, the username is used. Enter the authentication server's DNS name
+and choose its trusted **CA certificate**: the **Built-in bundle**, a previously
+**Saved CA**, or **SD /wifi-ca.pem**. For an import, put a PEM certificate file
+of at most 8,192 bytes at the root of the mounted microSD card; it must not
+contain a private key. Applying imports it into device storage. To replace a CA
+currently used by an enterprise profile, first turn Wi-Fi off and apply a
+non-enterprise profile. Then import the replacement when setting up enterprise
+Wi-Fi again.
+
+Certificate verification also needs a valid device clock before association.
+Obtain time from GPS, a connected client or the mesh first; NTP over the target
+Wi-Fi cannot provide time before the initial connection. Keep **Ignore server
+certificate** off. Enabling it disables certificate, server-name and certificate
+validity-time checks and can expose credentials to an impersonating network.
+The device displays a warning before applying this choice.
+
+Choose **Apply** and hold Enter to confirm. A successful save restarts the M9.
+The password remains hidden. Enter it again when changing the SSID, method,
+username, outer identity, server name or CA. The separate **Wi-Fi** switch in
+**Wi-Fi and MQTT** enables the station; restart to apply a switch change.
+**Connection status** shows the network, signal, channel, address and MQTT/BLE
+state; **Wi-Fi / IPv4** configures DHCP or a static address.
+
 ## Waypoints
 
 On either map, pan to the desired position and hold **Enter** to mark the
@@ -129,7 +201,7 @@ a mark, save it locally and use **Forward** from its card.
 Press **W** on a map, select a waypoint and press Enter to center it, or Right
 to open its card. Press **D** while a waypoint is selected to open the same
 card. The card offers **Show on map**, **Go To**, **Forward**, **Delete locally**
-and **Info**. Deletion affects the local copy. When a received waypoint banner
+and **Details**. Deletion affects the local copy. When a received waypoint banner
 appears, press the dedicated Map key to show it, or open the list later with W.
 
 **Go To** follows the current GPS fix and shows the direct distance and initial
@@ -179,6 +251,7 @@ cargo test --locked --lib
 sh checks/simulate.sh
 sh checks/simulate.sh /absolute/path/to/gmapsupp.img
 sh checks/fleet-gif.sh /absolute/path/to/gmapsupp.img
+sh checks/map-dynamic.sh /absolute/path/to/gmapsupp.img
 sh checks/tools-gif.sh
 ```
 
@@ -235,8 +308,27 @@ The tests cover keyboard navigation, chat, UTF-8 edits, failed sends, locked
 display, MeshWork demo, map boundaries, palette packing, geographic projection
 and IMG reads. Position data and radio traffic are simulated.
 
+### ESP32-S3 emulator
+
+With the M9 build toolchain and `esp-emu` on PATH, run from this directory:
+
+```sh
+sh checks/esp-emu.sh
+sh checks/esp-emu.sh /absolute/path/to/card-fat.img
+```
+
+The optional argument is a read-only FAT card image containing
+`/Garmin/gmapsupp.img`, not the IMG file by itself. The script builds a separate
+instrumented test image; never install it on a radio. It replays chat, invitations,
+full-screen and list updates, and captures RGB565 frames under `target/esp-emu/`.
+With a card image it also checks waypoint and dynamic map scenarios. Optional
+`M9_REFERENCE_FRAMES`, `M9_REFERENCE_FULL` and `M9_REFERENCE_LISTS` directories
+compare emulator captures pixel-for-pixel with corresponding host PPM frames.
+Emulator timing does not measure the physical SPI bus or LCD.
+
 On hardware, verify rotation and colors, wake and backlight, pairing and PIN,
-interactive navigation during radio traffic, message delivery and SD reads.
+interactive navigation during radio traffic, message delivery, SD reads and
+actual Wi-Fi association, including the enterprise network in use.
 Check Settings → Tools → Statistics after panning. Peak UI, map and SPI times
 are in microseconds. The stack low-water mark and minimum heap are in bytes.
 
