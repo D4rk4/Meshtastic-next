@@ -9,6 +9,9 @@
 #include <memory>
 #if HAS_WIFI
 #include "mesh/wifi/WiFiAPClient.h"
+#if defined(ARCH_ESP32)
+#include "mesh/wifi/WiFiNetworkScan.h"
+#endif
 #endif
 #include "Power.h"
 #include "SPILock.h"
@@ -889,7 +892,19 @@ void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
     res->setHeader("Access-Control-Allow-Methods", "GET");
     // res->setHeader("Content-Type", "text/html");
 
+#if HAS_WIFI && defined(ARCH_ESP32)
+    if (!wifi::NetworkScan::tryAcquire()) {
+        res->setStatusCode(409);
+        res->println("{\"data\":[],\"status\":\"busy\"}");
+        return;
+    }
+    wifi::NetworkScan::armScanEvent();
+#endif
     int n = WiFi.scanNetworks();
+#if HAS_WIFI && defined(ARCH_ESP32)
+    if (n < 0)
+        wifi::NetworkScan::shortenScanEventWait();
+#endif
 
     std::string out = "{\"data\":[";
     bool firstNet = true;
@@ -921,6 +936,11 @@ void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
         }
     }
     out += "],\"status\":\"ok\"}";
+#if HAS_WIFI && defined(ARCH_ESP32)
+    if (n >= 0)
+        WiFi.scanDelete();
+    wifi::NetworkScan::release();
+#endif
     writeAll(res, out);
 }
 #endif

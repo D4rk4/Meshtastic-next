@@ -38,6 +38,8 @@
 #include "TypeConversions.h"
 #include "mesh/AdminKeys.h"
 #include "mesh/RadioLibInterface.h"
+#include "mesh/wifi/WiFiEnterprise.h"
+#include "mesh/wifi/WiFiEnterpriseCa.h"
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
 #include "mesh/PhoneAPI.h"
 #endif
@@ -323,7 +325,30 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     case meshtastic_AdminMessage_set_config_tag: {
         LOG_DEBUG("Client set config");
 
-        // Non-LoRa configs need no further validation.
+        if (r->set_config.which_payload_variant == meshtastic_Config_wifi_enterprise_tag) {
+            auto &profile = r->set_config.payload_variant.wifi_enterprise;
+            bool supported = profile.method == meshtastic_Config_WifiEnterpriseConfig_Method_DISABLED;
+#if HAS_WIFI && defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT)
+            if (mp.from == 0)
+                supported = supported || !profile.use_custom_ca || wifiEnterprise::loadCa() != nullptr;
+#endif
+            if (mp.from != 0 || !supported || !wifiEnterprise::prepare(config, profile)) {
+                myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            } else {
+                handleSetConfig(r->set_config, false);
+            }
+            meshtastic_security::secure_zero(profile.password, sizeof(profile.password));
+            break;
+        }
+        if (r->set_config.which_payload_variant == meshtastic_Config_network_tag) {
+            const auto &net = r->set_config.payload_variant.network;
+            const char *psk = strcmp(net.wifi_psk, secretReserved) == 0 ? config.network.wifi_psk : net.wifi_psk;
+            if (!wifiEnterprise::canUpdateNetwork(config, net.wifi_ssid, psk)) {
+                myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+                break;
+            }
+        }
+
         if (r->set_config.which_payload_variant != meshtastic_Config_lora_tag) {
             LOG_DEBUG("Non-LoRa config, applying directly");
             handleSetConfig(r->set_config, fromOthers);
@@ -397,6 +422,12 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         }
 
         meshtastic_OTAMode mode = r->ota_request.reboot_ota_mode;
+        if (mode == METHOD_OTA_WIFI && config.has_wifi_enterprise) {
+            suppressRebootBanner = true;
+            sendWarningAndLog(meshtastic_ClientNotification_NotificationType_OTA_MODE_UNSUPPORTED,
+                              "WiFi OTA loader does not support Enterprise authentication");
+            break;
+        }
         const char *mode_name = (mode == METHOD_OTA_BLE ? "BLE" : "WiFi");
 
         // Check that we have an OTA partition
@@ -997,6 +1028,9 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             config.power.on_battery_shutdown_after_secs = 30;
         }
         break;
+    case meshtastic_Config_wifi_enterprise_tag:
+        wifiEnterprise::apply(config, c.payload_variant.wifi_enterprise);
+        break;
     case meshtastic_Config_network_tag: {
         LOG_INFO("Set config: WiFi");
         config.has_network = true;
@@ -1512,6 +1546,11 @@ void AdminModule::handleGetConfig(const meshtastic_MeshPacket &req, const uint32
             if (req.from != 0)
                 strncpy(res.get_config_response.payload_variant.network.wifi_psk, secretReserved,
                         sizeof(res.get_config_response.payload_variant.network.wifi_psk));
+            break;
+        case meshtastic_AdminMessage_ConfigType_WIFI_ENTERPRISE_CONFIG:
+            res.get_config_response.which_payload_variant = meshtastic_Config_wifi_enterprise_tag;
+            if (req.from == 0)
+                res.get_config_response.payload_variant.wifi_enterprise = wifiEnterprise::publicProfile(config);
             break;
         case meshtastic_AdminMessage_ConfigType_DISPLAY_CONFIG:
             LOG_INFO("Get config: Display");
