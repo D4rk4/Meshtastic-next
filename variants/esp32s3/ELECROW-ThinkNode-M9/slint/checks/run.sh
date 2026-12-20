@@ -18,6 +18,12 @@ for test in waypoint-guide ui-profile chat-scenarios navigation navigation-marke
 	esac
 	echo "$test passed"
 done
+root=$(CDPATH='' cd -- ../../../../.. && pwd)
+nanopb=${M9_NANOPB:-"$root/.pio/libdeps/thinknode_m9-slint/Nanopb"}
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$root/src" -I "$root/src/mesh/generated" -I "$nanopb" \
+	-fsanitize=address,undefined -x c++ wifi-native.cpp.in -o "$tmp/wifi-native"
+"$tmp/wifi-native"
+echo "Wi-Fi native settings passed"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I active-tools-alloc -I simulator -I stubs -DM9_SLINT \
 	-fsanitize=address,undefined -x c++ active-tools-memory.cpp.in -o "$tmp/active-tools-memory"
 "$tmp/active-tools-memory"

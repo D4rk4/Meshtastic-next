@@ -98,11 +98,41 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
     step(Enter);
     save("wifi");
     step(Down);
+    step(Enter);
+    save("wifi-open");
+    step(Enter);
+    save("wifi-scan-progress");
+    mesh.testScan = {WifiScanResult::State::Ready,
+                     {{"Guest", WifiProfile::Method::Open, -42},
+                      {"Team", WifiProfile::Method::Personal, -53},
+                      {"Campus", WifiProfile::Method::Peap, -63}}};
+    step();
+    save("wifi-scan");
     step(Down);
+    step(Enter);
+    save("wifi-personal");
+    step(Enter);
+    mesh.testScan = {WifiScanResult::State::Ready,
+                     {{"Guest", WifiProfile::Method::Open, -42},
+                      {"Team", WifiProfile::Method::Personal, -53},
+                      {"Campus", WifiProfile::Method::Peap, -63}}};
+    step(Down);
+    step(Down);
+    step(Enter);
+    save("wifi-peap");
+    step(Down);
+    step(Enter);
+    save("wifi-ttls");
+    for (unsigned i = 0; i < 6; ++i)
+        step(Down);
+    save("wifi-enterprise-fields");
     step(Enter);
     type("simulated");
     save("private");
+    save("wifi-private");
     step(Escape);
+    step(Escape);
+    step(Enter, true);
     step(Escape);
     step(Down);
     step(Down);

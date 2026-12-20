@@ -24,7 +24,7 @@ bool mqttCanSave() const
            !pairing() && !rebootAtMsec && !shutdownAtMsec;
 }
 
-void mqttRestart()
+void restartAfterNetworkSave()
 {
     active.stop();
     messageStore.saveToFlash();
@@ -173,7 +173,7 @@ bool saveMqtt(const MqttProfile &draft, const std::string &password, bool clearP
     if (!nodeDB->saveProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size, &meshtastic_LocalModuleConfig_msg,
                            next.value.get(), true))
         return false;
-    mqttRestart();
+    restartAfterNetworkSave();
     return true;
 #endif
 }
@@ -204,7 +204,7 @@ bool saveRoute(unsigned slot, const ChannelRoute &route) override
     settings.module_settings.position_precision = route.precision;
     if (!nodeDB->saveProto(channelFileName, meshtastic_ChannelFile_size, &meshtastic_ChannelFile_msg, next.value.get(), true))
         return false;
-    mqttRestart();
+    restartAfterNetworkSave();
     return true;
 #endif
 }

@@ -40,6 +40,9 @@ void hero(slint::ListFrame &p) const
                  interval(position.smartInterval);
         if (!position.smartEnabled)
             bottom = std::string(tr("Smart beacon")) + "   " + tr("Off");
+    } else if (isWifi()) {
+        top = wifi.ssid.empty() ? "Wi-Fi" : wifi.ssid;
+        bottom = wifi.method == WifiProfile::Method::Peap ? "PEAP / MSCHAPv2" : value(F::WifiMethod);
     } else if (page == Page::MapReport) {
         scene = Scene::Position;
         forward = mqtt.report && mqtt.location;
@@ -70,8 +73,14 @@ void hero(slint::ListFrame &p) const
 std::string hint(F f) const
 {
     switch (f) {
+    case F::WifiPassword:
+        if (wifi_profile::needsPassword(wifi, initialWifi))
+            return tr("Enter a new password");
+        [[fallthrough]];
     case F::Password:
         return tr("Keep saved password");
+    case F::WifiIdentity:
+        return tr("Blank uses username");
     case F::Host:
         return std::string(mqtt_profile::defaultHost);
     case F::Port:
@@ -103,7 +112,7 @@ void drawEdit(slint::ListFrame &p) const
 {
     const auto row = items()[index];
     const auto f = row.field;
-    const bool mask = f == F::Password;
+    const bool mask = f == F::Password || f == F::WifiPassword;
     const auto limitBytes = maxBytes(f);
     const auto size = unsigned(input.text.size());
     p.title(tr(row.label), mask ? tr("Private") : std::to_string(size) + " / " + std::to_string(limitBytes));
@@ -136,6 +145,28 @@ void drawProfile(slint::ListFrame &p) const
 {
     p.frame.mode = slint::Work;
     moving = false;
+    if (mode == Mode::Scan) {
+        const auto result = scanResults();
+        scanPending = result.state == WifiScanResult::State::Running;
+        painted = ticks();
+        p.title(tr("Scan networks"), tr(scanPending ? "Scanning" : result.state == WifiScanResult::State::Failed ? "Scan failed" : "Select"));
+        if (result.state != WifiScanResult::State::Ready || result.networks.empty()) {
+            p.text(10, 78, 300, tr(scanPending ? "Scanning" : result.state == WifiScanResult::State::Failed ? "Scan failed" : "No networks found"),
+                   20, INK, Align::Center, 45);
+        } else {
+            const auto selected = std::min<size_t>(scanIndex, result.networks.size() - 1);
+            const auto top = selected < 6 ? 0 : selected - 5;
+            for (size_t i = top; i < result.networks.size() && i < top + 6; ++i) {
+                const auto &ap = result.networks[i];
+                const char *type = ap.method == WifiProfile::Method::Open ? "Open network"
+                                   : ap.method == WifiProfile::Method::Personal ? "Personal" : "802.1X";
+                p.row(37 + int(i - top) * 30, 30, i == selected, icons::Wifi, ap.ssid,
+                      std::string(tr(type)) + " " + std::to_string(ap.rssi) + " dBm");
+            }
+        }
+        p.footer("Cancel", "Up", "Down", "Select");
+        return;
+    }
     if (mode == Mode::Edit)
         return drawEdit(p);
     if (mode == Mode::Verify || mode == Mode::Discard)

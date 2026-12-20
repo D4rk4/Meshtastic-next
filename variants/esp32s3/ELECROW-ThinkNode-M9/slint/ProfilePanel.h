@@ -8,7 +8,7 @@
 
 namespace flipctl
 {
-enum class ProfilePage : uint8_t { Broker, Server, MapReport, Slots, Route, Radio, Modem, Position, Fields };
+enum class ProfilePage : uint8_t { Broker, Server, MapReport, Slots, Route, Radio, Modem, Position, Fields, Wifi };
 namespace profile_ui
 {
 using namespace icons;
@@ -62,6 +62,15 @@ enum class Field : uint8_t {
     Timestamp,
     Heading,
     Speed,
+    WifiScan,
+    WifiMethod,
+    WifiSsid,
+    WifiInner,
+    WifiUser,
+    WifiIdentity,
+    WifiDomain,
+    WifiPassword,
+    WifiCa,
     Apply
 };
 struct Row {
@@ -127,6 +136,30 @@ inline constexpr Row fields[] = {{Field::Altitude, "Altitude", Peak},
                                  {Field::Heading, "Heading", profile_art::Pin},
                                  {Field::Speed, "Speed", Speed},
                                  save};
+inline constexpr Row wifiOpen[] = {{Field::WifiScan, "Scan networks", Wifi},
+                                   {Field::WifiMethod, "Network type", Detector},
+                                   {Field::WifiSsid, "Network name", Node},
+                                   save};
+inline constexpr Row wifiPersonal[] = {{Field::WifiScan, "Scan networks", Wifi},
+                                       {Field::WifiMethod, "Network type", Detector},
+                                       {Field::WifiSsid, "Network name", Node},
+                                       {Field::WifiPassword, "Password", Lock},
+                                       save};
+inline constexpr Row wifiPeap[] = {{Field::WifiScan, "Scan networks", Wifi},
+                                   {Field::WifiMethod, "Network type", Detector},
+                                   {Field::WifiSsid, "Network name", Node},
+                                   {Field::WifiUser, "Username", Owner},
+                                   {Field::WifiIdentity, "Outer identity", Owner},
+                                   {Field::WifiDomain, "Server DNS name", Node},
+                                   {Field::WifiPassword, "Password", Lock},
+                                   {Field::WifiCa, "CA certificate", icons::Key},
+                                   save};
+inline constexpr Row wifiTtls[] = {
+    {Field::WifiScan, "Scan networks", Wifi},      {Field::WifiMethod, "Network type", Detector},
+    {Field::WifiSsid, "Network name", Node},       {Field::WifiInner, "TTLS inner method", Detector},
+    {Field::WifiUser, "Username", Owner},          {Field::WifiIdentity, "Outer identity", Owner},
+    {Field::WifiDomain, "Server DNS name", Node},  {Field::WifiPassword, "Password", Lock},
+    {Field::WifiCa, "CA certificate", icons::Key}, save};
 
 inline bool decimal(std::string_view text, uint32_t &out)
 {
@@ -156,7 +189,7 @@ class ProfilePanel
     using F = profile_ui::Field;
     using Row = profile_ui::Row;
     using Scene = profile_art::Scene;
-    enum class Mode : uint8_t { List, Edit, Verify, Discard, Saved };
+    enum class Mode : uint8_t { List, Edit, Verify, Discard, Saved, Scan };
     Mesh &mesh;
     Page page;
     Mode mode = Mode::List;
@@ -166,6 +199,9 @@ class ProfilePanel
     Editor input;
     std::string password;
     MqttProfile mqtt, original;
+    WifiProfile wifi, initialWifi;
+    unsigned scanIndex = 0;
+    mutable bool scanPending = false;
     ChannelRoute route;
     RadioProfile radio, initialRadio;
     PositionProfile position, initialPosition;
@@ -188,9 +224,10 @@ class ProfilePanel
     bool isMqtt() const { return page == Page::Broker || page == Page::Server || page == Page::MapReport; }
     bool isRadio() const { return page == Page::Radio || page == Page::Modem; }
     bool isPosition() const { return page == Page::Position || page == Page::Fields; }
+    bool isWifi() const { return page == Page::Wifi; }
     bool restart() const
     {
-        return isMqtt() || page == Page::Route || (isPosition() && initialGpsMissing && position.gpsMode == 1);
+        return isMqtt() || isWifi() || page == Page::Route || (isPosition() && initialGpsMissing && position.gpsMode == 1);
     }
     void readChannels()
     {
@@ -232,6 +269,13 @@ class ProfilePanel
             return profile_ui::position;
         case Page::Fields:
             return profile_ui::fields;
+        case Page::Wifi:
+            if (wifi.method == WifiProfile::Method::Open)
+                return profile_ui::wifiOpen;
+            if (wifi.method == WifiProfile::Method::Personal)
+                return profile_ui::wifiPersonal;
+            return wifi.method == WifiProfile::Method::Peap ? std::span<const Row>(profile_ui::wifiPeap)
+                                                            : std::span<const Row>(profile_ui::wifiTtls);
         default:
             return {};
         }
@@ -239,8 +283,9 @@ class ProfilePanel
     unsigned count() const { return page == Page::Slots ? slots : items().size(); }
     const char *title() const
     {
-        constexpr const char *names[] = {"MQTT settings", "Broker settings", "MQTT map",       "Channel routing", "MQTT channel",
-                                         "LoRa options",  "Manual radio",    "Smart Position", "Position fields"};
+        constexpr const char *names[] = {"MQTT settings",   "Broker settings", "MQTT map",     "Channel routing",
+                                         "MQTT channel",    "LoRa options",    "Manual radio", "Smart Position",
+                                         "Position fields", "Wi-Fi settings"};
         return tr(names[unsigned(page)]);
     }
     static bool isFlag(F f) { return f >= F::Altitude && f <= F::Speed; }
@@ -254,11 +299,25 @@ class ProfilePanel
         case F::Password:
         case F::Root:
             return 31;
+        case F::WifiUser:
+            return wifi_profile::usernameBytes;
+        case F::WifiSsid:
+            return wifi_profile::ssidBytes;
+        case F::WifiIdentity:
+            return wifi_profile::identityBytes;
+        case F::WifiDomain:
+            return wifi_profile::domainBytes;
+        case F::WifiPassword:
+            return wifi_profile::passwordBytes;
         default:
             return 10;
         }
     }
-    static bool isText(F f) { return f == F::Host || f == F::User || f == F::Password || f == F::Root; }
+    static bool isText(F f)
+    {
+        return f == F::Host || f == F::User || f == F::Password || f == F::Root || f == F::WifiSsid || f == F::WifiUser ||
+               f == F::WifiIdentity || f == F::WifiDomain || f == F::WifiPassword;
+    }
     std::string number(F f) const
     {
         switch (f) {
@@ -322,6 +381,33 @@ class ProfilePanel
             return mqtt.root.empty() ? "msh" : mqtt.root;
         case F::Password:
             return clearPassword ? tr("None") : !password.empty() ? tr("New") : mqtt.hasPassword ? tr("Hidden") : "--";
+        case F::WifiScan:
+            return ">";
+        case F::WifiMethod:
+            return wifi.method == WifiProfile::Method::Open       ? tr("Open network")
+                   : wifi.method == WifiProfile::Method::Personal ? tr("Personal")
+                   : wifi.method == WifiProfile::Method::Peap     ? "PEAP"
+                                                                  : "TTLS";
+        case F::WifiSsid:
+            return wifi.ssid.empty() ? "--" : wifi.ssid;
+        case F::WifiInner: {
+            constexpr const char *names[] = {"MSCHAPv2", "PAP", "CHAP", "MSCHAP"};
+            const auto i = unsigned(wifi.method) - unsigned(WifiProfile::Method::TtlsMschapv2);
+            return i < std::size(names) ? names[i] : "--";
+        }
+        case F::WifiUser:
+            return wifi.username.empty() ? "--" : wifi.username;
+        case F::WifiIdentity:
+            return wifi.identity.empty() ? tr("Use username") : wifi.identity;
+        case F::WifiDomain:
+            return wifi.domain.empty() ? "--" : wifi.domain;
+        case F::WifiPassword:
+            return !password.empty() ? tr("New") : wifi_profile::needsPassword(wifi, initialWifi) ? tr("Required") : tr("Hidden");
+        case F::WifiCa: {
+            constexpr const char *names[] = {"Built-in bundle", "Saved CA", "SD /wifi-ca.pem"};
+            const auto i = unsigned(wifi.ca);
+            return i < std::size(names) ? tr(names[i]) : tr("Unavailable");
+        }
         case F::Clear:
             return toggle(clearPassword);
         case F::Report:
@@ -459,6 +545,20 @@ class ProfilePanel
                 password.assign(s);
                 mqtt.useDefaultAccount = false;
                 clearPassword = false;
+            } else if (f == F::WifiSsid || f == F::WifiUser || f == F::WifiIdentity || f == F::WifiDomain) {
+                auto &target = f == F::WifiSsid       ? wifi.ssid
+                               : f == F::WifiUser     ? wifi.username
+                               : f == F::WifiIdentity ? wifi.identity
+                                                      : wifi.domain;
+                if (target != s) {
+                    profile_ui::eraseSecret(password);
+                    target = s;
+                }
+            } else if (f == F::WifiPassword) {
+                if (s.empty())
+                    return endEdit();
+                profile_ui::eraseSecret(password);
+                password.assign(s);
             } else {
                 uint32_t parsed;
                 const bool negative = f == F::Power && !s.empty() && s.front() == '-';
@@ -481,6 +581,14 @@ class ProfilePanel
             if (k.held) {
                 profile_ui::eraseSecret(input.text);
                 input.cursor = 0;
+            } else if (f == F::WifiPassword && input.cursor) {
+                const auto pos = input.cursor - 1;
+                for (auto i = pos; i + 1 < input.text.size(); ++i)
+                    input.text[i] = input.text[i + 1];
+                volatile char *bytes = input.text.data();
+                bytes[input.text.size() - 1] = 0;
+                input.text.pop_back();
+                input.cursor = pos;
             } else
                 input.erase();
         } else if (k.code >= 32 && k.code <= 126 &&
@@ -536,6 +644,8 @@ class ProfilePanel
     {
         if (isMqtt())
             dirty = mqtt != original || !password.empty() || clearPassword;
+        else if (isWifi())
+            dirty = wifi != initialWifi || !password.empty();
         else if (page == Page::Route)
             dirty = route != initialRoute;
         else if (isRadio())
@@ -567,6 +677,16 @@ class ProfilePanel
             if (error != E::None)
                 return invalidate();
         }
+        if (isWifi()) {
+            const auto error = wifi_profile::validate(wifi, initialWifi, password);
+            if (error != wifi_profile::Error::None) {
+                feedback = error == wifi_profile::Error::Ssid               ? "Set network name first"
+                           : error == wifi_profile::Error::PasswordRequired ? "Enter a new password"
+                           : error == wifi_profile::Error::ActiveStoredCa   ? "Switch away from enterprise before replacing CA"
+                                                                            : "Check settings";
+                return;
+            }
+        }
         warningIndex = warningCount = 0;
         if (page == Page::Route)
             warnings[warningCount++] =
@@ -585,18 +705,33 @@ class ProfilePanel
             if (!warningCount)
                 warnings[warningCount++] = "Apply changes?";
         }
+        if (isWifi())
+            warnings[warningCount++] =
+                wifi.method == WifiProfile::Method::Open ? "Open Wi-Fi does not encrypt traffic. Apply?" : "Save Wi-Fi settings?";
         mode = Mode::Verify;
     }
     void submit()
     {
         if ((isMqtt() && mesh.mqttProfile() != original) ||
+            (isWifi() && (mesh.wifiProfile() != initialWifi ||
+                          wifi_profile::validate(wifi, initialWifi, password) != wifi_profile::Error::None)) ||
             (page == Page::Route && (!mesh.channelName(slot) || mesh.channelName(slot) != channelName ||
                                      mesh.channelPrecisionLimit(slot) != limit || mesh.channelRoute(slot) != initialRoute))) {
             mode = Mode::List;
             feedback = "Check settings";
             return;
         }
+        auto wifiRequest = wifi;
+        if (!wifi_profile::enterprise(wifiRequest.method)) {
+            wifiRequest.username.clear();
+            wifiRequest.identity.clear();
+            wifiRequest.domain.clear();
+            wifiRequest.ca = WifiProfile::Ca::Builtin;
+        }
+        if (wifiRequest.method == WifiProfile::Method::Open)
+            wifiRequest.hasPassword = false;
         const bool ok = isMqtt()       ? mesh.saveMqtt(mqtt, password, clearPassword)
+                        : isWifi()     ? mesh.saveWifi(wifiRequest, password)
                         : isRadio()    ? mesh.saveRadio(radio)
                         : isPosition() ? mesh.savePosition(position)
                                        : mesh.saveRoute(slot, route);
@@ -655,6 +790,31 @@ class ProfilePanel
             profile_ui::eraseSecret(password);
             clearPassword = false;
             mqtt = mesh.brokerDefaults();
+            break;
+        case F::WifiScan:
+            if (!mesh.startWifiScan()) {
+                feedback = "Wi-Fi scan unavailable";
+                return;
+            }
+            scanIndex = 0;
+            scanPending = true;
+            mode = Mode::Scan;
+            return;
+        case F::WifiMethod:
+            profile_ui::eraseSecret(password);
+            wifi.method = wifi.method == WifiProfile::Method::Open       ? WifiProfile::Method::Personal
+                          : wifi.method == WifiProfile::Method::Personal ? WifiProfile::Method::Peap
+                          : wifi.method == WifiProfile::Method::Peap     ? WifiProfile::Method::TtlsMschapv2
+                                                                         : WifiProfile::Method::Open;
+            break;
+        case F::WifiInner:
+            profile_ui::eraseSecret(password);
+            wifi.method = wifi.method == WifiProfile::Method::TtlsMschap ? WifiProfile::Method::TtlsMschapv2
+                                                                         : WifiProfile::Method(unsigned(wifi.method) + 1);
+            break;
+        case F::WifiCa:
+            profile_ui::eraseSecret(password);
+            wifi.ca = WifiProfile::Ca((unsigned(wifi.ca) + 1) % 3);
             break;
         case F::Enabled:
             mqtt.enabled = !mqtt.enabled;
@@ -726,15 +886,44 @@ class ProfilePanel
             position.gpsMode = position.gpsMode == 1 ? 0 : 1;
             break;
         default:
-            input.set(f == F::Password ? ""
-                      : isText(f)      ? (f == F::Host   ? mqtt.host
-                                          : f == F::Root ? mqtt.root
-                                                         : mqtt.user)
-                                       : number(f));
+            input.set(f == F::Password || f == F::WifiPassword ? ""
+                      : f == F::WifiSsid                       ? wifi.ssid
+                      : f == F::WifiUser                       ? wifi.username
+                      : f == F::WifiIdentity                   ? wifi.identity
+                      : f == F::WifiDomain                     ? wifi.domain
+                      : isText(f)                              ? (f == F::Host   ? mqtt.host
+                                                                  : f == F::Root ? mqtt.root
+                                                                                 : mqtt.user)
+                                                               : number(f));
             input.text.reserve(maxBytes(f) + 1);
             mode = Mode::Edit;
             return;
         }
+    }
+    WifiScanResult scanResults() const
+    {
+        auto result = mesh.wifiScanResult();
+        auto &networks = result.networks;
+        networks.erase(std::remove_if(networks.begin(), networks.end(),
+                                      [](const WifiAccessPoint &ap) {
+                                          return !radio_settings::text(ap.ssid, wifi_profile::ssidBytes) ||
+                                                 ap.method > WifiProfile::Method::Personal;
+                                      }),
+                       networks.end());
+        if (networks.size() > 24)
+            networks.resize(24);
+        return result;
+    }
+    void chooseNetwork(const WifiAccessPoint &ap)
+    {
+        const bool same = ap.ssid == wifi.ssid;
+        auto method = ap.method;
+        if (wifi_profile::enterprise(method))
+            method = same && wifi_profile::enterprise(wifi.method) ? wifi.method : WifiProfile::Method::Peap;
+        if (!same || method != wifi.method)
+            profile_ui::eraseSecret(password);
+        wifi.ssid = ap.ssid;
+        wifi.method = method;
     }
 #include "ProfileView.inc"
   public:
@@ -748,11 +937,17 @@ class ProfilePanel
         else if (start == Page::Position) {
             position = initialPosition = m.positionProfile();
             initialGpsMissing = !position.gpsAvailable && position.gpsMode != 1;
+        } else if (start == Page::Wifi) {
+            wifi = initialWifi = m.wifiProfile();
+            if (wifi.ssid.empty())
+                wifi.method = WifiProfile::Method::Personal;
         } else
             radio = initialRadio = m.radioProfile();
     }
     ~ProfilePanel()
     {
+        if (mode == Mode::Scan)
+            mesh.stopWifiScan();
         profile_ui::eraseSecret(input.text);
         profile_ui::eraseSecret(password);
     }
@@ -762,6 +957,29 @@ class ProfilePanel
         if (blocked())
             return false;
         feedback = nullptr;
+        if (mode == Mode::Scan) {
+            if (k.code == Escape || k.code == Left) {
+                mesh.stopWifiScan();
+                mode = Mode::List;
+                return true;
+            }
+            const auto result = scanResults();
+            const auto n = result.networks.size();
+            if (result.state != WifiScanResult::State::Ready || !n)
+                return true;
+            if (scanIndex >= n)
+                scanIndex = 0;
+            if (k.code == Up || k.code == Down)
+                scanIndex = (scanIndex + (k.code == Up ? n - 1 : 1)) % n;
+            else if (k.code == Enter || k.code == Right) {
+                chooseNetwork(result.networks[scanIndex]);
+                mesh.stopWifiScan();
+                mode = Mode::List;
+                index = 0;
+                updateDirty();
+            }
+            return true;
+        }
         if (mode == Mode::Edit) {
             edit(k);
             updateDirty();
@@ -804,7 +1022,10 @@ class ProfilePanel
         return true;
     }
     void draw(slint::ListFrame &p) const { drawProfile(p); }
-    bool animate(uint32_t now) const { return moving && now - painted >= 200; }
+    bool animate(uint32_t now) const
+    {
+        return mode == Mode::Scan ? scanPending && now - painted >= 500 : moving && now - painted >= 200;
+    }
     void paint(Raster &r) const
     {
         if (mode != Mode::List || feedback)

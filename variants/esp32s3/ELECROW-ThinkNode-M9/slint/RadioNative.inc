@@ -302,6 +302,8 @@
             return radioValid(candidate) && radioSaveConfig(candidate);
         }
         if (key == Pref::Wifi || key == Pref::SSID || key == Pref::Password) {
+            if (config.has_wifi_enterprise && key != Pref::Wifi)
+                return false;
             struct SavedNetwork {
                 meshtastic_Config_NetworkConfig value;
                 ~SavedNetwork() { meshtastic_security::secure_zero(&value, sizeof(value)); }

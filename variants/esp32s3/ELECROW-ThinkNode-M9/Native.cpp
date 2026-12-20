@@ -31,6 +31,9 @@
 #include "mesh/Throttle.h"
 #include "mesh/TypeConversions.h"
 #include "mesh/mesh-pb-constants.h"
+#include "mesh/wifi/WiFiEnterprise.h"
+#include "mesh/wifi/WiFiEnterpriseCa.h"
+#include "mesh/wifi/WiFiNetworkScan.h"
 #include "meshUtils.h"
 #include "meshtastic/admin.pb.h"
 #include "meshtastic/apponly.pb.h"
@@ -319,6 +322,8 @@ class Native final : public Mesh, public concurrency::OSThread, public invite::H
                                            (uiconfig.keyboard_backlight == 2 && elapsed(lastKey) < 3000)));
         if (sleeping)
             active.stop();
+        if (wifiScan.running() && (sleeping || !writable()))
+            stopWifiScan();
         if (lastRadio.valid && !tools::freshSignal(true, lastRadio.at, ticks()))
             lastRadio.valid = false;
         if (sleeping && lit) {
@@ -627,6 +632,7 @@ class Native final : public Mesh, public concurrency::OSThread, public invite::H
 #include "slint/ShareNative.inc"
 #include "slint/StandaloneNative.inc"
 #include "slint/WaypointNative.inc"
+#include "slint/WifiNative.inc"
     bool clearToolStats() override
     {
         if (screenLocked() || status().locked || redacted())

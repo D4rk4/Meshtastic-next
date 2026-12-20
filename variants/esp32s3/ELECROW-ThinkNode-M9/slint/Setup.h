@@ -63,8 +63,7 @@ class Setup
                                      {profile_art::Hops, "LoRa options", Pref::Count, Group::Main, DeviceOp::RadioProfileMenu}};
     static constexpr Item network[] = {
         {icons::Wifi, "Wi-Fi", Pref::Wifi},
-        {icons::Node, "Network name", Pref::SSID},
-        {icons::Key, "Password", Pref::Password},
+        {icons::Wifi, "Wi-Fi settings", Pref::Count, Group::Main, DeviceOp::WifiEnterprise},
         {profile_art::Cloud, "MQTT", Pref::Mqtt, Group::Main, DeviceOp::BrokerProfile},
         {icons::Info, "Connection status", Pref::Count, Group::Main, DeviceOp::Connectivity},
         {icons::Bluetooth, "Bluetooth off", Pref::Count, Group::Main, DeviceOp::DisableBle, "Turn Bluetooth off and restart?"},
@@ -252,6 +251,8 @@ class Setup
         }
         if (item.action == DeviceOp::BrokerProfile)
             return openProfile(ProfilePage::Broker);
+        if (item.action == DeviceOp::WifiEnterprise)
+            return openProfile(ProfilePage::Wifi);
         if (item.action == DeviceOp::RoutingProfile)
             return openProfile(ProfilePage::Route);
         if (item.action == DeviceOp::RadioProfileMenu)
@@ -397,8 +398,8 @@ class Setup
         if (group == Group::Main)
             return ">";
         if (item.action == DeviceOp::PowerPolicyMenu || item.action == DeviceOp::HistoryStatus ||
-            item.action == DeviceOp::InviteChannel || item.action == DeviceOp::RoutingProfile ||
-            item.action == DeviceOp::RadioProfileMenu)
+            item.action == DeviceOp::WifiEnterprise || item.action == DeviceOp::InviteChannel ||
+            item.action == DeviceOp::RoutingProfile || item.action == DeviceOp::RadioProfileMenu)
             return ">";
         if (item.pref != Pref::Count)
             return secret(item.pref) ? "Hidden" : mesh.setting(item.pref, slot);

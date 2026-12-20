@@ -12,6 +12,7 @@ uint32_t flipctl::ticks()
 }
 struct TestMesh final : Mesh {
     bool locked = false, settingsLocked = false, pair = false, saveOk = true;
+    std::string wifiSsid = "test-network";
     uint32_t writes = 0, operations = 0;
     geo::View camera;
     NodeStore::Records peers;
@@ -28,6 +29,7 @@ struct TestMesh final : Mesh {
     bool pairing() const override { return pair; }
     bool redacted() const override { return locked; }
     bool screenLocked() const override { return locked; }
+    std::string setting(Pref pref, unsigned) const override { return pref == Pref::SSID ? wifiSsid : ""; }
     const char *channelName(uint32_t i) const override { return i == 0 ? "LongFast" : i == 3 ? "Team" : nullptr; }
     ChannelKey channelKey(uint32_t i) const override { return i ? ChannelKey::Custom : ChannelKey::Default; }
     Panel panel() const override { return Panel::Home; }
@@ -70,6 +72,9 @@ static void simulatePanel(TestMesh &mesh, ProfilePanel &panel, Raster &pixels)
     for (const auto &label : f.details)
         if (label)
             assert(!std::strstr(label, "mock-string"));
+    for (const auto &label : f.titles)
+        if (label)
+            assert(!std::strstr(label, "mock-string"));
     pixels.begin();
     panel.paint(pixels);
     if (panel.animate(now + 200)) {
@@ -85,12 +90,23 @@ static void simulatePanel(TestMesh &mesh, ProfilePanel &panel, Raster &pixels)
     }
 }
 
+static void seedWifi(TestMesh &mesh, unsigned variant)
+{
+    mesh.testEnterprise.ssid = "test-network";
+    mesh.testEnterprise.method = variant == 0 ? WifiProfile::Method::Personal
+                                 : variant == 1 ? WifiProfile::Method::Peap : WifiProfile::Method::TtlsPap;
+    mesh.testEnterprise.hasPassword = true;
+    mesh.testEnterprise.username = "user";
+    mesh.testEnterprise.domain = "radius.example";
+    mesh.testEnterprise.ca = WifiProfile::Ca::Builtin;
+}
+
 static void profileChaos()
 {
     using Page = ProfilePage;
     Chaos random(Chaos::setting("M9_CHAOS_SEED", 19769));
     const unsigned runs = Chaos::setting("M9_PROFILE_STEPS", 2500);
-    constexpr Page starts[] = {Page::Broker, Page::Route, Page::Radio, Page::Position};
+    constexpr Page starts[] = {Page::Broker, Page::Route, Page::Radio, Page::Position, Page::Wifi};
     constexpr unsigned keys[] = {Enter, Right, Down, Up,  Down, Enter, Escape, Left, Backspace,
                                  '-',   '0',   '9',  'a', '_',  '.',   '+',    ' ',  Enter};
     TestMesh mesh;
@@ -100,6 +116,8 @@ static void profileChaos()
     for (; random.step < runs; ++random.step) {
         mesh.seedProfiles();
         auto start = starts[random.pick(std::size(starts))];
+        if (start == Page::Wifi)
+            seedWifi(mesh, random.pick(3));
         ProfilePanel panel(mesh, start, random.pick(2) ? 0 : 3);
         for (unsigned t = 0; t < 24; t++) {
             auto k = keys[random.pick(std::size(keys))];
@@ -109,11 +127,21 @@ static void profileChaos()
             mesh.pair = random.pick(100) == 0;
             mesh.saveOk = random.pick(4) != 0;
             const auto writes = mesh.profileWrites;
+            const auto wifiWrites = mesh.enterpriseWrites;
+            const auto beforeWifi = mesh.testEnterprise;
             now += random.pick(5000);
             bool more = panel.key({k, held});
             ++events;
             if (writes != mesh.profileWrites)
                 random.check(k == Enter && held && mesh.allowProfile() && mesh.profileWrites == writes + 1, "unguarded write");
+            if (wifiWrites != mesh.enterpriseWrites) {
+                random.check(k == Enter && held && mesh.allowProfile() && mesh.enterpriseWrites == wifiWrites + 1,
+                             "unguarded Wi-Fi write");
+                if (mesh.testEnterprise.method != WifiProfile::Method::Open &&
+                    wifi_profile::needsPassword(mesh.testEnterprise, beforeWifi))
+                    random.check(mesh.enterprisePasswordSubmitted, "reused previous Wi-Fi password");
+            } else
+                random.check(mesh.testEnterprise == beforeWifi, "Wi-Fi changed without a write");
             if (!more)
                 break;
             simulatePanel(mesh, panel, pixels);
@@ -175,10 +203,331 @@ static void policies()
     assert(mqtt_profile::validate(draft, before, "", false) == mqtt_profile::Error::PasswordChoice);
 }
 
+static void enterpriseValidation()
+{
+    using Profile = WifiProfile;
+    using E = wifi_profile::Error;
+    Profile before, p;
+    p.ssid = "test-network";
+    p.method = Profile::Method::Peap;
+    p.username = "user";
+    p.domain = "radius.example";
+    assert(wifi_profile::validate(p, before, "") == E::PasswordRequired);
+    p.ssid.clear();
+    assert(wifi_profile::validate(p, before, "mock-string") == E::Ssid);
+    p.ssid = "test-network";
+    for (auto method : {Profile::Method::Peap, Profile::Method::TtlsMschapv2, Profile::Method::TtlsPap,
+                        Profile::Method::TtlsChap, Profile::Method::TtlsMschap}) {
+        p.method = method;
+        assert(wifi_profile::validate(p, before, "mock-string") == E::None);
+    }
+    p.method = Profile::Method::Peap;
+    before = p;
+    before.hasPassword = p.hasPassword = true;
+    assert(wifi_profile::validate(p, before, "") == E::None);
+    auto changed = p;
+    changed.ssid = "different-network";
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    changed = p;
+    changed.domain = "other.example";
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    changed = p;
+    changed.username = "another";
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    changed = p;
+    changed.identity = "anonymous";
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    changed = p;
+    changed.ca = Profile::Ca::Import;
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    auto stored = before;
+    stored.ca = Profile::Ca::Stored;
+    assert(wifi_profile::validate(changed, stored, "mock-string") == E::ActiveStoredCa);
+    changed = p;
+    changed.method = Profile::Method::TtlsPap;
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    for (auto domain : {"", "-radius.example", "radius..example", "radius.example-", "bad name", "*.example"}) {
+        changed = p;
+        changed.domain = domain;
+        assert(wifi_profile::validate(changed, before, "mock-string") == E::Domain);
+    }
+    changed = p;
+    changed.username = std::string(49, 'u');
+    assert(wifi_profile::validate(changed, before, "mock-string") == E::Username);
+    changed = p;
+    changed.identity = std::string(33, 'i');
+    assert(wifi_profile::validate(changed, before, "mock-string") == E::Identity);
+    changed = p;
+    changed.domain = std::string(64, 'a');
+    assert(wifi_profile::validate(changed, before, "mock-string") == E::Domain);
+    changed = p;
+    changed.username = std::string(48, 'u');
+    changed.identity = std::string(32, 'i');
+    changed.domain = std::string(63, 'a');
+    assert(wifi_profile::validate(changed, before, std::string(64, 'p')) == E::None);
+    assert(wifi_profile::validate(p, before, std::string(65, 'p')) == E::Password);
+    changed = p;
+    changed.method = Profile::Method::Personal;
+    assert(wifi_profile::validate(changed, before, "") == E::PasswordRequired);
+    assert(wifi_profile::validate(changed, before, "short") == E::Password);
+    assert(wifi_profile::validate(changed, before, "12345678") == E::None);
+    changed.method = Profile::Method::Open;
+    assert(wifi_profile::validate(changed, before, "") == E::None);
+}
+
+static void enterpriseUi()
+{
+    using P = WifiProfile;
+    TestMesh m;
+    m.seedProfiles();
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    Raster pixels{};
+    auto press = [&](uint32_t key, bool held = false) {
+        assert(panel.key({key, held}));
+        simulatePanel(m, panel, pixels);
+    };
+    auto type = [&](const char *s) { while (*s) press(*s++); };
+    press(Down); press(Enter); press(Enter); // Open -> Personal -> PEAP.
+    press(Down); press(Down); press(Enter); type("user"); press(Enter);
+    press(Down); press(Down); press(Enter); type("radius.example"); press(Enter);
+    press(Down); press(Down); press(Enter); press(Enter); // Import CA.
+    press(Up); press(Enter); type("mock-string"); press(Enter);
+    press(Down); press(Down); press(Enter);
+    assert(!m.enterpriseWrites);
+    press(Enter);
+    assert(!m.enterpriseWrites);
+    press(Enter, true);
+    assert(m.enterpriseWrites == 1 && m.enterprisePasswordSubmitted);
+    assert(m.testEnterprise.method == P::Method::Peap && m.testEnterprise.ssid == "test-network");
+    assert(m.submittedEnterpriseCa == P::Ca::Import && m.testEnterprise.ca == P::Ca::Stored);
+
+    m.testWifiEnabled = true;
+    ProfilePanel open(m, ProfilePage::Wifi);
+    assert(open.key({Down}) && open.key({Enter}) && open.key({Enter})); // PEAP -> TTLS -> Open.
+    assert(open.key({Up})); // Scan
+    assert(open.key({Up}) && open.key({Enter})); // Apply confirmation.
+    assert(m.enterpriseWrites == 1);
+    assert(open.key({Enter, true}));
+    assert(m.enterpriseWrites == 2 && !m.enterprisePasswordSubmitted && m.testWifiEnabled);
+    assert(m.testEnterprise.method == P::Method::Open && m.testEnterprise.ssid == "test-network");
+}
+
+static void wifiScanUi()
+{
+    using P = WifiProfile;
+    TestMesh m;
+    m.seedProfiles();
+    m.testEnterprise.method = P::Method::Personal;
+    m.testEnterprise.hasPassword = true;
+    Raster pixels{};
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        auto press = [&](uint32_t code, bool held = false) {
+            assert(panel.key({code, held}));
+            simulatePanel(m, panel, pixels);
+        };
+        press(Down); press(Down); press(Down); press(Enter);
+        for (char c : std::string("mock-string")) press(c);
+        press(Enter);
+        press(Up); press(Up); press(Up); press(Enter);
+        assert(m.scanning && m.scanStarts == 1);
+        m.testScan = {WifiScanResult::State::Ready, {{"new-enterprise", P::Method::Peap, -45}}};
+        press(Enter);
+        assert(!m.scanning && m.scanStops == 1);
+        press(Down); press(Down); press(Down); press(Enter);
+        for (char c : std::string("user")) press(c);
+        press(Enter); press(Down); press(Down); press(Enter);
+        for (char c : std::string("radius.example")) press(c);
+        press(Enter); press(Up); // identity
+        press(Up); // username
+        press(Up); // SSID
+        press(Up); // type
+        press(Up); // scan
+        press(Up); // Apply
+        press(Enter); press(Enter, true);
+        assert(m.enterpriseWrites == 0); // Never reuse a Personal password for PEAP.
+    }
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        assert(panel.key({Enter}) && m.scanning);
+        assert(panel.key({Escape}) && !m.scanning);
+    }
+    const auto stops = m.scanStops;
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        assert(panel.key({Enter}) && m.scanning);
+    }
+    assert(!m.scanning && m.scanStops == stops + 1);
+
+    m.testEnterprise.ssid = "same-enterprise";
+    m.testEnterprise.method = P::Method::TtlsPap;
+    m.testEnterprise.username = "user";
+    m.testEnterprise.domain = "radius.example";
+    m.testEnterprise.hasPassword = true;
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        assert(panel.key({Enter}) && m.scanning);
+        m.testScan = {WifiScanResult::State::Ready, {{"same-enterprise", P::Method::Peap, -45}}};
+        assert(panel.key({Enter}) && !m.scanning);
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(std::string(f.details[1]) == "TTLS" && std::string(f.details[3]) == "PAP");
+    }
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        m.scanStartOk = false;
+        assert(panel.key({Enter}) && !m.scanning);
+        m.scanStartOk = true;
+    }
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        assert(panel.key({Enter}) && m.scanning);
+        m.pair = true;
+        assert(!panel.key({Down}));
+        m.pair = false;
+    }
+    assert(!m.scanning);
+}
+
+static void wifiSaveGates()
+{
+    TestMesh m;
+    m.seedProfiles();
+    m.testEnterprise.method = WifiProfile::Method::Personal;
+    m.testEnterprise.hasPassword = true;
+    auto prepare = [&](ProfilePanel &panel) {
+        assert(panel.key({Down}) && panel.key({Down}) && panel.key({Down}) && panel.key({Enter}));
+        for (char c : std::string("mock-string"))
+            assert(panel.key({uint32_t(c)}));
+        assert(panel.key({Enter}) && panel.key({Down}) && panel.key({Enter}));
+    };
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        prepare(panel);
+        m.testEnterprise.ssid = "other";
+        assert(panel.key({Enter, true}) && !m.enterpriseWrites);
+    }
+    m.testEnterprise.ssid = "test-network";
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        prepare(panel);
+        m.saveOk = false;
+        assert(panel.key({Enter, true}) && !m.enterpriseWrites);
+        m.saveOk = true;
+        assert(panel.key({Up}) && panel.key({Up}) && panel.key({Enter}) && panel.key({Backspace, true}));
+        for (char c : std::string("other-network"))
+            assert(panel.key({uint32_t(c)}));
+        assert(panel.key({Enter}) && panel.key({Down}) && panel.key({Down}) && panel.key({Enter}) && panel.key({Enter, true}));
+        assert(!m.enterpriseWrites && !m.enterprisePasswordSubmitted);
+    }
+
+    Raster pixels{};
+    for (unsigned variant = 0; variant < 3; ++variant) {
+        for (unsigned gate = 0; gate < 5; ++gate) {
+            m.seedProfiles();
+            seedWifi(m, variant);
+            const auto before = m.testEnterprise;
+            ProfilePanel panel(m, ProfilePage::Wifi);
+            const unsigned passwordRow = variant == 0 ? 3 : variant == 1 ? 6 : 7;
+            for (unsigned i = 0; i < passwordRow; ++i)
+                assert(panel.key({Down}));
+            assert(panel.key({Enter}));
+            for (char c : std::string("mock-string")) {
+                assert(panel.key({uint32_t(c)}));
+                simulatePanel(m, panel, pixels);
+            }
+            assert(panel.key({Enter}) && panel.key({Down}));
+            if (variant)
+                assert(panel.key({Down}));
+            assert(panel.key({Enter}));
+            m.locked = gate == 1;
+            m.settingsLocked = gate == 2;
+            m.pair = gate == 3;
+            m.saveOk = gate != 4;
+            const bool more = panel.key({Enter, true});
+            if (!gate)
+                assert(more && m.enterpriseWrites == 1 && m.enterprisePasswordSubmitted);
+            else {
+                assert(!m.enterpriseWrites && m.testEnterprise == before && !m.enterprisePasswordSubmitted);
+                assert(more == (gate == 4));
+            }
+            m.locked = m.settingsLocked = m.pair = false;
+            m.saveOk = true;
+        }
+    }
+}
+
+static void wifiScanChaos()
+{
+    Chaos random(Chaos::setting("M9_CHAOS_SEED", 19769));
+    TestMesh m;
+    Raster pixels{};
+    constexpr unsigned keys[] = {Enter, Escape, Up, Down, Left, Right, Backspace, 'x', '.', '@'};
+    for (unsigned n = 0; n < 1000; ++n) {
+        m.seedProfiles();
+        seedWifi(m, n % 3);
+        {
+            ProfilePanel panel(m, ProfilePage::Wifi);
+            for (unsigned i = 0; i < 30; ++i) {
+                if (m.scanning && random.pick(4) == 0)
+                    m.testScan = {WifiScanResult::State::Ready, {{"scan-open", WifiProfile::Method::Open, -30},
+                                  {"scan-eap", WifiProfile::Method::Peap, -60}}};
+                const auto key = keys[random.pick(std::size(keys))];
+                const bool held = random.pick(3) == 0;
+                m.locked = random.pick(100) == 0;
+                m.settingsLocked = random.pick(100) == 0;
+                m.pair = random.pick(100) == 0;
+                m.saveOk = random.pick(4) != 0;
+                const auto before = m.testEnterprise;
+                const auto writes = m.enterpriseWrites;
+                const bool more = panel.key({key, held});
+                if (m.enterpriseWrites != writes) {
+                    random.check(key == Enter && held && m.allowProfile() && m.enterpriseWrites == writes + 1,
+                                 "unguarded Wi-Fi write during scan chaos");
+                    if (m.testEnterprise.method != WifiProfile::Method::Open && wifi_profile::needsPassword(m.testEnterprise, before))
+                        random.check(m.enterprisePasswordSubmitted, "reused previous Wi-Fi password during scan chaos");
+                } else
+                    random.check(m.testEnterprise == before, "Wi-Fi changed without a write during scan chaos");
+                if (!more) break;
+                simulatePanel(m, panel, pixels);
+            }
+        }
+        assert(!m.scanning);
+        m.locked = m.settingsLocked = m.pair = false;
+        m.saveOk = true;
+    }
+    std::printf("Wi-Fi scan transitions and cancellation passed\n");
+}
+
+static void wifiSetupEntry()
+{
+    TestMesh m;
+    m.seedProfiles();
+    Setup setup(m);
+    auto press = [&](uint32_t key) { assert(setup.key({key})); };
+    press(Down); press(Down); press(Down); press(Enter);
+    press(Down); press(Enter);
+    std::array<Icon, 6> icons{};
+    slint::ListFrame::Storage storage;
+    slint::Frame f{};
+    slint::ListFrame screen(f, icons, storage);
+    setup.draw(screen);
+    assert(std::string(f.heading) == "> Wi-Fi settings");
+}
+
 int main()
 {
     profileChaos();
     policies();
+    enterpriseValidation();
+    enterpriseUi();
+    wifiScanUi();
+    wifiSaveGates();
+    wifiScanChaos();
+    wifiSetupEntry();
     TestMesh mesh;
     mesh.seedProfiles();
     Setup setup(mesh);
@@ -189,7 +538,7 @@ int main()
     for (unsigned i = 0; i < 3; i++)
         step(Down);
     step(Enter);
-    for (unsigned i = 0; i < 3; i++)
+    for (unsigned i = 0; i < 2; i++)
         step(Down);
     step(Enter);
     step(Enter);

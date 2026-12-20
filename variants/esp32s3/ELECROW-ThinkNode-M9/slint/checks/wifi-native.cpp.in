@@ -1,0 +1,127 @@
+// Exercise WifiNative.inc with the actual nanopb configuration layout. A failed
+// save must leave both the live network and its server trust untouched.
+#include "../Connection.h"
+#include "mesh/wifi/WiFiEnterprise.h"
+#include <cassert>
+#include <cstring>
+
+const pb_msgdesc_t meshtastic_LocalConfig_msg{};
+
+namespace wifi
+{
+enum class NetworkSecurity { Open, Personal, Enterprise };
+enum class ScanStatus { Running, Ready, Failed };
+struct NetworkResult {
+    const char *ssid;
+    NetworkSecurity security;
+    int rssi;
+};
+struct NetworkScan {
+    NetworkResult rows[3] = {{"One", NetworkSecurity::Open, -52}, {"Two", NetworkSecurity::Personal, -59},
+                             {"Three", NetworkSecurity::Enterprise, -72}};
+    ScanStatus status = ScanStatus::Failed;
+    bool start() { status = ScanStatus::Running; return true; }
+    void stop() { status = ScanStatus::Failed; }
+    ScanStatus poll() { return status; }
+    size_t count() const { return 3; }
+    const NetworkResult *results() const { return rows; }
+};
+} // namespace wifi
+
+namespace wifiEnterprise
+{
+bool available = false;
+bool loadCa() { return available; }
+bool importCa(int) { return available; }
+} // namespace wifiEnterprise
+
+namespace flipctl
+{
+static int SD;
+static constexpr const char *configFileName = "config";
+static meshtastic_LocalConfig config{};
+struct Store {
+    bool ok = true;
+    unsigned writes = 0;
+    meshtastic_LocalConfig saved{};
+    bool saveProto(const char *, size_t, const pb_msgdesc_t *, const meshtastic_LocalConfig *next)
+    {
+        if (!ok)
+            return false;
+        ++writes;
+        saved = *next;
+        return true;
+    }
+} storage, *nodeDB = &storage;
+struct Mesh {
+    virtual bool startWifiScan() = 0;
+    virtual void stopWifiScan() = 0;
+    virtual WifiScanResult wifiScanResult() const = 0;
+    virtual WifiProfile wifiProfile() const = 0;
+    virtual bool saveWifi(const WifiProfile &, const std::string &) = 0;
+};
+struct Native : Mesh {
+    bool lit = true, locked = false;
+    bool writable() const { return !locked; }
+    bool redacted() const { return locked; }
+    unsigned restarts = 0;
+    void restartAfterNetworkSave() { ++restarts; }
+#include "../WifiNative.inc"
+};
+} // namespace flipctl
+
+int main()
+{
+    using namespace flipctl;
+    using M = WifiProfile::Method;
+    using Ca = WifiProfile::Ca;
+    Native ui;
+    ui.locked = true;
+    assert(!ui.startWifiScan());
+    ui.locked = false;
+    assert(ui.startWifiScan());
+    assert(ui.wifiScanResult().state == WifiScanResult::State::Running);
+    ui.wifiScan.status = wifi::ScanStatus::Ready;
+    const auto scan = ui.wifiScanResult();
+    assert(scan.networks.size() == 3 && scan.networks[0].method == M::Open && scan.networks[1].method == M::Personal &&
+           scan.networks[2].method == M::Peap);
+    ui.stopWifiScan();
+    config.network.wifi_enabled = true;
+    config.network.ipv6_enabled = true;
+    WifiProfile draft = ui.wifiProfile();
+    draft.ssid = "campus";
+    draft.method = M::Personal;
+    assert(!ui.saveWifi(draft, ""));
+    assert(ui.saveWifi(draft, "personal"));
+    assert(!config.network.wifi_ssid[0]);
+    config = storage.saved;
+    assert(ui.wifiProfile().hasPassword);
+    draft.method = M::Peap;
+    draft.username = "student";
+    draft.domain = "radius.example.test";
+    assert(!ui.saveWifi(draft, ""));
+    storage.ok = false;
+    assert(!ui.saveWifi(draft, "x") && !config.has_wifi_enterprise && ui.restarts == 1);
+    storage.ok = true;
+    assert(ui.saveWifi(draft, "x"));
+    config = storage.saved;
+    assert(!config.network.wifi_psk[0] && config.network.wifi_enabled && config.network.ipv6_enabled);
+    assert(config.wifi_enterprise.method == meshtastic_Config_WifiEnterpriseConfig_Method_PEAP_MSCHAPV2);
+    assert(ui.saveWifi(ui.wifiProfile(), "") && !strcmp(storage.saved.wifi_enterprise.password, "x"));
+    draft.method = M::TtlsPap;
+    draft.ca = Ca::Import;
+    assert(!ui.saveWifi(draft, "y"));
+    wifiEnterprise::available = true;
+    assert(ui.saveWifi(draft, "y"));
+    config = storage.saved;
+    assert(ui.wifiProfile().ca == Ca::Stored && ui.wifiProfile().method == M::TtlsPap);
+    assert(!ui.saveWifi(draft, "z"));
+    draft = ui.wifiProfile();
+    draft.ssid = "guest";
+    assert(!ui.saveWifi(draft, ""));
+    draft.method = M::Open;
+    assert(ui.saveWifi(draft, ""));
+    assert(!storage.saved.has_wifi_enterprise && !storage.saved.wifi_enterprise.password[0]);
+    assert(storage.saved.network.wifi_enabled && !storage.saved.network.wifi_psk[0]);
+    assert(storage.writes == ui.restarts);
+}

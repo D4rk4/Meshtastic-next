@@ -28,6 +28,8 @@
     std::string setting(Pref pref, unsigned channel) const override
     {
         if(pref==Pref::Mqtt)return testBroker.enabled?"On":"Off";
+        if(pref==Pref::Wifi)return testWifiEnabled?"On":"Off";
+        if(pref==Pref::SSID)return testEnterprise.ssid;
         return pref == Pref::ChannelName ? names.at(channel) : prefs.at(unsigned(pref));
     }
     unsigned choices(Pref pref) const override
@@ -49,6 +51,8 @@
     {
         if (settingsLocked || screenLocked() || !saveOk || channel >= names.size() || pref == Pref::Count)
             return false;
+        if (wifi_profile::enterprise(testEnterprise.method) && (pref == Pref::SSID || pref == Pref::Password))
+            return false;
         if (pref == Pref::ChannelDelete) {
             if (value != "Delete" || !channel || names[channel].empty())
                 return false;
@@ -65,6 +69,10 @@
             if (!radio_settings::wifiPassword(value))
                 return false;
         } else {
+            if (pref == Pref::Wifi)
+                testWifiEnabled = value == "On";
+            if (pref == Pref::SSID)
+                testEnterprise.ssid = value;
             if (pref == Pref::Slot) {
                 uint16_t slot;
                 if (!radio_settings::slot(value, 104, slot))

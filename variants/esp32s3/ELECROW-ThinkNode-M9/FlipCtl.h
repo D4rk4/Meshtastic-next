@@ -72,7 +72,8 @@ enum class DeviceOp : uint8_t {
     PowerPolicyMenu,
     HistoryStatus,
     SaveUiProfile,
-    LoadUiProfile
+    LoadUiProfile,
+    WifiEnterprise
 };
 enum class Panel { Home, Chat, Map };
 enum class Action {
@@ -214,6 +215,11 @@ struct Mesh {
     virtual bool saveRadio(const RadioProfile &) { return false; }
     virtual bool savePosition(const PositionProfile &) { return false; }
     virtual Connection connection() const { return {}; }
+    virtual WifiProfile wifiProfile() const { return {}; }
+    virtual bool saveWifi(const WifiProfile &, const std::string &) { return false; }
+    virtual bool startWifiScan() { return false; }
+    virtual WifiScanResult wifiScanResult() const { return {}; }
+    virtual void stopWifiScan() {}
     virtual IPv4 networkAddress() const { return {}; }
     virtual bool storeAddress(const IPv4 &) { return false; }
     virtual Criteria criteria() const { return {}; }
