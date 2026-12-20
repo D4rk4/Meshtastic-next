@@ -1,5 +1,5 @@
 import { FlipperTheme } from "@theme";
-import { SelectorFrame, SoftButton } from "frame.slint";
+import { SelectorFrame } from "frame.slint";
 import "HaxrCorp4090-FlipCTL.ttf";
 import "helvb08-FlipCTL.ttf";
 import "M9Text.ttf";
@@ -9,7 +9,27 @@ export struct WorkBlock {
     px: int, py: int, w: int, h: int, ink: color, radius: int, border: int,
     align: int, face: int, multiline: bool, label: string,
 }
-export struct MenuEntry { title: string, detail: string, subtitle: string, sent: bool, ascii-title: bool, strength: int }
+export struct MenuEntry { title: string, detail: string, subtitle: string, sent: bool, ascii-title: bool, strength: int, selected: bool }
+
+// A single moving fill replaces the general dialog frame on the fixed-width menu.
+component MenuHighlight inherits Rectangle {
+    x: 4px; width: 312px;
+    Rectangle { x: 2px; y: 0px; width: 307px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { x: 1px; y: 1px; width: 309px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { x: 0px; y: 2px; width: 311px; height: parent.height - 5px; background: FlipperTheme.black; }
+    Rectangle { x: 1px; y: parent.height - 3px; width: 310px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { x: 2px; y: parent.height - 2px; width: 308px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { x: 311px; y: 3px; width: 1px; height: parent.height - 6px; background: FlipperTheme.black; }
+    Rectangle { x: 3px; y: parent.height - 1px; width: 306px; height: 1px; background: FlipperTheme.black; }
+}
+
+component MeterBar inherits Rectangle {
+    in property <color> ink;
+    in property <bool> filled;
+    y: 14px - self.height; width: 4px;
+    border-width: 1px; border-color: ink;
+    background: filled ? ink : transparent;
+}
 
 component Caption inherits Text {
     font-size: 16px;
@@ -18,6 +38,26 @@ component Caption inherits Text {
     vertical-alignment: center;
     overflow: elide;
     wrap: no-wrap;
+}
+
+component MenuKey inherits Rectangle {
+    in property <string> label;
+    in property <bool> international;
+    in property <bool> flush-left;
+    in property <bool> flush-right;
+    Rectangle { x: root.flush-left ? 0px : 3px; y: 0px; width: parent.width - self.x - (root.flush-right ? 0px : 3px); height: 1px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-left; x: 2px; y: 1px; width: 1px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-left; x: 1px; y: 2px; width: 1px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-left; x: 0; y: 3px; width: 1px; height: parent.height - 3px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-right; x: parent.width - 3px; y: 1px; width: 1px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-right; x: parent.width - 2px; y: 2px; width: 1px; height: 1px; background: FlipperTheme.black; }
+    Rectangle { visible: !root.flush-right; x: parent.width - 1px; y: 3px; width: 1px; height: parent.height - 3px; background: FlipperTheme.black; }
+    Text {
+        x: Math.floor((root.width - (self.width - 1px)) / 1px / 2) * 1px;
+        y: 2px; text: root.label;
+        font-family: root.international ? "M9 Text" : "HaxrCorp 4090";
+        font-size: 16px; color: FlipperTheme.black;
+    }
 }
 
 component StatusText inherits Caption {
@@ -49,6 +89,63 @@ component MeshMap inherits Rectangle {
                   text: root.scale; color: FlipperTheme.white; }
         Rectangle { x: 283px; y: 18px; width: 32px; height: 1px; background: FlipperTheme.white; }
     }
+}
+
+component MenuLine inherits Rectangle {
+    in property <MenuEntry> item;
+    in property <int> grid-x;
+    x: 4px; width: 312px;
+    property <bool> current: item.selected;
+    property <color> ink: current ? FlipperTheme.white : FlipperTheme.black;
+    property <bool> signal-row: (root.grid-x == 1 || root.grid-x == 2);
+    property <bool> tool-row: root.grid-x == 3;
+    Rectangle { visible: !current;
+        x: 5px; y: parent.height - 1px; width: 302px; height: 1px; background: #c56300;
+    }
+    Caption { x: 29px; y: parent.tool-row ? 0px : item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
+              width: parent.signal-row ? 151px : item.detail == "" ? 272px : 167px;
+              height: parent.tool-row ? 15px : 17px;
+              text: item.title; color: parent.ink;
+              font-family: parent.current && item.ascii-title ? "Born2bSportyV2" : parent.tool-row && item.ascii-title ? "helvb08" : "M9 Text"; }
+    Caption { x: parent.signal-row ? 184px : 197px;
+              y: parent.tool-row ? 0px : item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
+              width: parent.signal-row ? 72px : 104px; height: parent.tool-row ? 15px : 17px; horizontal-alignment: right;
+              text: parent.signal-row && item.detail == "" ? "-- dBm" : item.detail; color: parent.ink; }
+    Caption { x: 29px; y: parent.tool-row ? 15px : 17px;
+              width: parent.signal-row ? 225px : 272px; height: parent.tool-row ? 14px : 16px;
+              text: item.subtitle; color: parent.current ? FlipperTheme.white : #4e2900; }
+    if signal-row: Rectangle {
+        x: 263px; y: 2px; width: 38px; height: 15px; background: transparent;
+        property <color> ink: parent.ink;
+        MeterBar { x: 0px; height: 4px; ink: parent.ink; filled: item.strength > 0; }
+        MeterBar { x: 7px; height: 6px; ink: parent.ink; filled: item.strength > 4; }
+        MeterBar { x: 14px; height: 8px; ink: parent.ink; filled: item.strength > 8; }
+        MeterBar { x: 21px; height: 10px; ink: parent.ink; filled: item.strength > 12; }
+        MeterBar { x: 28px; height: 12px; ink: parent.ink; filled: item.strength > 16; }
+    }
+}
+
+component MenuCounter inherits Caption {
+    x: 188px; width: 126px; height: 20px; horizontal-alignment: right;
+}
+
+// Reuse the same Slint row and counter for incremental menu updates.
+export component MenuTile inherits Window {
+    width: 320px; height: 56px; background: FlipperTheme.white;
+    // Each exported root embeds its default font. Use the row font here to avoid duplicating the dashboard font.
+    default-font-family: "M9 Text";
+    default-font-size: 16px;
+    in property <MenuEntry> entry;
+    in property <int> grid-x;
+    in property <int> pitch;
+    in property <string> extra;
+    in property <bool> international;
+    Rectangle {
+        x: 0; y: 0; width: 320px; height: 20px; background: #e57500;
+        MenuCounter { text: root.extra; font-family: root.international ? "M9 Text" : "HaxrCorp 4090"; }
+    }
+    MenuHighlight { visible: root.entry.selected; y: 20px; height: root.pitch * 1px; }
+    MenuLine { item: root.entry; grid-x: root.grid-x; y: 20px; height: root.pitch * 1px; }
 }
 
 // Native M9 LCD geometry, including the status strip.
@@ -109,19 +206,20 @@ export component M9Window inherits Window {
     Rectangle {
         x: 0; y: 16px; width: 320px; height: 20px; background: #e57500;
         Caption { x: 5px; width: 180px; height: 20px; text: root.heading; font-family: root.small-font; }
-        Caption { x: 188px; width: 126px; height: 20px; horizontal-alignment: right; text: root.extra; font-family: root.small-font; }
+        MenuCounter { text: root.extra; font-family: root.small-font; }
     }
     if root.mode == 0: Rectangle {
         x: 0; y: 36px; width: 320px; height: 181px;
         Caption { x: 10px; y: 0; width: 300px; height: 19px; text: root.name; font-family: root.small-font; }
         Caption { x: 10px; y: 18px; width: 300px; height: 16px; text: root.radio; color: #4e2900; }
+        MenuHighlight {
+            visible: root.selected >= 0 && root.selected < root.items.length;
+            y: 35px + root.selected * 24px; height: 24px;
+        }
         for item[i] in root.items: Rectangle {
             x: 4px; y: 35px + i * 24px; height: 24px; width: 312px;
-            property <bool> current: i == root.selected;
-            if current: SelectorFrame {
-                x: 0; y: 0; frame-w: 311px; frame-h: 23px; filled: true;
-            }
-            if !current: Rectangle { x: 5px; y: 23px; height: 1px; width: 302px; background: #c56300; }
+            property <bool> current: item.selected;
+            Rectangle { visible: !current; x: 5px; y: 23px; height: 1px; width: 302px; background: #c56300; }
             Caption { x: 29px; width: 132px; height: 23px; text: item.title;
                       font-family: parent.current && item.ascii-title ? "Born2bSportyV2" : "M9 Text";
                       color: parent.current ? FlipperTheme.white : FlipperTheme.black; }
@@ -139,39 +237,13 @@ export component M9Window inherits Window {
     if root.mode == 3 || root.mode == 4: Rectangle {
         x: 0; y: root.row-top * 1px; width: 320px; height: 180px;
         property <length> pitch: root.row-height * 1px;
-        for item[i] in root.items: Rectangle {
-            x: 4px; y: i * parent.pitch; width: 312px; height: parent.pitch;
-            property <bool> current: i == root.selected;
-            property <color> ink: current ? FlipperTheme.white : FlipperTheme.black;
-            property <bool> signal-row: root.mode == 3 && (root.grid-x == 1 || root.grid-x == 2);
-            property <bool> tool-row: root.mode == 3 && root.grid-x == 3;
-            if current: SelectorFrame {
-                x: 0; y: 0; frame-w: 311px; frame-h: parent.height - 1px; filled: true;
-            }
-            if !current: Rectangle {
-                x: 5px; y: parent.height - 1px; width: 302px; height: 1px; background: #c56300;
-            }
-            Caption { x: 29px; y: parent.tool-row ? 0px : item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
-                      width: parent.signal-row ? 151px : item.detail == "" ? 272px : 167px;
-                      height: parent.tool-row ? 15px : 17px;
-                      text: item.title; color: parent.ink;
-                      font-family: parent.current && item.ascii-title ? "Born2bSportyV2" : parent.tool-row && item.ascii-title ? "helvb08" : "M9 Text"; }
-            Caption { x: parent.signal-row ? 184px : 197px;
-                      y: parent.tool-row ? 0px : item.subtitle == "" ? (parent.height - 18px) / 2 : 1px;
-                      width: parent.signal-row ? 72px : 104px; height: parent.tool-row ? 15px : 17px; horizontal-alignment: right;
-                      text: parent.signal-row && item.detail == "" ? "-- dBm" : item.detail; color: parent.ink; }
-            Caption { x: 29px; y: parent.tool-row ? 15px : 17px;
-                      width: parent.signal-row ? 225px : 272px; height: parent.tool-row ? 14px : 16px;
-                      text: item.subtitle; color: parent.current ? FlipperTheme.white : #4e2900; }
-            if signal-row: Rectangle {
-                x: 263px; y: 2px; width: 38px; height: 15px; background: transparent;
-                property <color> ink: parent.ink;
-                for bar in [0, 1, 2, 3, 4]: Rectangle {
-                    x: bar * 7px; y: 14px - self.height; width: 4px; height: (4 + bar * 2) * 1px;
-                    border-width: 1px; border-color: parent.ink;
-                    background: item.strength > bar * 4 ? parent.ink : transparent;
-                }
-            }
+        MenuHighlight {
+            visible: root.selected >= 0 && root.selected < root.items.length;
+            y: root.selected * parent.pitch; height: parent.pitch;
+        }
+        for entry[i] in root.items: MenuLine {
+            y: i * parent.pitch; height: parent.pitch;
+            item: entry; grid-x: root.mode == 3 ? root.grid-x : 0;
         }
         if root.mode == 3 && root.items.length == 0: Caption {
             y: 95px; width: 320px; height: 22px; horizontal-alignment: center; text: root.name;
@@ -249,7 +321,7 @@ export component M9Window inherits Window {
         x: 9px; y: 41px; width: 302px; height: 175px;
         text: root.name; wrap: char-wrap; vertical-alignment: top;
     }
-    for caption[i] in root.buttons: SoftButton {
+    for caption[i] in root.buttons: MenuKey {
         x: i * 81px; y: root.international ? 220px : 226px; height: root.international ? 20px : 14px; width: 77px; label: caption; international: root.international;
         flush-left: i == 0; flush-right: i == 3;
     }

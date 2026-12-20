@@ -5,7 +5,8 @@ use alloc::{boxed::Box, rc::Rc};
 use core::{ffi::{c_char, CStr}, time::Duration};
 use slint::{ComponentHandle, Model, PhysicalSize, SharedString, VecModel};
 use slint::platform::{self, Platform, PlatformError, WindowAdapter};
-use slint::platform::software_renderer::{LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+use slint::platform::software_renderer::{LineBufferProvider, MinimalSoftwareWindow, PremultipliedRgbaColor,
+                                           RepaintBufferType, Rgb565Pixel, TargetPixel};
 
 slint::include_modules!();
 
@@ -32,10 +33,11 @@ mod esp {
     fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { abort() } }
 }
 
-struct Panel(Rc<MinimalSoftwareWindow>);
+type Surface = Rc<MinimalSoftwareWindow>;
+struct Panel(core::cell::RefCell<core::array::IntoIter<Surface, 2>>);
 impl Platform for Panel {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.0.clone())
+        self.0.borrow_mut().next().map(|w| w as Rc<dyn WindowAdapter>).ok_or(PlatformError::NoPlatform)
     }
     fn duration_since_start(&self) -> Duration {
         #[cfg(target_os = "none")]
@@ -49,14 +51,18 @@ impl Platform for Panel {
 }
 
 pub struct Display {
-    window: Rc<MinimalSoftwareWindow>,
+    window: Surface,
     ui: M9Window,
+    tile: MenuTile,
+    row_window: Surface,
+    copy_row: CopyRow,
     items: Rc<VecModel<MenuEntry>>,
     buttons: Rc<VecModel<SharedString>>,
     signal: Rc<VecModel<i32>>,
     blocks: Rc<VecModel<WorkBlock>>,
     target: *mut core::ffi::c_void,
     writer: usize,
+    red_line: Option<RedWriter>,
 }
 
 #[repr(C)]
@@ -127,12 +133,16 @@ const _: () = assert!(core::mem::size_of::<Frame>() == 864);
 
 // Owned by the display task for the lifetime of the firmware.
 #[no_mangle]
-pub extern "C" fn m9_create() -> *mut Display {
+pub extern "C" fn m9_create(copy_row: CopyRow, red_line: Option<RedWriter>) -> *mut Display {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    if platform::set_platform(Box::new(Panel(window.clone()))).is_err() {
+    let row_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    if platform::set_platform(Box::new(Panel([window.clone(), row_window.clone()].into_iter().into()))).is_err() {
         return core::ptr::null_mut();
     }
     let Ok(ui) = M9Window::new() else { return core::ptr::null_mut() };
+    window.set_size(PhysicalSize::new(320, 240));
+    if ui.show().is_err() { return core::ptr::null_mut(); }
+    let Ok(tile) = MenuTile::new() else { return core::ptr::null_mut() };
     let items = Rc::new(VecModel::default());
     let buttons = Rc::new(VecModel::default());
     let signal = Rc::new(VecModel::default());
@@ -141,12 +151,46 @@ pub extern "C" fn m9_create() -> *mut Display {
     ui.set_buttons(buttons.clone().into());
     ui.set_signal(signal.clone().into());
     ui.set_blocks(blocks.clone().into());
-    window.set_size(PhysicalSize::new(320, 240));
-    if ui.show().is_err() { return core::ptr::null_mut(); }
-    Box::into_raw(Box::new(Display { window, ui, items, buttons, signal, blocks, target: core::ptr::null_mut(), writer: 0 }))
+    row_window.set_size(PhysicalSize::new(320, 56));
+    if tile.show().is_err() { return core::ptr::null_mut(); }
+    Box::into_raw(Box::new(Display {
+        window, ui, tile, row_window, copy_row, items, buttons, signal, blocks,
+        target: core::ptr::null_mut(), writer: 0, red_line,
+    }))
 }
 
+// Preserve RGB565 red precision until the entire monochrome line is composited.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Red(u8);
+impl TargetPixel for Red {
+    #[inline]
+    fn from_rgb(r: u8, _: u8, _: u8) -> Self { Self(r >> 3) }
+    #[inline]
+    fn blend(&mut self, c: PremultipliedRgbaColor) {
+        let scale = (255 - c.alpha as u16 + 4) >> 3;
+        self.0 = ((self.0 as u16 * scale) >> 5) as u8 + (c.red >> 3);
+    }
+}
+type RedWriter = unsafe extern "C" fn(*mut core::ffi::c_void, u32, *const u8);
+type CopyRow = unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, u32);
 type Writer = unsafe extern "C" fn(*mut core::ffi::c_void, u32, u32, *const Rgb565Pixel, u32);
+
+struct RedLines {
+    target: *mut core::ffi::c_void,
+    write: RedWriter,
+}
+impl LineBufferProvider for RedLines {
+    type TargetPixel = Red;
+    fn process_line(&mut self, y: usize, range: core::ops::Range<usize>, draw: impl FnOnce(&mut [Red])) {
+        #[repr(align(4))]
+        struct Line([Red; 320]);
+        let mut line = Line([Red(0); 320]);
+        debug_assert_eq!(range, 0..320);
+        draw(&mut line.0);
+        unsafe { (self.write)(self.target, y as u32, line.0.as_ptr().cast()); }
+    }
+}
 
 struct Scanlines {
     target: *mut core::ffi::c_void,
@@ -204,34 +248,64 @@ fn signal_height(rssi: i32, empty_zero: bool) -> i32 {
     if empty_zero && rssi == 0 { 0 } else { ((rssi + 135) / 5).clamp(2, 18) }
 }
 
-unsafe fn update_models(display: &Display, f: &Frame) -> bool {
+#[derive(Default)]
+struct Changes {
+    rows: u8,
+    readings: u8,
+    chrome: bool,
+    extra: bool,
+}
+
+impl Changes {
+    fn mark_reading(&mut self, i: usize, nodes: bool, fixed: bool, row: &MenuEntry) {
+        if nodes && !fixed && !row.subtitle.is_empty() { self.readings |= 1 << i; }
+    }
+
+    fn any(&self) -> bool { self.rows != 0 || self.chrome || self.extra }
+}
+
+unsafe fn update_label(row: &mut MenuEntry, f: &Frame, i: usize, title: &str) -> bool {
+    let mut changed = assign_text(&mut row.title, title);
+    changed |= assign_text(&mut row.subtitle, text(f.subtitles[i]));
+    changed |= assign(&mut row.sent, f.sent_mask & (1 << i) != 0);
+    changed |= assign(&mut row.selected, f.selected == i as i32);
+    changed | assign(&mut row.ascii_title, title.is_ascii())
+}
+
+unsafe fn update_items(display: &Display, f: &Frame, changes: &mut Changes, node_list: bool) -> bool {
+    let mut count = 0;
+    for (i, &title) in f.titles.iter().enumerate() {
+        if title.is_null() { break; }
+        let strength = if node_list && i < f.samples as usize { signal_height(f.signal[i], true) } else { 0 };
+        if update_row(&display.items, i, |row| {
+            let fixed = update_label(row, f, i, text(title));
+            changes.mark_reading(i, node_list, fixed, row);
+            let detail = assign_text(&mut row.detail, text(f.details[i]));
+            let bars = assign(&mut row.strength, strength);
+            fixed || detail || bars
+        }) { changes.rows |= 1 << i; }
+        count += 1;
+    }
+    truncate(&display.items, count)
+}
+
+unsafe fn update_models(display: &Display, f: &Frame) -> Changes {
+    let mut changes = Changes::default();
     let mut changed = false;
-    let node_list = f.mode == 3 && matches!(f.grid_x, 1 | 2);
+    let node_list = matches!((f.mode, f.grid_x), (3, 1 | 2));
     let samples = (f.samples as usize).min(f.signal.len());
     for (i, &button) in f.buttons.iter().enumerate() {
         changed |= update_row(&display.buttons, i, |row| assign_text(row, text(button)));
     }
-    let mut count = 0;
-    for (i, &title) in f.titles.iter().enumerate() {
-        if title.is_null() { break; }
-        let title = text(title);
-        changed |= update_row(&display.items, i, |row| {
-            let mut dirty = assign_text(&mut row.title, title);
-            dirty |= assign_text(&mut row.detail, text(f.details[i]));
-            dirty |= assign_text(&mut row.subtitle, text(f.subtitles[i]));
-            dirty |= assign(&mut row.sent, f.sent_mask & (1 << i) != 0);
-            dirty |= assign(&mut row.ascii_title, title.is_ascii());
-            dirty |= assign(&mut row.strength, if node_list && i < samples { signal_height(f.signal[i], true) } else { 0 });
-            dirty
-        });
-        count += 1;
-    }
-    changed |= truncate(&display.items, count);
+    changed |= update_items(display, f, &mut changes, node_list);
+    // The sample history belongs to Detail. Nodes have a strength field on each visible row.
+    let samples = if f.mode == 5 { samples } else { 0 };
     for (i, &rssi) in f.signal.iter().take(samples).enumerate() {
-        changed |= update_row(&display.signal, i, |row| assign(row, signal_height(rssi, node_list)));
+        changed |= update_row(&display.signal, i, |row| assign(row, signal_height(rssi, false)));
     }
     changed |= truncate(&display.signal, samples);
-    changed | update_blocks(display, f)
+    changes.chrome = changed | update_blocks(display, f);
+    changes
 }
 
 unsafe fn update_blocks(display: &Display, f: &Frame) -> bool {
@@ -304,9 +378,129 @@ fn force_full_redraw(display: &Display, f: &Frame, target: *mut core::ffi::c_voi
 fn paint(display: &Display, f: &Frame, target: *mut core::ffi::c_void, write: Writer, force: bool) {
     display.window.draw_if_needed(|renderer| {
         if force { renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer); }
-        renderer.render_by_line(Scanlines { target, write, external_map: f.mode == 1 });
+        if let Some(red_line) = display.red_line.filter(|_| force && !matches!(f.mode, 1 | 2)) {
+            renderer.render_by_line(RedLines { target, write: red_line });
+        } else {
+            renderer.render_by_line(Scanlines { target, write, external_map: f.mode == 1 });
+        }
         if force { renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer); }
     });
+}
+
+struct TileLines {
+    target: *mut core::ffi::c_void,
+    write: Writer,
+    top: usize,
+    pitch: usize,
+    extra: bool,
+    reading: bool,
+}
+
+impl LineBufferProvider for TileLines {
+    type TargetPixel = Rgb565Pixel;
+    fn process_line(&mut self, y: usize, range: core::ops::Range<usize>, draw: impl FnOnce(&mut [Rgb565Pixel])) {
+        if y >= self.pitch + 20 || (y < 20 && !self.extra) || (self.reading && y >= 37) { return; }
+        debug_assert_eq!(range, 0..320);
+        let mut line = [Rgb565Pixel::default(); 320];
+        draw(&mut line[..range.len()]);
+        if y < 20 {
+            unsafe { (self.write)(self.target, 16 + y as u32, 188, line[188..].as_ptr(), 126); }
+        } else {
+            let span = if self.reading { 184..305 } else { 0..320 };
+            unsafe { (self.write)(self.target, (self.top + y - 20) as u32, span.start as u32,
+                                  line[span.clone()].as_ptr(), span.len() as u32); }
+        }
+    }
+}
+
+struct Viewport {
+    previous: [Option<MenuEntry>; 6],
+    count: usize,
+}
+
+impl Viewport {
+    fn capture(display: &Display, f: &Frame, force: bool) -> Option<Self> {
+        let count = display.items.row_count();
+        if force || f.mode != 3 || f.block_count != 0 || display.blocks.row_count() != 0 { return None; }
+        if f.row_top != 37 || !matches!((f.row_height, count), (36, 1..=5) | (30, 1..=6)) { return None; }
+        Some(Self { previous: core::array::from_fn(|i| display.items.row_data(i)), count })
+    }
+
+    fn fits(&self, display: &Display, f: &Frame) -> bool {
+        if self.count != display.items.row_count() { return false; }
+        // Only Tools uses the compact two-line layout. A normal subtitle needs 33 pixels.
+        if f.row_height == 36 || f.grid_x == 3 { return true; }
+        (0..self.count).all(|i| self.previous[i].as_ref().is_some_and(|r| r.subtitle.is_empty()) &&
+            display.items.row_data(i).is_some_and(|r| r.subtitle.is_empty()))
+    }
+
+    fn repaint(&self, display: &Display, f: &Frame, mut changes: Changes, target: *mut core::ffi::c_void, write: Writer) -> bool {
+        if changes.chrome || changes.rows == 0 || !self.fits(display, f) { return false; }
+        self.scroll(display, f, &mut changes, target);
+        if changes.rows == 0 { return false; }
+        render_rows(display, f, changes, target, write);
+        true
+    }
+
+    fn can_copy(&self, i: usize, f: &Frame) -> bool {
+        // A former highlight also needs its left edge and icon background cleared.
+        f.selected != i as i32 && self.previous[i].as_ref().is_some_and(|r| !r.selected)
+    }
+
+    fn scroll(&self, display: &Display, f: &Frame, changes: &mut Changes, target: *mut core::ffi::c_void) {
+        // Copy only identical unselected rows, in the order that preserves unread sources.
+        let pitch = f.row_height as u32;
+        for up in [true, false] {
+            let before = changes.rows;
+            for k in 0..self.count - 1 {
+                let i = if up { k } else { self.count - 1 - k };
+                let source = if up { i + 1 } else { i - 1 };
+                if changes.rows & (1 << i) == 0 || !self.can_copy(i, f) { continue; }
+                if self.previous[source] != display.items.row_data(i) { continue; }
+                let y = |row| f.row_top as u32 + row as u32 * pitch;
+                unsafe { (display.copy_row)(target, y(source), y(i), pitch); }
+                changes.rows &= !(1 << i);
+            }
+            if before != changes.rows { break; }
+        }
+    }
+}
+
+fn render_rows(display: &Display, f: &Frame, changes: Changes, target: *mut core::ffi::c_void, write: Writer) {
+    let mut rows = changes.rows;
+    let mut extra = changes.extra;
+    let tile = &display.tile;
+    tile.set_grid_x(f.grid_x);
+    tile.set_pitch(f.row_height);
+    tile.set_international(f.language != 0);
+    while rows != 0 {
+        let i = rows.trailing_zeros() as usize;
+        rows &= rows - 1;
+        let reading = changes.readings & (1 << i) != 0;
+        let mut entry = display.items.row_data(i).unwrap();
+        if reading { entry.title = SharedString::default(); }
+        tile.set_entry(entry);
+        tile.set_extra(if extra { display.ui.get_extra() } else { SharedString::default() });
+        let pitch = f.row_height as usize;
+        let top = f.row_top as usize + i * pitch;
+        display.row_window.request_redraw();
+        display.row_window.draw_if_needed(|renderer| {
+            renderer.render_by_line(TileLines { target, write, top, pitch, extra, reading });
+        });
+        extra = false;
+    }
+}
+
+unsafe fn sync_frame(display: &Display, f: &Frame, menu: bool) -> Changes {
+    let ui = &display.ui;
+    let mut changes = update_models(display, f);
+    if menu {
+        changes.extra = ui.get_extra().as_str() != text(f.extra);
+        if changes.extra { ui.set_extra(text(f.extra).into()); }
+        if ui.get_selected() != f.selected { ui.set_selected(f.selected); }
+    }
+    changes.chrome |= update_properties(ui, f);
+    changes
 }
 
 /// # Safety
@@ -318,13 +512,15 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, t
     let display = &mut *display;
     let f = &*frame;
     if f.block_count > 0 && f.blocks.is_null() { return false; }
-    let ui = &display.ui;
     let force = force_full_redraw(display, f, target, write);
     platform::update_timers_and_animations();
-    let changed = update_models(display, f) | update_properties(ui, f);
-    if changed || force {
-        display.window.request_redraw();
-    }
+    let viewport = Viewport::capture(display, f, force);
+    let changes = sync_frame(display, f, viewport.is_some());
+    let changed = changes.any();
+    if viewport.is_some_and(|v| v.repaint(display, f, changes, target, write)) { return true; }
+    // Tile updates also invalidate the full Slint scene. Leave it pending until it is needed.
+    if !changed && !force { return true; }
+    display.window.request_redraw();
     display.target = target;
     display.writer = write as usize;
     paint(display, f, target, write, force);
@@ -335,10 +531,52 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, t
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    // A fresh line must start at black even when the draw callback only touches a few pixels.
+    #[test]
+    fn sparse_scanline_clears_previous_ink() {
+        unsafe extern "C" fn save(target: *mut core::ffi::c_void, y: u32, line: *const u8) {
+            assert_eq!(y, 17);
+            core::ptr::copy_nonoverlapping(line, target.cast::<u8>(), 320);
+        }
+        let mut output = [0xffu8; 320];
+        let mut lines = RedLines { target: output.as_mut_ptr().cast(), write: save };
+        lines.process_line(17, 0..320, |pixels| pixels.fill(Red::from_rgb(255, 0, 0)));
+        assert_eq!(output, [31; 320]);
+        lines.process_line(17, 0..320, |pixels| pixels[4] = Red::from_rgb(224, 0, 0));
+        let mut expected = [0; 320];
+        expected[4] = 28;
+        assert_eq!(output, expected);
+    }
+
+    // A one-bit intermediate would round overlapping antialiased glyphs too early.
+    #[test]
+    fn monochrome_blending_matches_rgb565() {
+        for r in 0..=255 {
+            assert_eq!(Red::from_rgb(r, 255, 255).0, (Rgb565Pixel::from_rgb(r, 255, 255).0 >> 11) as u8);
+        }
+        for alpha in 0..=255 {
+            for red in 0..=alpha {
+                let color = PremultipliedRgbaColor { red, green: alpha, blue: alpha, alpha };
+                for base in 0..32 {
+                    let mut rgb = Rgb565Pixel((base as u16) << 11 | 0x7ff);
+                    let mut mono = Red(base);
+                    rgb.blend(color);
+                    mono.blend(color);
+                    assert_eq!(mono.0, (rgb.0 >> 11) as u8);
+                }
+            }
+        }
+    }
+
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn copy_line(target: *mut core::ffi::c_void, y: u32, x: u32, src: *const Rgb565Pixel, len: u32) {
-        assert!(y < 240 && x + len <= 320);
         WRITES.fetch_add(1, Ordering::Relaxed);
+        record_line(target, y, x, src, len);
+    }
+
+    unsafe extern "C" fn record_line(target: *mut core::ffi::c_void, y: u32, x: u32, src: *const Rgb565Pixel, len: u32) {
+        assert!(y < 240 && x + len <= 320);
         core::ptr::copy_nonoverlapping(src, target.cast::<Rgb565Pixel>().add((320*y+x) as usize), len as usize);
     }
 
@@ -563,6 +801,149 @@ mod tests {
         }
     }
 
+    // A tile may touch only its counter and row. In particular the RSSI crop
+    // must not erase the first pixels of the subtitle, the icon or the next row.
+    #[test]
+    fn tile_bounds() {
+        for (pitch, reading, extra) in [(30, false, false), (36, false, true), (36, true, false), (36, true, true)] {
+            let mut pixels = vec![Rgb565Pixel(0); 320 * 240];
+            let mut tile = TileLines { target: pixels.as_mut_ptr().cast(), write: record_line,
+                                       top: 181, pitch, extra, reading };
+            for y in 0..56 {
+                tile.process_line(y, 0..320, |line| {
+                    for (x, pixel) in line.iter_mut().enumerate() { *pixel = Rgb565Pixel((1+x+y*320) as u16); }
+                });
+            }
+            for (i, pixel) in pixels.iter().enumerate() {
+                let (x, y) = (i % 320, i / 320);
+                let value = if extra && (16..36).contains(&y) && (188..314).contains(&x) {
+                    1 + x + (y-16)*320
+                } else if (181..181+pitch).contains(&y) && (!reading || (y < 198 && (184..305).contains(&x))) {
+                    1 + x + (y-161)*320
+                } else { 0 };
+                assert_eq!(pixel.0, value as u16, "tile at {x},{y}");
+            }
+        }
+    }
+
+    // Only the two native M9 pitches can be blitted. Overlapping regular subtitles,
+    // a resized viewport, and a pending external icon change require the main scene.
+    unsafe fn viewport_bounds(display: &Display) {
+        let mut f: Frame = core::mem::zeroed();
+        f.mode = 3;
+        f.row_top = 37;
+        f.row_height = 30;
+        f.titles.fill(c"Base".as_ptr());
+        update_models(display, &f);
+        let empty = Viewport::capture(display, &f, false).unwrap();
+        let mut pixels = vec![Rgb565Pixel::default(); 320 * 240];
+        let target = pixels.as_mut_ptr().cast();
+        let redraw = |chrome| Changes { chrome, rows: 1, ..Changes::default() };
+        // A pending footer update must never be swallowed by a simultaneous row change.
+        assert!(!empty.repaint(display, &f, redraw(true), target, copy_line));
+        assert!(empty.fits(display, &f));
+        assert!(Viewport::capture(display, &f, true).is_none());
+        f.subtitles[0] = c"Subtitle".as_ptr();
+        update_models(display, &f);
+        assert!(!empty.fits(display, &f));
+        assert!(!empty.repaint(display, &f, redraw(false), target, copy_line));
+        let compact = Viewport::capture(display, &f, false).unwrap();
+        f.grid_x = 3;
+        assert!(compact.fits(display, &f));
+        f.grid_x = 0;
+        f.subtitles[0] = core::ptr::null();
+        update_models(display, &f);
+        assert!(!compact.fits(display, &f));
+        f.mode = 4;
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.mode = 3;
+        f.row_height = 36;
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.titles[5] = core::ptr::null();
+        update_models(display, &f);
+        assert!(!compact.fits(display, &f));
+        assert!(Viewport::capture(display, &f, false).is_some());
+        f.row_top = 36;
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.row_top = 37;
+        f.block_count = 1;
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.block_count = 0;
+        f.titles.fill(core::ptr::null());
+        update_models(display, &f);
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.row_height = 30;
+        assert!(Viewport::capture(display, &f, false).is_none());
+        f.mode = 5;
+        f.samples = 1;
+        update_models(display, &f);
+        assert_eq!(display.signal.row_data(0), Some(18));
+    }
+
+    // Compare each incremental menu operation against the original full Slint scene.
+    // In particular a scroll onto the old cursor must clear the 32-pixel icon gutter.
+    unsafe fn list_transitions(display: *mut Display, pixels: &mut [Rgb565Pixel]) {
+        let mut f: Frame = core::mem::zeroed();
+        f.mode = 3;
+        f.grid_x = 1;
+        f.row_top = 37;
+        f.row_height = 36;
+        f.samples = 5;
+        f.signal[..5].fill(-90);
+        f.details[..5].fill(c"-90 dBm".as_ptr());
+        f.subtitles[..5].fill(c"3 km / 1 hop / 2m".as_ptr());
+        let names = [c"Base", c"Север", c"Alpha", c"Čvor", c"South", c"Forest"];
+        let target = pixels.as_mut_ptr().cast();
+        let mut reference = vec![Rgb565Pixel::default(); 320 * 240];
+        for (step, (start, selected)) in [(0, 0), (1, 4), (0, 3), (0, 4), (1, 4)].into_iter().enumerate() {
+            for i in 0..5 { f.titles[i] = names[start+i].as_ptr(); }
+            f.selected = selected;
+            f.extra = names[step].as_ptr();
+            COPIES.store(0, Ordering::Relaxed);
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &f, target, copy_line));
+            assert_eq!(COPIES.load(Ordering::Relaxed), [0, 3, 2, 0, 3][step], "scroll {step}");
+            if step > 0 {
+                // A moved row generates no lines and the counter is sent once per frame.
+                let redraws = if step == 2 { 3 } else { 2 };
+                assert_eq!(WRITES.load(Ordering::Relaxed), 20 + 36 * redraws);
+            }
+            check_chaos_frame(display, &f, pixels, &mut reference, None, 1, step);
+        }
+        // Vary both length and strength, including an expired reading on the highlighted row.
+        for value in -128..=0 {
+            let i = (-value % 5) as usize;
+            f.signal[i] = value;
+            let label = std::ffi::CString::new(format!("{value} dBm")).unwrap();
+            f.details[i] = if value == 0 { core::ptr::null() } else { label.as_ptr() };
+            WRITES.store(0, Ordering::Relaxed);
+            assert!(m9_render(display, &f, target, copy_line));
+            assert_eq!(WRITES.load(Ordering::Relaxed), if value == -90 { 0 } else { 17 });
+            check_chaos_frame(display, &f, pixels, &mut reference, None, 2, -value as usize);
+            f.details[i] = c"-90 dBm".as_ptr();
+            f.signal[i] = -90;
+            assert!(m9_render(display, &f, target, copy_line));
+        }
+        f.selected = 2;
+        f.buttons[0] = c"Back".as_ptr();
+        assert!(m9_render(display, &f, target, copy_line));
+        check_chaos_frame(display, &f, pixels, &mut reference, None, 3, 0);
+
+        // A duplicate row can be copied without drawing a tile. The new counter must still appear.
+        f.titles[0] = f.titles[1];
+        f.extra = c"5 / 12".as_ptr();
+        assert!(m9_render(display, &f, target, copy_line));
+        check_chaos_frame(display, &f, pixels, &mut reference, None, 3, 1);
+        // A compact row with a new regular subtitle needs the full scene.
+        f.row_height = 30;
+        f.grid_x = 0;
+        f.subtitles.fill(core::ptr::null());
+        assert!(m9_render(display, &f, target, copy_line));
+        f.subtitles[4] = c"Last line".as_ptr();
+        assert!(m9_render(display, &f, target, copy_line));
+        check_chaos_frame(display, &f, pixels, &mut reference, None, 3, 2);
+    }
+
     unsafe fn signal_views(display: *mut Display, pixels: &mut [Rgb565Pixel]) {
         let mut frame: Frame = core::mem::zeroed();
         frame.mode = 3;
@@ -643,6 +1024,39 @@ mod tests {
     }
 
     // A row change must invalidate the LCD once. Reusing the same row must not resubmit it.
+    // Force a new target for every pass. Only the two map modes may bypass the
+    // red writer, and a blank area must still be written on a full refresh.
+    unsafe fn check_full_lines(display: *mut Display) {
+        unsafe extern "C" fn write_red(target: *mut core::ffi::c_void, y: u32, line: *const u8) {
+            assert!(y < 240);
+            assert_eq!(line as usize % 4, 0);
+            let dst = target.cast::<Rgb565Pixel>().add(y as usize * 320);
+            for (x, &red) in core::slice::from_raw_parts(line, 320).iter().enumerate() {
+                assert!(red < 32);
+                *dst.add(x) = Rgb565Pixel(red as u16);
+            }
+        }
+
+        let mut random = Random(0x203050);
+        let blocks = core::mem::zeroed();
+        let mut reference = vec![Rgb565Pixel(0xfefe); 320 * 240];
+        let mut result = reference.clone();
+        for mode in 0..8 {
+            let frame = frame_for(mode, &blocks, &mut random);
+            result.fill(Rgb565Pixel(0xfefe));
+            reference.fill(Rgb565Pixel(0xfefe));
+            (*display).red_line = None;
+            assert!(m9_render(display, &frame, reference.as_mut_ptr().cast(), copy_line));
+            (*display).red_line = Some(write_red);
+            assert!(m9_render(display, &frame, result.as_mut_ptr().cast(), copy_line));
+            for (i, (actual, source)) in result.iter().zip(&reference).enumerate() {
+                let expected = if matches!(mode, 1 | 2) { source.0 } else { source.0 >> 11 };
+                assert_eq!(actual.0, expected, "screen {mode}, pixel {i}");
+            }
+        }
+        (*display).red_line = None;
+    }
+
     unsafe fn check_panel_transitions(display: &Display) {
         assert_eq!(display.writer, 0);
         let mut frame: Frame = core::mem::zeroed();
@@ -658,8 +1072,8 @@ mod tests {
         block.wrap = 1;
         frame.block_count = 1;
         frame.blocks = &block;
-        assert!(update_models(display, &frame));
-        assert!(!update_models(display, &frame));
+        assert!(update_models(display, &frame).any());
+        assert!(!update_models(display, &frame).any());
         let base = display.items.row_data(0).unwrap();
         let bridge = display.items.row_data(1).unwrap();
         assert!(!base.sent && bridge.sent);
@@ -667,15 +1081,15 @@ mod tests {
         assert!(display.blocks.row_data(0).unwrap().multiline);
         block.wrap = 0;
         frame.blocks = &block;
-        assert!(update_models(display, &frame));
+        assert!(update_models(display, &frame).any());
         assert!(!display.blocks.row_data(0).unwrap().multiline);
         frame.grid_x = 0;
-        assert!(update_models(display, &frame));
+        assert!(update_models(display, &frame).any());
         assert_eq!(display.items.row_data(0).unwrap().strength, 0);
         frame.titles[1] = core::ptr::null();
-        assert!(update_models(display, &frame));
+        assert!(update_models(display, &frame).any());
         assert_eq!(display.items.row_count(), 1);
-        assert!(!update_models(display, &frame));
+        assert!(!update_models(display, &frame).any());
         frame.language = 1;
         assert!(update_properties(&display.ui, &frame));
         assert!(display.ui.get_international());
@@ -694,7 +1108,15 @@ mod tests {
     #[test]
     fn repaint_pages_without_display_server() {
         // A reused home frame used to mask transitions that forgot to request a repaint.
-        let display = m9_create();
+        unsafe extern "C" fn copy_row(target: *mut core::ffi::c_void, from: u32, to: u32, pitch: u32) {
+            COPIES.fetch_add(1, Ordering::Relaxed);
+            let buffer = core::slice::from_raw_parts_mut(target.cast::<Rgb565Pixel>(), 320 * 240);
+            for y in 0..pitch as usize {
+                let src = (from as usize + y) * 320;
+                buffer.copy_within(src + 32..src + 320, (to as usize + y) * 320 + 32);
+            }
+        }
+        let display = m9_create(copy_row, None);
         assert!(!display.is_null());
         unsafe { check_panel_transitions(&*display); }
         let mut frame: Frame = unsafe { core::mem::zeroed() };
@@ -917,8 +1339,11 @@ mod tests {
             assert!(m9_render(display, &frame, pixels.as_mut_ptr().cast(), copy_line));
             assert_eq!(WRITES.load(Ordering::Relaxed), 0);
 
+            viewport_bounds(&*display);
+            list_transitions(display, &mut pixels);
             signal_views(display, &mut pixels);
             randomized_screens(display, &mut pixels);
+            check_full_lines(display);
         }
     }
 }

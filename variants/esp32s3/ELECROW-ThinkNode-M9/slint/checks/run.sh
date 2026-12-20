@@ -41,6 +41,7 @@ sh invite.sh
 sh invite-native.sh
 sh waypoint-native.sh
 sh waypoint-store.sh
+if [ -n "$card" ]; then sh map-dynamic.sh "$card"; fi
 sh packet.sh
 sh meshwork-pager.sh
 sh meshwork-controller.sh

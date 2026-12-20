@@ -106,7 +106,12 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
                      {{"Guest", WifiProfile::Method::Open, -42},
                       {"Team", WifiProfile::Method::Personal, -53},
                       {"Campus", WifiProfile::Method::Peap, -63}}};
-    step();
+    // Hardware refreshes scans without a key. An overlay-only tick used to miss this transition.
+    now += 449;
+    assert(!update(mesh));
+    now += 1;
+    assert(step(0, false, false) > 0);
+    assert(!update(mesh));
     save("wifi-scan");
     step(Down);
     step(Enter);
@@ -123,7 +128,13 @@ template <class Step, class Save> void setupScreens(TestMesh &mesh, Step step, S
     step(Down);
     step(Enter);
     save("wifi-ttls");
-    for (unsigned i = 0; i < 6; ++i)
+    const auto language = mesh.language;
+    mesh.language = Language::Russian;
+    step();
+    save("wifi-ttls-ru");
+    mesh.language = language;
+    step();
+    for (unsigned i = 0; i < 7; ++i)
         step(Down);
     save("wifi-enterprise-fields");
     step(Enter);
@@ -360,6 +371,7 @@ template <class Step> void setupChaos(TestMesh &mesh, Step step)
         mesh.settingsLocked = mesh.locked = false;
         mesh.saveOk = true;
         step(HOME_KEY);
+        chaos.check(!mesh.scanning, "Wi-Fi scan left running");
         step(Up);
         step(Enter);
         step(Right);
@@ -368,7 +380,8 @@ template <class Step> void setupChaos(TestMesh &mesh, Step step)
         for (unsigned i = 0; i < area; ++i)
             step(Down);
         step(Enter);
-        const auto previous = mesh.operations, writes = mesh.writes, profiles = mesh.profileWrites;
+        const auto previous = mesh.operations, writes = mesh.writes, profiles = mesh.profileWrites,
+                   wifiWrites = mesh.enterpriseWrites;
         mesh.saveOk = false;
         for (unsigned i = 0; i < 10; ++i) {
             const auto code = keys[chaos.pick(std::size(keys))];
@@ -376,15 +389,19 @@ template <class Step> void setupChaos(TestMesh &mesh, Step step)
                 break;
             step(code, chaos.pick(2) != 0);
         }
-        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles,
+        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles &&
+                        mesh.enterpriseWrites == wifiWrites,
                     "failed persistence applied");
         mesh.settingsLocked = true;
         mesh.saveOk = true;
         if (lastScreen == Page::Setup)
             step(Enter, true);
-        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles, "lock bypass");
+        chaos.check(mesh.operations == previous && mesh.writes == writes && mesh.profileWrites == profiles &&
+                        mesh.enterpriseWrites == wifiWrites,
+                    "lock bypass");
     }
     mesh.settingsLocked = false;
     step(HOME_KEY);
+    chaos.check(!mesh.scanning, "Wi-Fi scan left running");
     printf("Setup chaos: seed=%u scenarios=%u\n", chaos.seed, runs);
 }

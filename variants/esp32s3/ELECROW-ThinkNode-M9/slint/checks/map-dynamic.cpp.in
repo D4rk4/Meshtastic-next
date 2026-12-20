@@ -1,0 +1,22 @@
+#include "chaos.h"
+#include "file-source.h"
+#include "map-dynamic.h"
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        std::fprintf(stderr, "usage: map-dynamic /path/to/gmapsupp.img\n");
+        return 2;
+    }
+    FileSource world("../../maps/world/gmapbmap.img"), detail(argv[1]);
+    const auto seed = Chaos::setting("M9_CHAOS_SEED", 0x4d39);
+    const auto steps = Chaos::setting("M9_MAP_STEPS", 250);
+    const auto result = map_dynamic::run(world, detail, seed, steps);
+    if (!result.passed) {
+        std::fprintf(stderr, "Map dynamic seed=%u step=%u: %s (%u,%u actual=%04x expected=%04x)\n", result.seed, result.step,
+                     result.error, result.x, result.y, result.actual, result.expected);
+        return 1;
+    }
+    std::printf("Map dynamic: seed=%u steps=%u frames=%u detail=%u world=%u SD read failures=%u\n", seed, steps, result.frames,
+                result.detailed, result.world, result.mediaFailures);
+}

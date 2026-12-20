@@ -1,0 +1,85 @@
+// Reconstruct complete RGB565 scanlines captured inside esp-emu. When given a host replay,
+// fail if even one pixel differs, including the status bar and the dynamic map overlay.
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+static int nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2 && argc != 3)
+        return 2;
+    std::filesystem::create_directories(argv[1]);
+    std::string line, name, frame;
+    unsigned rows = 0, files = 0;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.starts_with("@LCD ")) {
+            if (!name.empty())
+                return 1;
+            name = line.substr(5);
+            if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz-0123456789") != std::string::npos)
+                return 1;
+            frame = "P6\n320 240\n255\n";
+            rows = 0;
+        } else if (line.starts_with("@END ")) {
+            if (name.empty() || name != line.substr(5) || rows != 240)
+                return 1;
+            const auto file = name + ".ppm";
+            std::ofstream out(std::filesystem::path(argv[1]) / file, std::ios::binary);
+            out.write(frame.data(), frame.size());
+            out.close();
+            if (!out)
+                return 1;
+            if (argc == 3) {
+                std::ifstream reference(std::filesystem::path(argv[2]) / file, std::ios::binary);
+                std::ostringstream data;
+                data << reference.rdbuf();
+                if (!reference || frame != data.str()) {
+                    std::cerr << "LCD mismatch: " << file << '\n';
+                    return 1;
+                }
+            }
+            name.clear();
+            ++files;
+        } else if (!name.empty()) {
+            if (line.empty() || line.size() > 320 * 6 || line.size() % 6)
+                return 1;
+            unsigned columns = 0;
+            for (size_t i = 0; i < line.size(); i += 6) {
+                uint32_t run = 0;
+                for (size_t j = 0; j < 6; ++j) {
+                    const auto n = nibble(line[i + j]);
+                    if (n < 0)
+                        return 1;
+                    run = (run << 4) | unsigned(n);
+                }
+                const auto count = run >> 16;
+                if (!count || columns + count > 320)
+                    return 1;
+                columns += count;
+                for (unsigned j = 0; j < count; ++j) {
+                    frame.push_back(char(((run >> 11) & 31) * 255 / 31));
+                    frame.push_back(char(((run >> 5) & 63) * 255 / 63));
+                    frame.push_back(char((run & 31) * 255 / 31));
+                }
+            }
+            if (columns != 320 || ++rows > 240)
+                return 1;
+        }
+    }
+    std::cout << "LCD captures: " << files << '\n';
+    return name.empty() && files ? 0 : 1;
+}

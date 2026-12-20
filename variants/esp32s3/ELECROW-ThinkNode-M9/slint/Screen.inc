@@ -159,6 +159,9 @@ bool present(slint::Frame &f, const Status &s)
     f.bars=tools::freshSignal(mesh.lastRadio.valid,mesh.lastRadio.at,ticks()) ?
         std::max(1u,(tools::signalPercent(mesh.lastRadio.rssi,mesh.lastRadio.snr)+19)/20) : 0;
     f.language = unsigned(language());
+#ifdef M9_SIM_TEST
+    if(emuForceFrame) f.count=1;
+#endif
     return display.render(f);
 }
 

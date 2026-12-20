@@ -42,7 +42,10 @@ struct Frame {
 };
 static_assert(sizeof(Marker) == 12 && sizeof(Frame) == (sizeof(void *) == 4 ? 724 : 864));
 
-extern "C" void *m9_create();
+using CopyRow = void (*)(void *, unsigned, unsigned, unsigned);
+// Full-width, four-byte-aligned row of 320 red samples in the range 0..31.
+using RedLineWriter = void (*)(void *, unsigned, const uint8_t *);
+extern "C" void *m9_create(CopyRow, RedLineWriter);
 using LineWriter = void (*)(void *, unsigned, unsigned, const uint16_t *, unsigned);
 extern "C" bool m9_render(void *, const Frame *, void *, LineWriter);
 } // namespace flipctl::slint

@@ -32,6 +32,14 @@ Darwin) set -- "$@" -framework CoreFoundation -framework AppKit -framework Secur
 *) set -- "$@" -lpthread -ldl ;;
 esac
 "${CXX:-c++}" -std=c++20 "$@" -o "$out/m9"
+if [ -n "${M9_FULL_STEPS:-}" ]; then
+	exec "$out/m9" "$out/frames/full"
+fi
+M9_FULL_STEPS=192 "$out/m9" "$out/frames/full"
+if [ -n "${M9_LIST_STEPS:-}" ]; then
+	exec "$out/m9" "$out/frames/lists"
+fi
+M9_LIST_STEPS=128 "$out/m9" "$out/frames/lists"
 M9_CHAT_TEST=1 "$out/m9" "$out/frames"
 M9_INVITE_DEMO=send "$out/m9" "$out/frames/sender"
 M9_INVITE_DEMO=receive "$out/m9" "$out/frames/receiver"

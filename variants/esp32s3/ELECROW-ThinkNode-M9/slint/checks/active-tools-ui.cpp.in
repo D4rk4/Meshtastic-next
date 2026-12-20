@@ -22,7 +22,7 @@ bool key(Mesh &, uint32_t) { return false; }
 void draw(slint::ListFrame &) {}
 const char *summary() { return "Ready"; }
 }
-extern "C" void *m9_create() { static int display; return &display; }
+extern "C" void *m9_create(slint::CopyRow, slint::RedLineWriter) { static int display; return &display; }
 extern "C" bool m9_render(void *, const slint::Frame *frame, void *target, slint::LineWriter write)
 {
     rendered.clear();

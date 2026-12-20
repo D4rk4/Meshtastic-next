@@ -152,6 +152,57 @@ struct Raster {
         for (int y = std::max(0, y0); y < std::min(181, y1); ++y)
             changed[36 + y] |= mask;
     }
+    static uint8_t packAligned8(const uint16_t *src)
+    {
+        // Threshold two RGB565 red fields at once. Mask the high bit before adding to avoid inter-lane carry.
+        const auto pair = [](const uint16_t *p) {
+            uint32_t v;
+            __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 4);
+            return (v & ((v & 0x7fff7fffU) + 0x30003000U) & 0x80008000U) >> 15;
+        };
+        auto bits = pair(src) | (pair(src + 2) << 2) | (pair(src + 4) << 4) | (pair(src + 6) << 6);
+        if constexpr (std::endian::native == std::endian::little)
+            return bits | (bits >> 15);
+        else
+            return (bits << 1) | (bits >> 16);
+    }
+
+    void pack(unsigned y, unsigned start, const uint16_t *src, unsigned len)
+    {
+        unsigned i = 0;
+        for (; i < len && (start + i) % 8; ++i)
+            put(start + i, y, (src[i] >> 11) >= 26);
+        if (i < len && (reinterpret_cast<uintptr_t>(src + i) & 3) == 0) {
+            for (; i + 8 <= len; i += 8)
+                store((start + i) / 8, y, packAligned8(src + i));
+        } else {
+            for (; i + 8 <= len; i += 8) {
+                uint8_t packed = 0;
+                for (int bit = 0; bit < 8; ++bit)
+                    packed |= ((src[i + bit] >> 11) >= 26) << bit;
+                store((start + i) / 8, y, packed);
+            }
+        }
+        for (; i < len; ++i)
+            put(start + i, y, (src[i] >> 11) >= 26);
+    }
+
+    void redLine(unsigned y, const uint8_t *line)
+    {
+        // Adding six sets bit 5 at red >= 26. Gather the eight threshold bits into one byte.
+        for (unsigned x = 0; x < 40; ++x) {
+            uint32_t lo, hi;
+            __builtin_memcpy(&lo, __builtin_assume_aligned(line + x * 8, 4), 4);
+            __builtin_memcpy(&hi, __builtin_assume_aligned(line + x * 8 + 4, 4), 4);
+            if constexpr (std::endian::native == std::endian::big) {
+                lo = __builtin_bswap32(lo);
+                hi = __builtin_bswap32(hi);
+            }
+            const uint32_t flags = (((lo + 0x06060606U) >> 5) & 0x01010101U) | (((hi + 0x06060606U) >> 1) & 0x10101010U);
+            store(x, y, (flags * 0x01020408U) >> 24);
+        }
+    }
+
     void store(unsigned column, unsigned y, uint8_t value)
     {
         if (bits[y][column] == value)
@@ -167,8 +218,11 @@ struct Raster {
     }
     void expand(unsigned y, uint16_t *row, unsigned start = 0, unsigned length = 320) const
     {
+        const auto pair = [](uint16_t *out, const uint16_t *in) {
+            __builtin_memcpy(__builtin_assume_aligned(out, 4), __builtin_assume_aligned(in, 4), 4);
+        };
         if (map && y >= 36 && y < 217) {
-            static constexpr auto pairs = [] {
+            alignas(4) static constexpr auto pairs = [] {
                 std::array<std::array<uint16_t, 2>, 256> table{};
                 for (unsigned i = 0; i < table.size(); ++i)
                     table[i] = {MapPixels::palette[i & 15], MapPixels::palette[i >> 4]};
@@ -178,15 +232,54 @@ struct Raster {
             unsigned i = 0;
             if ((start & 1) && length)
                 row[i++] = map->pixel(start, y - 36);
-            for (; i + 1 < length; i += 2)
-                std::memcpy(row + i, pairs[src[(start + i) / 2]].data(), sizeof(uint16_t) * 2);
+            if (i + 1 < length && (reinterpret_cast<uintptr_t>(row + i) & 3) == 0) {
+                for (; i + 1 < length; i += 2)
+                    pair(row + i, pairs[src[(start + i) / 2]].data());
+            } else {
+                for (; i + 1 < length; i += 2)
+                    std::memcpy(row + i, pairs[src[(start + i) / 2]].data(), sizeof(uint16_t) * 2);
+            }
             if (i < length)
                 row[i] = map->pixel(start + i, y - 36);
             if (overlay)
                 overlay->paint(y - 36, start, start + length, row);
         } else {
-            for (unsigned x = start; x < start + length; ++x)
-                row[x - start] = bool(bits[y][x >> 3] & (1u << (x & 7))) != inverted ? 0xfc00 : 0x0000;
+            alignas(4) static constexpr auto quads = [] {
+                std::array<std::array<uint16_t, 4>, 16> table{};
+                for (unsigned i = 0; i < table.size(); ++i)
+                    for (unsigned bit = 0; bit < 4; ++bit)
+                        table[i][bit] = i & (1u << bit) ? 0xfc00 : 0;
+                return table;
+            }();
+            const auto *src = bits[y];
+            unsigned x = start;
+            const auto end = start + length;
+            const uint8_t flip = inverted ? 0xff : 0;
+            auto emit = [&](unsigned column) {
+                row[column - start] = (src[column >> 3] ^ flip) & (1u << (column & 7)) ? 0xfc00 : 0;
+            };
+            while (x < end && (x & 7))
+                emit(x++);
+            if (x + 8 <= end && (reinterpret_cast<uintptr_t>(row + (x - start)) & 3) == 0) {
+                auto *dst = row + (x - start);
+                for (; x + 8 <= end; x += 8, dst += 8) {
+                    const uint8_t v = src[x >> 3] ^ flip;
+                    const auto *lo = quads[v & 15].data();
+                    const auto *hi = quads[v >> 4].data();
+                    pair(dst, lo);
+                    pair(dst + 2, lo + 2);
+                    pair(dst + 4, hi);
+                    pair(dst + 6, hi + 2);
+                }
+            } else {
+                for (; x + 8 <= end; x += 8) {
+                    const uint8_t v = src[x >> 3] ^ flip;
+                    std::memcpy(row + (x - start), quads[v & 15].data(), 8);
+                    std::memcpy(row + (x - start) + 4, quads[v >> 4].data(), 8);
+                }
+            }
+            while (x < end)
+                emit(x++);
         }
     }
 };

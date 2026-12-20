@@ -1,21 +1,31 @@
 // Native keyboard controller, Slint, icons and MeshWork on a memory LCD.
 #include "lgfx/utility/lgfx_qrcode.h"
+#ifdef M9_ESP_EMU
+#include "esp-emu.h"
+#else
 #include "../../FlipCtl.cpp"
 #include "file-source.h"
+#endif
 #include "invite-peers.h"
 #include "../Tools.h"
 #include "zeta-route.h"
 #include <cassert>
-#include <fstream>
 #include <chrono>
+#ifndef M9_ESP_EMU
+#include <fstream>
 #include <filesystem>
+#endif
 
 using namespace flipctl;
 static uint32_t now;
 uint32_t flipctl::ticks() { return now; }
 struct TestMesh final : Mesh {
     FileSource *file = nullptr;
+#ifdef M9_ESP_EMU
+    FileSource world{"world"};
+#else
     FileSource world{std::getenv("M9_BASEMAP") ? std::getenv("M9_BASEMAP") : "../maps/world/gmapbmap.img"};
+#endif
     std::unique_ptr<carto::MapSet> maps;
     unsigned totalReads = 0, totalBytes = 0;
     geo::View camera;
@@ -177,8 +187,8 @@ struct TestMesh final : Mesh {
         totalBytes += file->bytes + world.bytes;
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         if (!stress)
-            printf("%s Z%d: %u reads, %u bytes, %lld us (host)\n", maps->title(), camera.zoom(),
-                   file->reads + world.reads, file->bytes + world.bytes, (long long)us.count());
+            printf("%s Z%d: %u reads, %u bytes, %u us\n", maps->title(), camera.zoom(),
+                   file->reads + world.reads, file->bytes + world.bytes, unsigned(us.count()));
         carto::legend(pixels, camera);
         return true;
     }
@@ -214,20 +224,47 @@ struct TestMesh final : Mesh {
 #include "standalone-scenarios.inc"
 #include "screen-chaos.h"
 #include "tool-replay.h"
+#include "status-lcd.h"
+#include "list-replay.inc"
+#include "full-replay.inc"
+#ifdef M9_ESP_EMU
+#include "esp-bench.inc"
+#include "map-dynamic.h"
+#endif
 
-int main(int argc, char **argv)
+static int replayM9(int argc, const char **argv)
 {
     assert(argc == 2 || argc == 3);
+#ifndef M9_ESP_EMU
     std::filesystem::create_directories(argv[1]);
-    if(std::getenv("M9_CHAT_TEST")) {
+#endif
+    if (std::getenv("M9_CHAT_TEST")) {
         checkChatScenarios();
         return 0;
     }
     TestMesh mesh;
-    std::array<uint16_t, 320 * 240> pixels{};
+    std::vector<uint16_t> pixels(320 * 240);
+#ifdef M9_ESP_EMU
+    const bool fullReplay = !std::getenv("M9_FULL_STEPS") && !std::getenv("M9_LIST_STEPS") && !std::getenv("M9_INVITE_DEMO") && !std::getenv("M9_WAYPOINT_DEMO");
+    if (fullReplay) {
+        guestBenchmark(mesh, pixels.data());
+        if (std::getenv("M9_BENCH_ONLY"))
+            return 0;
+    }
+    if (argc == 3 && fullReplay) {
+        FileSource source(argv[2]);
+        const auto result = map_dynamic::run(mesh.world, source, 19769, 128);
+        esp_rom_printf("QA DYNAMIC pass=%d frames=%u world=%u detail=%u media=%u error=%s step=%u\n", int(result.passed),
+                       result.frames, result.world, result.detailed, result.mediaFailures, result.error ? result.error : "none",
+                       result.step);
+        assert(result.passed);
+    }
+#endif
     using Clock = std::chrono::steady_clock;
     Clock::time_point started;
     unsigned windows = 0;
+    unsigned statusChecks = 0;
+    bool statusCoverage[std::size(visits)]{};
     uint64_t renderNs = 0, expandNs = 0;
     auto transfer = [&](const Raster &frame) {
         const auto rendered = Clock::now();
@@ -241,11 +278,21 @@ int main(int argc, char **argv)
             bytes += w * h * 2;
         });
         expandNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - rendered).count();
+#ifdef M9_ESP_EMU
+        static unsigned frames;
+        if (++frames % 100 == 0) {
+            esp_rom_printf("QA progress %u stack=%u\n", frames, uxTaskGetStackHighWaterMark(nullptr));
+            delay(1);
+        }
+        if (frames == 1)
+            for (unsigned y = 0; y < 240; ++y)
+                frame.expand(y, pixels.data() + 320 * y);
+#endif
         // A simulated map background is solid blue under the dynamic markers.
         if (!mesh.file && mesh.panel() == Panel::Map && frame.map) {
             for (int y = 0; y < 181; ++y)
                 for (int x = 0; x < 320; ++x)
-                    assert(frame.map->pixel(x,y) == MapPixels::palette[MapPixels::Lake]);
+                    assert(frame.map->pixel(x, y) == MapPixels::palette[MapPixels::Lake]);
         }
         // The partial transfers must reproduce a full LCD refresh byte for byte.
         for (unsigned y = 0; y < 240; ++y) {
@@ -253,16 +300,30 @@ int main(int argc, char **argv)
             frame.expand(y, full);
             assert(std::equal(full, full + 320, pixels.begin() + 320 * y));
         }
+        if (!mesh.redacted() && !mesh.screenLocked() && !mesh.pairing()) {
+            const bool populated = hasStatusFields(pixels.data());
+            if (!populated)
+                std::fprintf(stderr, "Missing status page=%u step=%u\n", unsigned(lastScreen), statusChecks);
+            assert(populated);
+            statusCoverage[unsigned(lastScreen)] = true;
+            ++statusChecks;
+        }
         return bytes;
     };
-    auto step = [&](uint32_t key = 0, bool held = false) {
+    auto step = [&](uint32_t key = 0, bool held = false, bool force = true) {
         now += 50;
         started = Clock::now();
-        const auto *frame = update(mesh, {key, held}, true);
+        const auto *frame = update(mesh, {key, held}, force);
+        if (!force && !frame)
+            return 0u;
         assert(frame);
         return transfer(*frame);
     };
     auto save = [&](const char *name) {
+#ifdef M9_ESP_EMU
+        esp_rom_printf("QA frame %s\n", name);
+        if(captureSelected(name)) captureLcd(name,pixels.data());
+#else
         std::ofstream out(std::filesystem::path(argv[1]) / (std::string(name) + ".ppm"), std::ios::binary);
         out << "P6\n320 240\n255\n";
         for (uint16_t p : pixels) {
@@ -272,9 +333,46 @@ int main(int argc, char **argv)
         }
         assert(out.good());
         std::printf("%s\n", name);
+#endif
     };
+#ifdef M9_ESP_EMU
+    step();
+#else
     assert(step() == 320 * 240 * 2);
+#endif
     save("home");
+    const bool full = std::getenv("M9_FULL_STEPS") != nullptr;
+    if (full || std::getenv("M9_LIST_STEPS")) {
+#ifndef M9_ESP_EMU
+        std::ofstream stream;
+        if (const char *path = std::getenv(full ? "M9_FULL_DUMP" : "M9_LIST_DUMP")) {
+            stream.open(path, std::ios::binary);
+            assert(stream.good());
+        }
+#endif
+        auto record = [&](uint32_t key = 0) {
+            if (full) {
+                emuForceFrame = true;
+                const auto *frame = update(mesh, {key}, true);
+                assert(frame);
+                transfer(*frame);
+                emuForceFrame = false;
+            } else {
+                step(key);
+            }
+#ifndef M9_ESP_EMU
+            if (stream.is_open()) {
+                stream.write(reinterpret_cast<const char *>(pixels.data()), pixels.size() * sizeof(uint16_t));
+                assert(stream.good());
+            }
+#endif
+        };
+        if (full)
+            fullReplayCases(mesh, record, save);
+        else
+            listReplay(mesh, record, save);
+        return 0;
+    }
     if (std::getenv("M9_WAYPOINT_DEMO")) {
         assert(argc==3);
         FileSource source(argv[2]);
@@ -416,7 +514,7 @@ int main(int argc, char **argv)
     mesh.chat.messages.push_back({"01 Hello\n02 Привет\n03 Three\n04 Four\n05 Five\n06 Six\n07 Seven\n08 Eight\n"
                                   "09 Nine\n10 Ten\n11 Eleven\n12 Twelve", false, 11});
     step(Enter, true);
-    std::array<uint16_t, 320 * 240> first{};
+    std::vector<uint16_t> first;
     first = pixels;
     step(Down);
     assert(!std::equal(first.begin(), first.end(), pixels.begin()));
@@ -485,7 +583,9 @@ int main(int argc, char **argv)
         mesh.country = coverage.contains(geo::project(431550000, 191210000)) &&
                        coverage.contains(geo::project(419290000, 192080000));
         mesh.virpazar = mesh.country || center.x < geo::project(422450000, 191700000).x;
+#ifndef M9_ESP_EMU
         std::ofstream(argv[1] + std::string("/region.txt")) << (mesh.country ? "Montenegro" : mesh.virpazar ? "Virpazar" : "Podgorica");
+#endif
         const auto city = mesh.virpazar ? geo::project(422450000, 190975000) : geo::project(424350000, 192600000);
         if (!mesh.country)
             assert(std::abs(center.x - city.x) < 0.0005 && std::abs(center.y - city.y) < 0.0005);
@@ -607,11 +707,11 @@ int main(int argc, char **argv)
             save(name);
         }
         assert(mesh.mapDraws == draws + 1);
-        printf("Fleet: 180 frames, 1 background, %llu average SPI pixel bytes after first frame\n",
-               (unsigned long long)(bytes / 179));
+        printf("Fleet: 180 frames, 1 background, %u average SPI pixel bytes after first frame\n",
+               unsigned(bytes / 179));
 
-        printf("Fleet CPU: %llu us render, %llu us expand, %u windows\n",
-               (unsigned long long)(renderNs / 1000), (unsigned long long)(expandNs / 1000), windows);
+        printf("Fleet CPU: %u us render, %u us expand, %u windows\n",
+               unsigned(renderNs / 1000), unsigned(expandNs / 1000), windows);
 
         // A pending follow request must not jump to the center of the IMG.
         const auto manual = mesh.camera.origin();
@@ -658,7 +758,7 @@ int main(int argc, char **argv)
                 now += 1950; // the regular key step below advances another 50 ms
                 place(10, fix.latitude_i, fix.longitude_i);
                 mesh.peers.at(10).motion.observe(fix, now, true);
-                const uint32_t key = i == 0 ? MAP_KEY : i == pan ? Right : i == resume ? 'C' : 0;
+                const uint32_t key = i == 0 ? uint32_t(MAP_KEY) : i == pan ? uint32_t(Right) : i == resume ? 'C' : 0;
                 pixelBytes += step(key);
                 const auto at = mesh.camera.pixel(geo::project(fix.latitude_i, fix.longitude_i));
                 if (i == pan) {
@@ -684,11 +784,11 @@ int main(int argc, char **argv)
                 assert(pixelBytes < 25000000);
             printf("IMG cache: %u hits / %u requests\n", mesh.maps->hits(), mesh.maps->requests());
             assert(mesh.mapDraws - renderStart <= route.frames - (resume - pan) + 1);
-            printf("Follow GPS: %.0f m, %d fixes, %u redraws, %u reads (%u bytes), %llu LCD bytes\n",
+            printf("Follow GPS: %.0f m, %d fixes, %u redraws, %u reads (%u bytes), %u LCD bytes\n",
                    route.distance.back(), route.frames, mesh.mapDraws - renderStart, mesh.totalReads, mesh.totalBytes,
-                   (unsigned long long)pixelBytes);
-            printf("Route CPU: %llu us render, %llu us expand, %u windows\n",
-                   (unsigned long long)(renderNs / 1000), (unsigned long long)(expandNs / 1000), windows);
+                   unsigned(pixelBytes));
+            printf("Route CPU: %u us render, %u us expand, %u windows\n",
+                   unsigned(renderNs / 1000), unsigned(expandNs / 1000), windows);
         }
         mesh.maps.reset();
         mesh.file = nullptr;
@@ -702,4 +802,36 @@ int main(int argc, char **argv)
     };
     exerciseScreens(mesh, step, save, idle, argc == 3 ? argv[2] : nullptr);
     replayTools(mesh, step, save, idle);
+    for (bool seen : statusCoverage)
+        assert(seen);
+    printf("Status fields: %u visible frames across %u pages\n", statusChecks, unsigned(std::size(statusCoverage)));
+    return 0;
 }
+
+#ifdef M9_ESP_EMU
+void m9EmuTest()
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setenv("TZ", "CET-1", 1);
+    tzset();
+    esp_rom_printf("QA boot psram=%u\n", ESP.getFreePsram());
+    emuCase();
+    assert(LittleFS.begin(false));
+    SPI.begin(40, 38, 47, 48);
+    bool mounted = SD.begin(48, SPI, 20000000, "/sd", 8, false);
+    esp_rom_printf("QA sd=%d\n", int(mounted));
+    const char *args[] = {"esp-emu", "uart", "/Garmin/gmapsupp.img"};
+    const auto result = replayM9(mounted ? 3 : 2, args);
+    assert(result == 0);
+    esp_rom_printf("QA final sd=%d heap=%u psram=%u stack=%u\n", int(mounted), ESP.getFreeHeap(), ESP.getFreePsram(),
+                   uxTaskGetStackHighWaterMark(nullptr));
+    esp_rom_printf("M9_QA_COMPLETE\n");
+    for (;;)
+        delay(1000);
+}
+#else
+int main(int argc, const char **argv)
+{
+    return replayM9(argc, argv);
+}
+#endif

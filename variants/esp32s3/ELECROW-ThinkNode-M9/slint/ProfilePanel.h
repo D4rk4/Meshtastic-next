@@ -982,7 +982,7 @@ class ProfilePanel
             if (result.state != WifiScanResult::State::Ready || !n)
                 return true;
             if (scanIndex >= n)
-                scanIndex = 0;
+                scanIndex = n - 1;
             if (k.code == Up || k.code == Down)
                 scanIndex = (scanIndex + (k.code == Up ? n - 1 : 1)) % n;
             else if (k.code == Enter || k.code == Right) {
@@ -1036,10 +1036,8 @@ class ProfilePanel
         return true;
     }
     void draw(slint::ListFrame &p) const { drawProfile(p); }
-    bool animate(uint32_t now) const
-    {
-        return mode == Mode::Scan ? scanPending && now - painted >= 500 : moving && now - painted >= 200;
-    }
+    bool scanDue(uint32_t now) const { return mode == Mode::Scan && scanPending && now - painted >= 500; }
+    bool animate(uint32_t now) const { return mode == Mode::List && moving && now - painted >= 200; }
     void paint(Raster &r) const
     {
         if (mode != Mode::List || feedback)

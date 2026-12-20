@@ -29,19 +29,7 @@ class Display
                                                         : MapPixels::Ink);
             }
         } else {
-            unsigned i = 0;
-            while (i < len && (start + i) % 8) {
-                out.put(start + i, y, (src[i] >> 11) >= 26);
-                ++i;
-            }
-            for (; i + 8 <= len; i += 8) {
-                uint8_t packed = 0;
-                for (int bit = 0; bit < 8; ++bit)
-                    packed |= ((src[i + bit] >> 11) >= 26) << bit;
-                out.store((start + i) / 8, y, packed);
-            }
-            for (; i < len; ++i)
-                out.put(start + i, y, (src[i] >> 11) >= 26);
+            out.pack(y, start, src, len);
         }
     }
 
@@ -55,7 +43,15 @@ class Display
         if (!mem)
             return false;
         pixels = new (mem) Raster{};
-        handle = m9_create();
+        handle = m9_create(
+            [](void *context, unsigned from, unsigned to, unsigned height) {
+                auto &out = *static_cast<Raster *>(context);
+                // The first four bytes belong to the controller's icon, which stays in its slot.
+                for (unsigned y = 0; y < height; ++y)
+                    for (unsigned x = 4; x < 40; ++x)
+                        out.store(x, to + y, out.bits[from + y][x]);
+            },
+            [](void *context, unsigned y, const uint8_t *line) { static_cast<Raster *>(context)->redLine(y, line); });
         if (!handle) {
             heap_caps_free(pixels);
             pixels = nullptr;

@@ -17,7 +17,7 @@ template <class Step, class Save> void profileScreens(TestMesh &mesh, Step step,
     };
     auto mqtt = [&] {
         start(3);
-        down(3);
+        down(2);
         step(Enter);
     };
     auto edit = [&](const char *v) {

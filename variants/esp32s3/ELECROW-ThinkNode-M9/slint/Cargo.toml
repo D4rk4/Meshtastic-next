@@ -8,13 +8,18 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-slint = { version = "=1.17.1", default-features = false, features = ["compat-1-2", "libm", "unsafe-single-threaded", "renderer-software"] }
+slint = { version = "=1.17.1", default-features = false, features = [
+  "compat-1-2",
+  "libm",
+  "unsafe-single-threaded",
+  "renderer-software",
+] }
 
 [build-dependencies]
 slint-build = "=1.17.1"
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 3
 codegen-units = 1
 lto = true

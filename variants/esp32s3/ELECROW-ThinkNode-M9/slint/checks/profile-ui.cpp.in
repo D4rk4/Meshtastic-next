@@ -398,6 +398,235 @@ static void wifiScanUi()
     assert(!m.scanning);
 }
 
+static void wifiScanShrinksSelection()
+{
+    TestMesh m;
+    m.seedProfiles();
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    assert(panel.key({Enter}) && m.scanning);
+    m.testScan = {WifiScanResult::State::Ready,
+                  {{"first", WifiProfile::Method::Open, -30},
+                   {"second", WifiProfile::Method::Peap, -40},
+                   {"third", WifiProfile::Method::Personal, -50}}};
+    assert(panel.key({Down}) && panel.key({Down}));
+    m.testScan.networks.pop_back();
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(f.selected == 1 && std::string(f.titles[f.selected]) == "second");
+    }
+    assert(panel.key({Enter}) && !m.scanning);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(std::string(f.details[1]) == "PEAP" && std::string(f.details[2]) == "second");
+    }
+}
+
+static void wifiScanLimit()
+{
+    TestMesh m;
+    m.seedProfiles();
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    assert(panel.key({Enter}) && m.scanning);
+    m.testScan = {WifiScanResult::State::Ready, {{"", WifiProfile::Method::Open, -20},
+                                               {std::string(33, 'x'), WifiProfile::Method::Peap, -21},
+                                               {"invalid", WifiProfile::Method(255), -22}}};
+    for (unsigned i = 0; i < 27; ++i)
+        m.testScan.networks.push_back({"AP" + std::to_string(i), WifiProfile::Method::Peap, -40});
+    assert(panel.key({Up}));
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(f.selected == 5 && std::string(f.titles[f.selected]) == "AP23");
+    }
+    assert(panel.key({Enter}) && !m.scanning);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(std::string(f.details[1]) == "PEAP" && std::string(f.details[2]) == "AP23");
+    }
+}
+
+static void wifiCaUi()
+{
+    TestMesh m;
+    m.seedProfiles();
+    seedWifi(m, 1);
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(panel.key({Down}));
+    auto check = [&](const char *expected) {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(f.selected == 3 && std::string(f.titles[3]) == "CA certificate" && std::string(f.details[3]) == expected);
+    };
+    check("Built-in bundle");
+    assert(panel.key({Enter}));
+    check("Saved CA");
+    assert(panel.key({Enter}));
+    check("SD /wifi-ca.pem");
+    assert(panel.key({Enter}));
+    check("Built-in bundle");
+    assert(!m.enterpriseWrites);
+}
+
+static void wifiMethodsUi()
+{
+    TestMesh m;
+    m.seedProfiles();
+    seedWifi(m, 1);
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    auto check = [&](const char *method, const char *inner) {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        assert(std::string(f.details[1]) == method);
+        if (inner)
+            assert(std::string(f.details[3]) == inner);
+    };
+    assert(panel.key({Down}) && panel.key({Enter}));
+    check("TTLS", "MSCHAPv2");
+    assert(panel.key({Down}) && panel.key({Down}));
+    for (const char *method : {"PAP", "CHAP", "MSCHAP", "MSCHAPv2"}) {
+        assert(panel.key({Enter}));
+        check("TTLS", method);
+    }
+    assert(panel.key({Up}) && panel.key({Up}) && panel.key({Enter}));
+    check("Open network", nullptr);
+    assert(panel.key({Enter}));
+    check("Personal", nullptr);
+    assert(panel.key({Enter}));
+    check("PEAP", nullptr);
+    assert(!m.enterpriseWrites);
+}
+
+static void wifiStoredCaGuard()
+{
+    TestMesh m;
+    m.seedProfiles();
+    seedWifi(m, 1);
+    m.testEnterprise.ca = WifiProfile::Ca::Stored;
+    const auto before = m.testEnterprise;
+    ProfilePanel panel(m, ProfilePage::Wifi);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(panel.key({Down}));
+    assert(panel.key({Enter}) && panel.key({Up}) && panel.key({Enter}));
+    for (char c : std::string("mock-string"))
+        assert(panel.key({uint32_t(c)}));
+    assert(panel.key({Enter}) && panel.key({Down}) && panel.key({Down}) && panel.key({Enter}));
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        panel.draw(screen);
+        screen.finish();
+        assert(storage.labels[0] == "Switch away from enterprise before replacing CA");
+    }
+    assert(m.testEnterprise == before && !m.enterpriseWrites);
+}
+
+static void wifiInputLimits()
+{
+    struct InputCase {
+        unsigned row;
+        size_t limit;
+        bool hidden;
+    };
+    for (unsigned variant : {1u, 2u}) {
+        const unsigned offset = variant == 2 ? 1 : 0;
+        const InputCase inputs[] = {{2, wifi_profile::ssidBytes, false},
+                                    {3 + offset, wifi_profile::usernameBytes, false},
+                                    {4 + offset, wifi_profile::identityBytes, false},
+                                    {5 + offset, wifi_profile::domainBytes, false},
+                                    {7 + offset, wifi_profile::passwordBytes, true}};
+        for (const auto &test : inputs) {
+            TestMesh m;
+            m.seedProfiles();
+            seedWifi(m, variant);
+            const auto before = m.testEnterprise;
+            ProfilePanel panel(m, ProfilePage::Wifi);
+            for (unsigned i = 0; i < test.row; ++i)
+                assert(panel.key({Down}));
+            assert(panel.key({Enter}) && panel.key({Backspace, true}));
+            for (size_t i = 0; i < test.limit + 1; ++i)
+                assert(panel.key({'x'}));
+            {
+                std::array<Icon, 6> icons{};
+                slint::ListFrame::Storage storage;
+                slint::Frame f{};
+                slint::ListFrame screen(f, icons, storage);
+                panel.draw(screen);
+                screen.finish();
+                const auto counter = std::to_string(test.limit) + " / " + std::to_string(test.limit);
+                assert(std::string(f.extra) == (test.hidden ? "Private" : counter));
+                assert(storage.labels[0] == std::string(test.limit, test.hidden ? '*' : 'x') + "|");
+                assert(storage.labels[1] == "Message too long");
+            }
+            assert(panel.key({Escape}) && !panel.key({Escape}));
+            assert(m.testEnterprise == before && !m.enterpriseWrites);
+        }
+    }
+}
+
+static void wifiDeepDiscard()
+{
+    TestMesh m;
+    m.seedProfiles();
+    seedWifi(m, 1);
+    const auto before = m.testEnterprise;
+    {
+        ProfilePanel panel(m, ProfilePage::Wifi);
+        for (unsigned i = 0; i < 3; ++i)
+            assert(panel.key({Down}));
+        assert(panel.key({Enter}) && panel.key({Backspace, true}));
+        for (char c : std::string("another-user"))
+            assert(panel.key({uint32_t(c)}));
+        assert(panel.key({Enter}));
+        for (unsigned i = 0; i < 4; ++i)
+            assert(panel.key({Down}));
+        assert(panel.key({Enter}));
+        for (char c : std::string("mock-string"))
+            assert(panel.key({uint32_t(c)}));
+        assert(panel.key({Enter}) && panel.key({Escape}) && panel.key({Escape}));
+        {
+            std::array<Icon, 6> icons{};
+            slint::ListFrame::Storage storage;
+            slint::Frame f{};
+            slint::ListFrame screen(f, icons, storage);
+            panel.draw(screen);
+            assert(std::string(f.extra) == "*  8 / 10" && std::string(f.details[3]) == "New");
+        }
+        assert(panel.key({Escape}) && panel.key({Enter}) && !panel.key({Enter, true}));
+    }
+    assert(m.testEnterprise == before && !m.enterpriseWrites && !m.enterprisePasswordSubmitted);
+    ProfilePanel reopened(m, ProfilePage::Wifi);
+    std::array<Icon, 6> icons{};
+    slint::ListFrame::Storage storage;
+    slint::Frame f{};
+    slint::ListFrame screen(f, icons, storage);
+    reopened.draw(screen);
+    assert(std::string(f.details[3]) == "user" && std::string(f.extra) == "1 / 10");
+}
+
 static void wifiSaveGates()
 {
     TestMesh m;
@@ -513,15 +742,69 @@ static void wifiSetupEntry()
     TestMesh m;
     m.seedProfiles();
     Setup setup(m);
-    auto press = [&](uint32_t key) { assert(setup.key({key})); };
+    auto press = [&](uint32_t key, bool held = false) { assert(setup.key({key, held})); };
     press(Down); press(Down); press(Down); press(Enter);
     press(Down); press(Enter);
-    std::array<Icon, 6> icons{};
-    slint::ListFrame::Storage storage;
-    slint::Frame f{};
-    slint::ListFrame screen(f, icons, storage);
-    setup.draw(screen);
-    assert(std::string(f.heading) == "> Wi-Fi settings");
+    press(Enter);
+    m.testScan = {WifiScanResult::State::Ready, {{"Guest", WifiProfile::Method::Open, -42},
+                                               {"Team", WifiProfile::Method::Personal, -53},
+                                               {"Campus", WifiProfile::Method::Peap, -63}}};
+    press(Down); press(Enter);
+    press(Enter);
+    m.testScan = {WifiScanResult::State::Ready, {{"Guest", WifiProfile::Method::Open, -42},
+                                               {"Team", WifiProfile::Method::Personal, -53},
+                                               {"Campus", WifiProfile::Method::Peap, -63}}};
+    press(Down); press(Down); press(Enter);
+    press(Down); press(Enter);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        setup.draw(screen);
+        assert(std::string(f.heading) == "> Wi-Fi settings" && std::string(f.extra) == "*  2 / 11");
+        assert(f.selected == 1 && std::string(f.titles[1]) == "Network type" && std::string(f.details[1]) == "TTLS");
+        assert(std::string(f.details[2]) == "Campus" && std::string(f.details[3]) == "MSCHAPv2");
+    }
+    for (unsigned i = 0; i < 7; ++i)
+        press(Down);
+    press(Enter);
+    for (char c : std::string("mock-string"))
+        press(c);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        setup.draw(screen);
+        screen.finish();
+        assert(std::string(f.heading) == "> Password" && std::string(f.extra) == "Private");
+        for (unsigned i = 0; i < f.blockCount; ++i)
+            if (f.blocks[i].label)
+                assert(!std::strstr(f.blocks[i].label, "mock-string"));
+    }
+    press(Escape); press(Escape);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        setup.draw(screen);
+        assert(std::string(f.extra) == "Cancel");
+    }
+    press(Enter);
+    assert(!m.enterpriseWrites);
+    press(Enter, true);
+    press(Escape); press(Down); press(Down); press(Enter);
+    {
+        std::array<Icon, 6> icons{};
+        slint::ListFrame::Storage storage;
+        slint::Frame f{};
+        slint::ListFrame screen(f, icons, storage);
+        setup.draw(screen);
+        assert(std::string(f.heading) == "> PIN and locks");
+    }
+    assert(!m.enterpriseWrites && m.testEnterprise.ssid == "test-network");
 }
 
 int main()
@@ -531,6 +814,13 @@ int main()
     enterpriseValidation();
     enterpriseUi();
     wifiScanUi();
+    wifiScanShrinksSelection();
+    wifiScanLimit();
+    wifiCaUi();
+    wifiMethodsUi();
+    wifiStoredCaGuard();
+    wifiInputLimits();
+    wifiDeepDiscard();
     wifiSaveGates();
     wifiScanChaos();
     wifiSetupEntry();

@@ -448,6 +448,7 @@ class Setup
         mode = Mode::List;
         return true;
     }
+    bool scanDue(uint32_t now) const { return profile && profile->scanDue(now); }
     bool animateProfile(uint32_t now) const
     {
         return devicePanel   ? devicePanel->animate(now)

@@ -58,6 +58,7 @@ enum class Page {
 };
 #ifdef M9_SIM_TEST
 Page lastScreen{};
+bool emuForceFrame = false;
 unsigned lastIndex = 0, lastItems = 0;
 unsigned visits[unsigned(Page::PositionEdit) + 1]{};
 #endif
@@ -1090,7 +1091,7 @@ class Screen
                 force = true;
             }
         }
-        if (setup && setup->expireQr(ticks()))
+        if (setup && (setup->expireQr(ticks()) || setup->scanDue(ticks())))
             force = true;
         if (mesh.banner.chat != NO_ID && (!mesh.banner.visible(ticks()) || redacted || mesh.screenLocked() || pairing)) {
             mesh.banner.clear();

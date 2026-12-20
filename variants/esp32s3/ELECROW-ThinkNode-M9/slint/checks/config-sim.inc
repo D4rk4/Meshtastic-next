@@ -108,11 +108,11 @@
     Place homePosition()const override{return saved;}
     bool fixed()const override{return fixedPlace.valid();}
     bool imperial()const override{return us;}
-    IPv4 storedIp{};
+    flipctl::IPv4 storedIp{};
     Connection network{true,true,true,false,true,true,-61,6,"Skadar Lake",{false,{0x2a0200c0,0x00ffffff,0x010200c0,0x09090909}}};
     Connection connection()const override{return network;}
-    IPv4 networkAddress()const override{return storedIp;}
-    bool storeAddress(const IPv4 &value)override{
+    flipctl::IPv4 networkAddress()const override{return storedIp;}
+    bool storeAddress(const flipctl::IPv4 &value)override{
         if(!saveOk||settingsLocked||!value.valid())return false;
         storedIp=value;return true;
     }

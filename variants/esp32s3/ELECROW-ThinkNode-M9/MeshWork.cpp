@@ -12,6 +12,7 @@
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
 #include <Preferences.h>
 #include <esp_random.h>
+#include <nvs.h>
 #else
 #include <random>
 #endif
@@ -753,13 +754,20 @@ void open(Mesh &mesh)
     if (!c.initialized) {
         c.initialized = true;
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
-        Preferences prefs;
-        if (prefs.begin("meshwork", true)) {
-            const auto saved = prefs.getULong64("gateway", 0);
-            c.gateway = saved >> 32;
-            c.keyHash = uint32_t(saved);
-            prefs.end();
+        // A new M9 has no MeshWork namespace. Read without creating one on first launch.
+        nvs_handle_t handle;
+        uint64_t saved = 0;
+        auto result = nvs_open("meshwork", NVS_READONLY, &handle);
+        if (result == ESP_OK) {
+            result = nvs_get_u64(handle, "gateway", &saved);
+            nvs_close(handle);
         }
+        if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
+            c.initialized = false;
+            return fail("Cannot read gateway");
+        }
+        c.gateway = saved >> 32;
+        c.keyHash = uint32_t(saved);
 #endif
     }
     if (c.gateway && c.keyHash != fingerprint(mesh, c.gateway)) {

@@ -7,6 +7,35 @@ int main()
 {
     using namespace flipctl;
     Raster display{};
+    // Exhaust both halfword lanes and both alignments, including incomplete leading/trailing bytes.
+    alignas(4) uint16_t input[322];
+    for (unsigned v = 0; v <= UINT16_MAX; ++v) {
+        for (unsigned i = 0; i < 34; ++i)
+            input[i] = uint16_t(v + i * 0x61d7);
+        const unsigned start = (v >> 1) & 7, offset = v & 1;
+        const unsigned length = 24 + ((v >> 4) & 7);
+        display.begin(false);
+        display.pack(0, start, input + offset, length);
+        for (unsigned i = 0; i < length; ++i)
+            assert(bool(display.bits[0][(start+i)/8] & (1u << ((start+i)%8))) == (input[offset+i] >= 0xd000));
+        display.begin(false);
+        display.pack(0, start, input + offset, length);
+        assert(display.changed[0] == 0);
+    }
+    // Exercise every possible packed byte in every column with mixed threshold values.
+    alignas(4) uint8_t samples[320];
+    for (unsigned pattern = 0; pattern < 256; ++pattern) {
+        for (unsigned x = 0; x < 320; ++x) {
+            const bool amber = (pattern + x / 8) & (1u << (x % 8));
+            samples[x] = amber ? 26 + x % 6 : 25 - x % 26;
+        }
+        display.redLine(0, samples);
+        for (unsigned i = 0; i < 40; ++i)
+            assert(display.bits[0][i] == uint8_t(pattern + i));
+        display.begin(false);
+        display.redLine(0, samples);
+        assert(display.changed[0] == 0);
+    }
     MapPixels map{};
     uint16_t line[320]{};
     for (unsigned y = 0; y < 240; ++y) {
@@ -16,6 +45,27 @@ int main()
         for (unsigned x = 0; x < 320; ++x)
             assert(line[x] == ((x + y) % 3 == 0 ? 0xfc00 : 0));
     }
+    // Odd starting columns, short tails and inverted themes must match the full LCD.
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        for (unsigned i = 0; i < 40; ++i)
+            display.store(i, 0, uint8_t(byte+i));
+        for (bool reverse : {false,true}) {
+            display.setInverted(reverse);
+            for (unsigned offset=0;offset<8;++offset)
+                for(unsigned length=0;length<=24;++length) {
+                    uint16_t span[26]{};
+                    span[0]=span[length+1]=0x1234;
+                    display.expand(0,span+1,offset,length);
+                    for(unsigned i=0;i<length;++i) {
+                        const unsigned x=i+offset;
+                        const bool ink=bool((byte+x/8) & (1u<<(x&7)));
+                        assert(span[i+1]==(ink!=reverse?0xfc00:0));
+                    }
+                    assert(span[0]==0x1234 && span[length+1]==0x1234);
+                }
+        }
+    }
+    display.setInverted(false);
     display.map = &map;
     for (unsigned y = 0; y < 181; ++y) {
         for (unsigned x = 0; x < 320; ++x)
@@ -23,6 +73,21 @@ int main()
         display.expand(y + 36, line);
         for (unsigned x = 0; x < 320; ++x)
             assert(line[x] == MapPixels::palette[(x + y) % 16]);
+    }
+    // Map spans may start on either nibble and write to an unaligned RGB565 pair.
+    for (unsigned start = 0; start < 320; ++start) {
+        for (unsigned offset : {0, 1}) {
+            for (unsigned length : {0u, 1u, 3u, 5u, 320u - start}) {
+                if (start + length > 320)
+                    continue;
+                alignas(4) uint16_t span[323]{};
+                span[offset] = span[length + 1 + offset] = 0x1234;
+                display.expand(36, span + 1 + offset, start, length);
+                for (unsigned i = 0; i < length; ++i)
+                    assert(span[i + 1 + offset] == map.pixel(i + start, 0));
+                assert(span[offset] == 0x1234 && span[length + 1 + offset] == 0x1234);
+            }
+        }
     }
     assert(decodeKey(0x82).code == HOME_KEY && decodeKey(0x85).code == MAP_KEY);
     assert(decodeKey(0xa3).code == Enter && decodeKey(0xa3).held && decodeKey(0xff).code == 0);

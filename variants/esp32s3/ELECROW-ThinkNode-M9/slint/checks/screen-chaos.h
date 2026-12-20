@@ -76,7 +76,7 @@ void exerciseScreens(TestMesh &mesh, Step step, Save save, Idle idle, const char
             std::fprintf(stderr, "Missing controller page %u\n", i);
         assert(visits[i]);
     }
-    printf("FlipCTL: %zu/%zu pages + pairing and lock\n", std::size(visits), std::size(visits));
+    printf("FlipCTL: %u/%u pages + pairing and lock\n", unsigned(std::size(visits)), unsigned(std::size(visits)));
 
     const auto count = Chaos::setting("M9_CHAOS_STEPS", 1000);
     Chaos chaos(Chaos::setting("M9_CHAOS_SEED", 0x4d39));

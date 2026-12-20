@@ -76,7 +76,7 @@ static uint32_t markerCount, focused;
 static std::string legend;
 static int mode;
 
-extern "C" void *m9_create() { return &mode; }
+extern "C" void *m9_create(slint::CopyRow, slint::RedLineWriter) { return &mode; }
 extern "C" bool m9_render(void *, const slint::Frame *f, void *target, slint::LineWriter write)
 {
     const uint16_t pixel = 0xfc00;
