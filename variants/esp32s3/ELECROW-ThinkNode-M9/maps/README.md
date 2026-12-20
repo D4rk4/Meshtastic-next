@@ -1,6 +1,6 @@
 # Montenegro and the built-in world map
 
-This page describes [release **2026.12.20.13**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). See the
+This page describes [release **2026.12.20.14**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for all device controls.
 
 The **Montenegro** profile covers the country in one classic Garmin IMG.

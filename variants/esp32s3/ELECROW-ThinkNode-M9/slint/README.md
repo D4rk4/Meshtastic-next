@@ -1,6 +1,6 @@
 # FlipCTL-Slint on the ThinkNode M9
 
-This page describes [release **2026.12.20.13**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). See the
+This page describes [release **2026.12.20.14**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for the complete controls and settings.
 
 `thinknode_m9-slint` and the compatibility names `thinknode_m9-tft` and

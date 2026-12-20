@@ -23,6 +23,12 @@ void draw(slint::ListFrame &) {}
 const char *summary() { return "Ready"; }
 }
 extern "C" void *m9_create(slint::CopyRow, slint::RedLineWriter) { static int display; return &display; }
+static unsigned releasedDisplays = 0;
+extern "C" void m9_destroy(void *handle)
+{
+    assert(handle);
+    ++releasedDisplays;
+}
 extern "C" bool m9_render(void *, const slint::Frame *frame, void *target, slint::LineWriter write)
 {
     rendered.clear();
@@ -112,6 +118,16 @@ struct TestMesh final : Mesh {
 #include "active-tools-ui.h"
 int main()
 {
+    // A scoped simulator screen must release its display on exit, including chart allocations.
+    {
+        slint::Display scoped;
+        assert(scoped.prepare(slint::Chart));
+        scoped.chartChanged(true);
+        assert(scoped.prepare(slint::Dashboard));
+        assert(scoped.prepare(slint::Chart));
+        scoped.chartChanged(true);
+    }
+    assert(releasedDisplays == 1);
     TestMesh mesh;
     const Raster *lastRaster = nullptr;
     auto step = [&](uint32_t key = 0, bool held = false) {

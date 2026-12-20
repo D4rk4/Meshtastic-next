@@ -527,6 +527,16 @@ pub unsafe extern "C" fn m9_render(display: *mut Display, frame: *const Frame, t
     true
 }
 
+/// # Safety
+/// The host display thread must pass a live handle from m9_create exactly once, after its last frame.
+#[cfg(not(target_os = "none"))]
+#[no_mangle]
+pub unsafe extern "C" fn m9_destroy(display: *mut Display) {
+    let display = Box::from_raw(display);
+    let _ = display.tile.hide();
+    let _ = display.ui.hide();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1354,10 @@ mod tests {
             signal_views(display, &mut pixels);
             randomized_screens(display, &mut pixels);
             check_full_lines(display);
+            let window = Rc::downgrade(&(*display).window);
+            let rows = Rc::downgrade(&(*display).row_window);
+            m9_destroy(display);
+            assert!(window.upgrade().is_none() && rows.upgrade().is_none());
         }
     }
 }

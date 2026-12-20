@@ -34,6 +34,24 @@ class Display
     }
 
   public:
+    Display() = default;
+    Display(const Display &) = delete;
+    Display &operator=(const Display &) = delete;
+
+#if defined(M9_SIM_TEST) && !defined(M9_ESP_EMU)
+    // Host replays also construct scoped screens. The device display lives for the firmware lifetime.
+    ~Display()
+    {
+        if (handle)
+            m9_destroy(handle);
+        if (pixels)
+            heap_caps_free(pixels->map);
+        heap_caps_free(shadow);
+        heap_caps_free(roads);
+        heap_caps_free(pixels);
+    }
+#endif
+
     bool inverted = false;
     bool available()
     {

@@ -8,9 +8,9 @@ Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.c
 
 _ThinkNode M9 mockups with 320 × 240 LCD captures from the ESP32-S3 running in esp-emu. The regional map uses OpenStreetMap data. Positions, network names and radio readings are simulated._
 
-**[Download M9 firmware 2026.12.20.13](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13)** · **[Open the illustrated user guide](manual/ThinkNode-M9-User-Guide.pdf)** · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
+**[Download M9 firmware 2026.12.20.14](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14)** · **[Open the illustrated user guide](manual/ThinkNode-M9-User-Guide.pdf)** · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
 
-## What's new in 2026.12.20.13
+## What's new in 2026.12.20.14
 
 - **Join an enterprise Wi-Fi network from the keyboard.** Scan for access points, choose PEAP or TTLS and check your connection on the M9.
 - **Move through long node lists faster.** FlipCTL updates the selection and signal readings separately. It also redraws Home, Nodes and Settings faster than the stock MUI components in our [emulator comparison](#rendering-performance).
@@ -18,7 +18,7 @@ _ThinkNode M9 mockups with 320 × 240 LCD captures from the ESP32-S3 running in 
 
 ## Install or update
 
-Download the **ThinkNode M9 ZIP** from the [release](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.13). Check the ZIP against `SHA256SUMS`, extract it into its own directory and keep the manifest, images and scripts together. Back up your identity keys before flashing. Connect the M9 with a USB data cable and identify its serial port.
+Download the **ThinkNode M9 ZIP** from the [release](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). Check the ZIP against `SHA256SUMS`, extract it into its own directory and keep the manifest, images and scripts together. Back up your identity keys before flashing. Connect the M9 with a USB data cable and identify its serial port.
 
 | Your situation                                     | File and installer                                                  | Effect                                                                                                     |
 | -------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
