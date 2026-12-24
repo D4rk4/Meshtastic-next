@@ -1,6 +1,6 @@
 # FlipCTL-Slint on the ThinkNode M9
 
-This page describes [release **2026.12.20.14**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). See the
+This page describes [release **2026.12.24.10**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.24.10). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for the complete controls and settings.
 
 `thinknode_m9-slint` and the compatibility names `thinknode_m9-tft` and
@@ -138,6 +138,52 @@ The replay uses synthetic positions every second. Live update rates depend
 on the GNSS and mesh reporting intervals.
 See [building a Montenegro, Virpazar or Podgorica IMG](../maps/README.md) for the map profile.
 
+## MeshWork and the microSD cache
+
+### Update a paired gateway
+
+Update the MeshWork radio adapter on the Mac before enabling MW3.2 on the M9. The firmware ZIP contains only the M9 side of the connection. For an existing pair, back up `~/Library/Application Support/meshwork-radio/pair.json` privately. Set `profile` to `mw3.2`, keep `ack` at `all` and preserve both node IDs and keys. Run `python3 -m radio --check` in the adapter environment, then restart the adapter.
+
+A Mac using the old profile ignores requests with a cache identifier. If you need to use that Mac, start the M9 without a card. For a build that can still use regional maps while keeping MeshWork on MW3.1, change `M9_MW32=1` to `M9_MW32=0` in the [Slint build flags](../platformio.ini), leave `M9_MW31=1` in place and rebuild.
+
+On an unpaired M9, open **MeshWork** and press **Enter** to choose a node. Compare the node ID and the full displayed key with the Mac. If they match, press **Right** to select **Connect**, then **Enter**. Resolve any key change with the gateway operator before sending work.
+
+### Read a task or resume a transfer
+
+| Screen                      | Keys and behavior                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| MeshWork home               | **D** toggles the local demo. **N** starts a task. **Left** opens Projects.                                                                                  |
+| New task                    | **Left / Right** chooses a project. **Up** or the diacritic key switches EN/RU. **Enter** sends or queues up to 160 UTF-8 bytes.                             |
+| Task details                | **Up** opens history, **Down** syncs status and **T** lists turns. Use **Left / Right** to select an action, then **Enter**.                                 |
+| Turns                       | Choose a turn with **Up / Down**, then press **Enter** to read it. **Enter** returns to the list. **R** refreshes a stale list.                              |
+| History or result           | Check the estimate in bytes and frames before opening a large reply. **R** syncs a cached result.                                                            |
+| Download                    | **P** pauses the transfer. **Enter** resumes when offered. **Esc** leaves the transfer. Only a confirmed **Stop** interrupts the task.                       |
+| Busy or no reply            | Wait for the countdown. On the waiting screen the M9 retries automatically. If **Retry** appears, **Enter** reuses the request ID.                           |
+| Approvals                   | Read to the end and check the full path. **Deny** is selected initially. **Right** selects **Allow once** for one file read. **Enter** submits the decision. |
+| Link and queue → Open queue | Up to five pending commands stay in RAM. **Enter** sends the selected item. **Delete** removes it locally. Check Tasks before resubmitting work.             |
+
+### Check the cache
+
+The Slint target enables `M9_MW31=1` and `M9_MW32=1`. Open **MeshWork → Link and queue** outside the demo. These ESP32-S3 emulator captures show the same gateway before it has replied.
+
+| MW3.2 · Ready                                                                              | MW3.1 · Off                                                                                |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| ![PSRAM and SD with persistent blocks available](../../../../images/m9/meshwork-ready.png) | ![PSRAM and SD with persistent blocks unavailable](../../../../images/m9/meshwork-off.png) |
+
+**PSRAM / SD** reports the memory used for whole objects and the availability of the microSD block cache. **Ready** can appear with **0 KiB** after a restart. **Go gateway** reports connectivity independently. Use **Sync overview** to request a fresh response.
+
+Block deduplication (DRE) lets the Mac send a reference to bytes the M9 already has. For example, a turn you just read can supply part of the task history. The [decoder](../MeshWorkDreCodec.cpp) checks the referenced bytes. If a block is missing or damaged, the M9 requests the full reply with the same request ID.
+
+The [store](../MeshWorkDreStore.cpp) keeps up to 512 blocks of 20 to 384 bytes in `/meshwork-dre-v1.dat`. The file is at most 221,248 bytes. The local node ID, gateway ID and gateway key identify the cache. A different pair or an invalid header starts a new cache. The M9 ignores incomplete or damaged records on opening. It waits up to 25 ms to acquire the shared SPI lock per access. A card operation can take longer once it has the lock.
+
+**Privacy.** Anyone with the card can read cached conversation fragments. The M9 stores them in plaintext. Keep the card private, even after changing gateways. The cache cannot restore a conversation or a pending command.
+
+### Restore MW3.2
+
+1. If a card fails during use, the M9 detects it on the next cache access. New requests use MW3.1 while the store is unavailable. Whole replies can still be cached in PSRAM.
+2. Wait for writes to finish. Choose **Settings → Right → Storage → Eject SD** before removing the card. Insert a writable card with free space and select **Mount SD**. **Repair SD** may format the card and erase every file.
+3. Return to MeshWork home and open **Link and queue** again. The M9 checks the paired key and retries the cache. If **Off** persists, confirm the card is mounted, the gateway key matches and the card is writable.
+
 ## Wi-Fi and enterprise networks
 
 Open **Settings**, press **Right**, then choose **Wi-Fi and MQTT > Wi-Fi
@@ -246,6 +292,7 @@ From this directory run
 
 ```sh
 sh checks/run.sh
+sh checks/meshwork-wire.sh
 sh checks/run.sh /absolute/path/to/montenegro/gmapsupp.img
 cargo test --locked --lib
 sh checks/simulate.sh
@@ -280,7 +327,7 @@ Set `M9_BASEMAP` to an absolute path to test a world IMG extracted from LittleFS
 Set `M9_BENCH=1` for an optimized host simulator build without sanitizers.
 Route and fleet CPU timings cover the UI update and expansion of changed pixels.
 They exclude the reference-frame comparison, file output and real SPI transfers.
-The default build uses ASan and UBSan. The MeshWork checks also compare against
+The default build uses ASan and UBSan. The wire check exercises MW3, MW3.1 and MW3.2 with an isolated temporary card directory. It covers restart, missing references, card removal, fallback and reopening. The MeshWork checks also compare against
 a saved variant directory if you set `M9_BASE` to its absolute path.
 
 Run `sh checks/speed.sh /absolute/path/to/montenegro/gmapsupp.img` with the
@@ -324,7 +371,7 @@ full-screen and list updates, and captures RGB565 frames under `target/esp-emu/`
 With a card image it also checks waypoint and dynamic map scenarios. Optional
 `M9_REFERENCE_FRAMES`, `M9_REFERENCE_FULL` and `M9_REFERENCE_LISTS` directories
 compare emulator captures pixel-for-pixel with corresponding host PPM frames.
-Emulator timing does not measure the physical SPI bus or LCD.
+This read-only replay cannot exercise persistent writes. The MW3.2 release checks used separate writable FAT copies for cache recovery. Emulator timing does not measure the physical SPI bus or LCD.
 
 On hardware, verify rotation and colors, wake and backlight, pairing and PIN,
 interactive navigation during radio traffic, message delivery, SD reads and

@@ -79,6 +79,7 @@ struct Pending {
     Frame sent{};
     uint32_t busyStarted = 0, busyDuration = 0;
     uint8_t busyOp = 0;
+    bool fullRecovery = false;
     wire::Objects::Saved partial{nullptr, nullptr};
 };
 struct Client {
@@ -234,6 +235,11 @@ bool connected()
     return c.online && (c.demo || elapsed(c.lastSeen) < 120000);
 }
 
+const char *profile()
+{
+    return wire::DRE && objects.dreAvailable() ? "MW3.2" : wire::EXTENDED ? "MW3.1" : "MW3";
+}
+
 void previewRequest();
 
 bool canSend(Mesh &mesh)
@@ -320,8 +326,14 @@ void transmit(Mesh &mesh)
         c.queued = c.failed = false;
         return show(View::Wait);
     }
-    if (resumingBusy && !selectBusyRetry())
-        return fail("Invalid MW3 request");
+    if (resumingBusy) {
+        if (!selectBusyRetry())
+            return fail("Invalid MW3 request");
+    } else if (retry && pending->fullRecovery) {
+        // A paused FULL has no bytes to park until the first fragment arrives.
+        if (!objects.resume(outbound, !objects.fullRequested()))
+            return fail("Invalid MW3 request");
+    }
     if (pending)
         pending->busyDuration = 0;
     queueFrame();
@@ -515,7 +527,7 @@ void previewStart()
     c.preset = "LongFast";
     samples = {
         {42, 1, 5, "Retry after disconnect", "Check retries after a disconnect.",
-         "Found a duplicate start. I can fix one file and run the tests."},
+         "I need to read the queue code to check for duplicate starts."},
         {41, 2, 2, "Cyrillic menu", "Check the M9 labels.", "Testing line breaks and font fallback."},
         {40, 1, 9, "Gateway tests", "Run the gateway tests.", "All 18 tests passed. No missing fragments or repeated commands."},
         {39, 3, 9, "Node report", "Summarize the field network.", "Four nodes heard within the last hour."},
@@ -590,8 +602,7 @@ void previewRequest()
         c.session = {s.id, s.title, s.state, "#" + std::to_string(s.id) + " / " + PROJECTS[s.project - 1]};
         if (c.op == Approval && s.state == 5) {
             c.approval = id;
-            c.body = "Allow this file change?\nMeshwork / Claude Code\ngateway/queue.go   +12  -3\nCheck the command ID before "
-                     "starting. Run the queue tests.";
+            c.body = "Allow MeshWork to read this file once?\n/demo/meshwork/gateway/queue.go";
             return show(View::Review);
         }
         if (c.op == History || c.op == Activity || c.op == Report) {
@@ -607,10 +618,10 @@ void previewRequest()
         }
         if (c.op == Deny || c.op == Stop) {
             s.state = 10;
-            s.answer = c.op == Stop ? "Task stopped." : "Permission denied. No change applied.";
+            s.answer = c.op == Stop ? "Task stopped." : "Permission denied. File was not read.";
         } else if (c.op == Allow || (c.op == Read && s.state == 2 && s.id > 42)) {
             s.state = 9;
-            s.answer = c.op == Allow ? "Fixed the retry check. All 18 tests passed." : "Demo complete. No commands were sent.";
+            s.answer = c.op == Allow ? "Found a duplicate start after reconnect." : "Demo complete. No commands were sent.";
         } else if (c.op == Reply) {
             s.state = 9;
             s.prompt.assign(reinterpret_cast<const char *>(c.frame.bytes + HEADER), c.frame.size - HEADER);
@@ -855,8 +866,16 @@ static void receiveObject(const uint8_t *packet, size_t size)
     }
     if (progress != wire::Progress::Complete || !objects.state() || objects.state() >= std::size(STATES) ||
         !validText(objects.data(), objects.size())) {
+        const bool dreFailure = objects.dreRecovery();
+        if (dreFailure && c.sending >= 0 && size_t(c.sending) < c.outbox.size())
+            c.outbox[c.sending].fullRecovery = true;
         if (c.busy) {
-            c.busyInvalid = objects.parts() && objects.done() == objects.parts();
+            c.busyInvalid = dreFailure || (objects.parts() && objects.done() == objects.parts());
+            if (dreFailure) {
+                c.busyOp = 30;
+                if (c.sending >= 0 && size_t(c.sending) < c.outbox.size())
+                    c.outbox[c.sending].busyOp = c.busyOp;
+            }
             return;
         }
         if (objects.repair(outbound, false)) {
@@ -1062,7 +1081,8 @@ void open(Mesh &mesh)
             c.queued = false;
             return fail("Check gateway key");
         }
-    }
+    } else if (c.gateway && c.pinned != GatewayKey{})
+        objects.openDre(c.own, c.gateway, c.pinned.data());
     if (c.view != View::Wait)
         show(View::Main);
 }
@@ -1133,9 +1153,12 @@ bool key(Mesh &mesh, uint32_t code)
             else if (left || c.index == 3) {
                 c.creating = false;
                 request(mesh, Spaces);
-            } else if (c.index == 4)
+            } else if (c.index == 4) {
+                if (!c.demo && wire::DRE && !objects.dreAvailable() && c.own == mesh.status().own && c.pinned != GatewayKey{} &&
+                    fingerprint(mesh, c.gateway) == c.pinned)
+                    objects.retryDre(c.own, c.gateway, c.pinned.data());
                 show(View::Gateway);
-            else if (c.index == 2)
+            } else if (c.index == 2)
                 newTask(mesh);
             else {
                 c.project = 0;
@@ -1208,6 +1231,7 @@ bool key(Mesh &mesh, uint32_t code)
             c.initialized = true;
             c.gateway = pair.id;
             c.pinned = pair.key;
+            objects.openDre(c.own, c.gateway, c.pinned.data());
             request(mesh, Overview);
         } else if (enter)
             choose(mesh);
@@ -1362,11 +1386,11 @@ void drawView(slint::ListFrame &p)
         const char *status = !c.gateway ? "Setup" : connected() ? "Online" : "No reply";
         p.title("MeshWork", c.demo ? "DEMO / Mac" : "Mac / " + c.preset);
         p.box(5, 39, 310, 47, INK, 5);
-        p.text(13, 44, 114,
-               trStatic(p.language, c.demo           ? "GO GATEWAY"
-                                    : wire::EXTENDED ? "MW3.1 GATEWAY"
-                                                     : "MW3 GATEWAY"),
-               12, AMBER);
+        const char *gateway = c.demo                   ? "GO GATEWAY"
+                              : objects.dreAvailable() ? "MW3.2 GATEWAY"
+                              : wire::EXTENDED         ? "MW3.1 GATEWAY"
+                                                       : "MW3 GATEWAY";
+        p.text(13, 44, 114, trStatic(p.language, gateway), 12, AMBER);
         p.text(13, 60, 114, trStatic(p.language, status), 14, AMBER);
         const char *labels[] = {"Review", "Active", "Queue"};
         for (unsigned i = 0; i < 3; i++) {
@@ -1382,13 +1406,15 @@ void drawView(slint::ListFrame &p)
         break;
     }
     case View::Gateway: {
-        p.title(trStatic(p.language, "Link and queue"), c.demo ? c.preset : (wire::EXTENDED ? "MW3.1 / " : "MW3 / ") + c.preset);
+        p.title(trStatic(p.language, "Link and queue"), c.demo ? c.preset : std::string(profile()) + " / " + c.preset);
         p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
-        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "DRE / PSRAM"};
-        const std::string info[] = {
-            trStatic(p.language, c.tx ? "Enabled" : "Off"), trStatic(p.language, connected() ? "Online" : "No recent reply"),
-            std::to_string(c.outbox.size()) + " / 5",
-            c.demo ? trStatic(p.language, "Demo") : std::to_string((objects.cacheBytes() + 1023) / 1024) + " / 128 KiB"};
+        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "PSRAM / SD"};
+        const std::string info[] = {trStatic(p.language, c.tx ? "Enabled" : "Off"),
+                                    trStatic(p.language, connected() ? "Online" : "No recent reply"),
+                                    std::to_string(c.outbox.size()) + " / 5",
+                                    c.demo ? trStatic(p.language, "Demo")
+                                           : std::to_string((objects.cacheBytes() + 1023) / 1024) + " KiB / " +
+                                                 trStatic(p.language, objects.dreAvailable() ? "Ready" : "Off")};
         for (unsigned i = 0; i < 4; i++) {
             if (!(i % 2))
                 p.box(6, 66 + 20 * i, 308, 20, SHADE);
@@ -1465,7 +1491,7 @@ void drawView(slint::ListFrame &p)
         break;
     }
     case View::Estimate:
-        p.title(trStatic(p.language, c.op == History ? "Task history" : "Result"), "MW3.1");
+        p.title(trStatic(p.language, c.op == History ? "Task history" : "Result"), profile());
         paragraph(p,
                   std::to_string(estimate().bytes) + " B\n" + trStatic(p.language, "Frames without cache") + " " +
                       std::to_string(estimate().frames),
@@ -1474,7 +1500,7 @@ void drawView(slint::ListFrame &p)
         break;
     case View::Paused: {
         const auto wait = busyRemaining();
-        p.title(trStatic(p.language, "Download paused"), "MW3.1");
+        p.title(trStatic(p.language, "Download paused"), profile());
         std::string text = std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
                            trStatic(p.language, "fragments") + "\n";
         if (wait)
@@ -1485,7 +1511,7 @@ void drawView(slint::ListFrame &p)
     }
     case View::Wait: {
         const auto wait = busyRemaining();
-        p.title("MeshWork", c.object ? (wire::EXTENDED ? "MW3.1 / " : "MW3 / ") + nodeId(c.gateway) : nodeId(c.gateway));
+        p.title("MeshWork", c.object ? std::string(profile()) + " / " + nodeId(c.gateway) : nodeId(c.gateway));
         p.row(50, 40, false, icons::Network, trStatic(p.language, "Radio"),
               trStatic(p.language, c.delivered ? "Delivered"
                                    : c.failed  ? "Failed"
@@ -1499,8 +1525,8 @@ void drawView(slint::ListFrame &p)
             p.text(12, 136, 296, retryIn(p.language, wait), 14);
         else if (c.object && objects.parts() && !expired())
             p.text(12, 157, 296,
-                   (wire::EXTENDED ? "MW3.1  " : "MW3  ") + std::to_string(objects.done()) + " / " +
-                       std::to_string(objects.parts()) + " " + trStatic(p.language, "fragments"),
+                   std::string(profile()) + "  " + std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) +
+                       " " + trStatic(p.language, "fragments"),
                    14);
         else
             p.text(12, 157, 296, trStatic(p.language, expired() ? "Retry uses the same request ID." : "Esc leaves this screen."),
@@ -1527,7 +1553,7 @@ void drawView(slint::ListFrame &p)
         p.title(c.op == Turn ? std::string(trStatic(p.language, "Turns")) + " / " + std::to_string(c.turn)
                              : trStatic(p.language, c.op == Activity ? "Activity" : "Task history"),
                 c.cached   ? trStatic(p.language, "Cached / R Sync")
-                : c.object ? (wire::EXTENDED ? "MW3.1 / R Sync" : "MW3 / R Sync")
+                : c.object ? std::string(profile()) + " / R Sync"
                            : trStatic(p.language, STATES[c.taskState]));
         if (c.op == Activity && std::count(c.body.begin(), c.body.end(), '\n') < 6 &&
             wrappedPrefix(c.body, 278, 158) == c.body.size()) {
@@ -1552,7 +1578,7 @@ void drawView(slint::ListFrame &p)
     }
     case View::Result: {
         p.title(trStatic(p.language, "Result"), c.cached   ? trStatic(p.language, "Cached / R Sync")
-                                                : c.object ? (wire::EXTENDED ? "MW3.1 / R Sync" : "MW3 / R Sync")
+                                                : c.object ? std::string(profile()) + " / R Sync"
                                                            : c.session.name);
         bool more = false;
         auto text = visible(c.body, 122, c.line, more);

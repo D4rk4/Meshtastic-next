@@ -28,7 +28,12 @@ namespace wire
 #ifndef M9_MW31
 #define M9_MW31 0
 #endif
+#ifndef M9_MW32
+#define M9_MW32 0
+#endif
 constexpr bool EXTENDED = M9_MW31;
+constexpr bool DRE = M9_MW32 && EXTENDED;
+constexpr uint8_t DRE_HINT = 0x80;
 constexpr uint8_t VERSION = 3, CONTROL = 0x90, ERROR_REPLY = 255;
 constexpr size_t PREFIX = 12, HEADER = 18, BLOCK = 160, MAX_PACKET = 187;
 constexpr bool isObject(uint8_t op)

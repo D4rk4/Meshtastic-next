@@ -1,6 +1,6 @@
 # Montenegro and the built-in world map
 
-This page describes [release **2026.12.20.14**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). See the
+This page describes [release **2026.12.24.10**](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.24.10). See the
 [ThinkNode M9 user guide](../../../../manual/ThinkNode-M9-User-Guide.pdf) for all device controls.
 
 The **Montenegro** profile covers the country in one classic Garmin IMG.
@@ -28,6 +28,14 @@ Up / Down keys between Pan and Zoom. Press **T** or the map key to switch
 between the vector map and the node map.
 Press **L** to open or close the legend. Follow GPS keeps the local fix centered.
 Panning suspends tracking. Press **C** to resume it without changing the zoom.
+
+### Share a card with MeshWork
+
+The regional map and [MeshWork MW3.2](../slint/README.md#meshwork-and-the-microsd-cache) use separate files. Leave at least 256 KiB free for the block cache in addition to the space needed for maps. No regional map is required to use the cache.
+
+**Keep the card private.** MeshWork can save readable conversation fragments in `/meshwork-dre-v1.dat` at the card root. If you want to use microSD for maps without writing MeshWork data, build the Slint target with `M9_MW32=0` and `M9_MW31=1`. This leaves any existing cache file on the card.
+
+Wait for transfers to finish, then choose **Settings → Right → Storage → Eject SD** before removing the card. The world map remains available in LittleFS and MeshWork falls back to MW3.1 on its next cache access. After reinserting the card, choose **Mount SD**, then reopen **MeshWork → Link and queue** to check for **MW3.2** and **Ready**. Avoid **Repair SD** unless you have a backup and intend to format the card.
 
 ### Transfer a regional map over Wi-Fi
 

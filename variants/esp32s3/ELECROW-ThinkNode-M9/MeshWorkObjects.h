@@ -6,6 +6,9 @@
 namespace flipctl::meshwork::wire
 {
 enum class Progress { Ignore, Advanced, Complete, Invalid };
+#if M9_MW32
+class DreStore;
+#endif
 
 class Objects
 {
@@ -16,6 +19,12 @@ class Objects
     uint16_t length = 0;
     uint8_t method = 0, count = 0, received = 0;
     bool full = false, verified = false;
+#if M9_MW32
+    DreStore *dre = nullptr;
+    uint32_t dreOwn = 0, dreGateway = 0;
+    uint8_t dreKey[32]{};
+    bool dreTried = false;
+#endif
 
     bool decode();
     void restart(bool literal);
@@ -27,6 +36,11 @@ class Objects
     Objects &operator=(const Objects &) = delete;
     ~Objects();
     void clear();
+    bool openDre(uint32_t own, uint32_t gateway, const uint8_t *key32);
+    bool retryDre(uint32_t own, uint32_t gateway, const uint8_t *key32);
+    bool dreAvailable() const;
+    bool dreRecovery() const;
+    bool fullRequested() const { return full; }
     size_t cacheBytes() const;
     bool begin(const Frame &plain, Frame &packet, const Frame *retry = nullptr);
     using Saved = std::unique_ptr<Partial, void (*)(Partial *)>;

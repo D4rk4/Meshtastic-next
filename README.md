@@ -8,17 +8,19 @@ Meshtastic Next is an independent fork of [Meshtastic firmware](https://github.c
 
 _ThinkNode M9 mockups with 320 × 240 LCD captures from the ESP32-S3 running in esp-emu. The regional map uses OpenStreetMap data. Positions, network names and radio readings are simulated._
 
-**[Download M9 firmware 2026.12.20.14](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14)** · **[Open the illustrated user guide](manual/ThinkNode-M9-User-Guide.pdf)** · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
+**[Download M9 firmware 2026.12.24.10](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.24.10)** · **[Open the illustrated user guide](manual/ThinkNode-M9-User-Guide.pdf)** · [Prepare a microSD map](variants/esp32s3/ELECROW-ThinkNode-M9/maps/README.md)
 
-## What's new in 2026.12.20.14
+## What's new in 2026.12.24.10
 
-- **Join an enterprise Wi-Fi network from the keyboard.** Scan for access points, choose PEAP or TTLS and check your connection on the M9.
-- **Move through long node lists faster.** FlipCTL updates the selection and signal readings separately. It also redraws Home, Nodes and Settings faster than the stock MUI components in our [emulator comparison](#rendering-performance).
-- **Find instructions by task.** The [user guide](manual/ThinkNode-M9-User-Guide.pdf) explains when to use a feature, which keys to press and what to check if it does not work. Find the controls on page 4, maps on pages 19-24, Wi-Fi on pages 34-39 and installation on page 46. The linked settings index starts on page 50.
+- **MeshWork MW3.2** reuses blocks from previous replies, even after the M9 restarts. On a paired M9, a mounted microSD card enables the cache automatically. Without it, MeshWork uses MW3.1.
+- **Read one exchange at a time.** Open a task and press **T** for Turns. Press **P** to pause a download and **Enter** to resume it. A busy gateway now shows a retry countdown.
+- **Before updating**, [check the Mac adapter and card](#meshwork-on-the-m9). The cache stores readable fragments of conversations on microSD.
+
+The [illustrated guide](manual/ThinkNode-M9-User-Guide.pdf) covers hardware controls on page 4, maps on pages 19-24, Wi-Fi on pages 34-39, MeshWork on pages 43-47 and installation on page 48. The linked reference index starts on page 52.
 
 ## Install or update
 
-Download the **ThinkNode M9 ZIP** from the [release](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.20.14). Check the ZIP against `SHA256SUMS`, extract it into its own directory and keep the manifest, images and scripts together. Back up your identity keys before flashing. Connect the M9 with a USB data cable and identify its serial port.
+Download the **ThinkNode M9 ZIP** from the [release](https://github.com/D4rk4/Meshtastic-next/releases/tag/2026.12.24.10). Check the ZIP against `SHA256SUMS`, extract it into its own directory and keep the manifest, images and scripts together. Back up your identity keys before flashing. Connect the M9 with a USB data cable and identify its serial port.
 
 | Your situation                                     | File and installer                                                  | Effect                                                                                                     |
 | -------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -60,6 +62,23 @@ On the sender, select a private channel, press **Right**, then choose **Share vi
 
 The invite requires PKI and uses a separate application packet. Public and inherited keys are excluded. The QR option remains available for phones.
 
+## MeshWork on the M9
+
+MeshWork lets you start a task on a Mac gateway, read the result and reply from the keyboard. To try the controls locally, open **MeshWork** and press **D**. Press **D** again on the MeshWork home screen to leave the demo.
+
+1. **Update the Mac radio adapter first.** Use a version that supports MW3.2 and select the `mw3.2` profile. A gateway set to `mw3.1` ignores requests carrying a cache identifier. The updated adapter also accepts MW3.1 requests.
+2. **Check the gateway.** On an unpaired M9, open MeshWork and press **Enter**. Select the gateway node and compare all four lines of its public key with the Mac. Only if they match, press **Right** for **Connect**, then **Enter**.
+3. **Open MeshWork → Link and queue.** Check the header and the **PSRAM / SD** row. The number in KiB shows memory used by whole replies. The word after the slash tells you whether the block cache is available.
+
+| MW3.2 with a working card                                               | MW3.1 without the block cache                                       |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| ![Link and queue showing MW3.2 and Ready](images/m9/meshwork-ready.png) | ![Link and queue showing MW3.1 and Off](images/m9/meshwork-off.png) |
+| **Ready** lets the gateway refer to data already on the card.           | **Off** keeps whole replies in PSRAM for the current session.       |
+
+**Ready** describes storage. Check **Go gateway** separately for a recent reply. To restore the cache, use **Settings → Right → Storage → Mount SD**, then reopen **Link and queue** from MeshWork home. See the [MeshWork controls and recovery steps](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md#meshwork-and-the-microsd-cache).
+
+**Card privacy.** The file `/meshwork-dre-v1.dat` contains unencrypted fragments of prompts and replies. Keep the card private. To avoid writing these fragments, start the M9 without a card or build with `M9_MW32=0`.
+
 ## Wi-Fi on a campus or at work
 
 Use Wi-Fi when the M9 needs an IP connection, for example to reach an MQTT broker. Local LoRa messaging and offline maps work without Wi-Fi.
@@ -84,7 +103,7 @@ Median time per update in **esp-emu 1.6.0** on an emulated ESP32-S3 with 8 MiB P
 | Home, full redraw         |       8.86 ms |  11.38 ms |                    22% |
 | Nodes, full redraw        |      12.37 ms |  13.05 ms |                     5% |
 | Settings, full redraw     |       8.47 ms |  10.44 ms |                    19% |
-| Move the selection        |       6.88 ms |   8.36 ms |                    18% |
+| Move the selection        |       6.89 ms |   8.36 ms |                    18% |
 | Update one RSSI reading   |       2.09 ms |   4.48 ms |                    53% |
 | Scroll a list of 70 nodes |       7.07 ms |  17.65 ms |                    60% |
 
@@ -167,7 +186,9 @@ pio run -e thinknode_m9-slint
 
 The build produces firmware in `.pio/build/thinknode_m9-slint/`. The M9 can configure its own region and radio. The [M9 firmware guide](variants/esp32s3/ELECROW-ThinkNode-M9/slint/README.md) covers the keyboard controls, memory layout, alternate build targets and host simulator.
 
-**Verification.** Host tests and ESP32-S3 emulation cover 31 UI pages, pairing, locking, map fallback and a 300-fix GPS replay from Virpazar to Zeta. The screenshots come from esp-emu. The animated route examples use the host simulator. Physical display timing, radio range, enterprise network interoperability and real microSD performance still need verification on an M9.
+**Verification.** Host tests cover MW3, MW3.1 and MW3.2. The ESP32-S3 emulator exercised all 31 UI pages, pairing, locking, map fallback and 300 simulated GPS fixes. It also tested cache recovery after a restart, damaged records and a busy SPI bus. The screenshots come from esp-emu. The animated routes use the host simulator.
+
+**Physical hardware.** This release still needs an M9 check of LoRa and BLE, display timing, card removal and power loss during a write.
 
 ## Credits and license
 

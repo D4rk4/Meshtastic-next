@@ -1,5 +1,9 @@
 #ifdef M9_SLINT
 #include "MeshWorkObjects.h"
+#if M9_MW32
+#include "MeshWorkDreCodec.h"
+#include "MeshWorkDreStore.h"
+#endif
 #include <Crypto.h>
 #include <SHA256.h>
 #include <algorithm>
@@ -17,7 +21,8 @@ namespace
 {
 constexpr size_t OFFSET = 14, SPAN = MAX_PACKET - OFFSET, META = 23, TAG = 16;
 constexpr uint8_t LITERAL = 128, DEFLATE = 129, SAME = 130, PATCH = 131;
-constexpr uint8_t SLIDE = 132, DICTIONARY = 133;
+constexpr uint8_t SLIDE = 132, DICTIONARY = 133, BLOCK_DRE = 134;
+constexpr size_t EPOCH = 8;
 constexpr size_t MAX_PARTS = (Objects::LIMIT + META + SPAN - 1) / SPAN;
 static_assert(MAX_PARTS == 48);
 
@@ -87,6 +92,24 @@ bool matches(const uint8_t *p, size_t n, const uint8_t *tag)
     digest(p, n, actual);
     return memcmp(actual, tag, TAG) == 0;
 }
+
+bool nonzero(const uint8_t *p, size_t n)
+{
+    return std::any_of(p, p + n, [](uint8_t b) { return b != 0; });
+}
+
+#if M9_MW32
+DreAccess access(DreStore *store)
+{
+    return {store,
+            [](void *ctx, const uint8_t *tag, uint8_t *out, size_t capacity) {
+                return static_cast<DreStore *>(ctx)->get(tag, out, capacity);
+            },
+            [](void *ctx, const uint8_t *tag, const uint8_t *data, size_t size) {
+                return static_cast<DreStore *>(ctx)->put(tag, data, size);
+            }};
+}
+#endif
 
 struct Entry {
     uint8_t *data = nullptr;
@@ -221,7 +244,65 @@ void Objects::clear()
         free(work);
         work = nullptr;
     }
+#if M9_MW32
+    delete dre;
+    dre = nullptr;
+    dreOwn = dreGateway = 0;
+    clean(dreKey, sizeof(dreKey));
+    dreTried = false;
+#endif
     restart(false);
+}
+
+bool Objects::openDre(uint32_t own, uint32_t gateway, const uint8_t *key32)
+{
+#if M9_MW32
+    if (!DRE || !key32)
+        return false;
+    if (dreTried && own == dreOwn && gateway == dreGateway && !memcmp(key32, dreKey, sizeof(dreKey)))
+        return dreAvailable();
+    if (dreTried)
+        clear();
+    dreOwn = own;
+    dreGateway = gateway;
+    memcpy(dreKey, key32, sizeof(dreKey));
+    dreTried = true;
+    dre = new (std::nothrow) DreStore;
+    return dre && dre->open(own, gateway, key32) && dreAvailable();
+#else
+    (void)own;
+    (void)gateway;
+    (void)key32;
+    return false;
+#endif
+}
+
+bool Objects::dreAvailable() const
+{
+#if M9_MW32
+    const uint8_t *epoch = dre ? dre->epoch() : nullptr;
+    return DRE && epoch && nonzero(epoch, EPOCH);
+#else
+    return false;
+#endif
+}
+
+bool Objects::retryDre(uint32_t own, uint32_t gateway, const uint8_t *key32)
+{
+#if M9_MW32
+    if (dreTried && !dreAvailable() && key32 && own == dreOwn && gateway == dreGateway &&
+        !memcmp(key32, dreKey, sizeof(dreKey))) {
+        delete dre;
+        dre = nullptr;
+        dreTried = false;
+    }
+#endif
+    return openDre(own, gateway, key32);
+}
+
+bool Objects::dreRecovery() const
+{
+    return DRE && work && (work->query.bytes[16] & DRE_HINT) && (method == BLOCK_DRE || full);
 }
 
 void Objects::restart(bool literal)
@@ -283,8 +364,7 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
     }
     if (op == Turn) {
         if (plain.size != HEADER + 12 || plain.bytes[17] || !get32(plain.bytes + HEADER) ||
-            std::all_of(plain.bytes + HEADER + 4, plain.bytes + HEADER + 12, [](uint8_t b) { return !b; }) ||
-            (retry && (retry->size != plain.size || memcmp(retry->bytes, plain.bytes, plain.size))))
+            std::all_of(plain.bytes + HEADER + 4, plain.bytes + HEADER + 12, [](uint8_t b) { return !b; }))
             return false;
     } else if (op != Create && op != Reply && plain.size != HEADER)
         return false;
@@ -295,9 +375,30 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
         work = new (mem) Workspace{};
     }
     restart(false);
+    const uint8_t *epoch = nullptr;
+#if M9_MW32
+    if (dreAvailable())
+        epoch = dre->epoch();
+#endif
     if (op == Turn) {
         work->base = nullptr;
-        packet = retry ? *retry : plain;
+        if (retry) {
+            const auto flags = retry->bytes[16];
+            const bool hint = flags == DRE_HINT;
+            if (!validPrefix(retry->bytes, retry->size) || (flags && (!DRE || !hint)) ||
+                retry->size != plain.size + (hint ? EPOCH : 0) || memcmp(retry->bytes, plain.bytes, 16) ||
+                memcmp(retry->bytes + 17, plain.bytes + 17, plain.size - 17) ||
+                (hint && !nonzero(retry->bytes + plain.size, EPOCH)))
+                return false;
+            packet = *retry;
+        } else {
+            packet = plain;
+            if (epoch) {
+                packet.bytes[16] = DRE_HINT;
+                memcpy(packet.bytes + packet.size, epoch, EPOCH);
+                packet.size += EPOCH;
+            }
+        }
         packet.packetId = plain.packetId;
         work->query = packet;
         return true;
@@ -312,26 +413,32 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
     };
     Entry *base = nullptr;
     if (retry) {
-        if (retry->size < HEADER || retry->size > MAX_PACKET || retry->bytes[2] != VERSION ||
-            memcmp(plain.bytes + 3, retry->bytes + 3, 13) || (retry->bytes[16] != 0 && retry->bytes[16] != TAG) ||
-            retry->size != HEADER + n + retry->bytes[16] || retry->bytes[17] != n ||
-            memcmp(plain.bytes + HEADER, retry->bytes + HEADER + retry->bytes[16], n))
+        const uint8_t flags = retry->bytes[16], baseSize = flags & ~DRE_HINT;
+        const bool hint = flags & DRE_HINT;
+        if (retry->size < HEADER || !validPrefix(retry->bytes, retry->size) || memcmp(plain.bytes + 3, retry->bytes + 3, 13) ||
+            (hint && !DRE) || (baseSize != 0 && baseSize != TAG) || retry->size != HEADER + n + baseSize + (hint ? EPOCH : 0) ||
+            retry->bytes[17] != n || memcmp(plain.bytes + HEADER, retry->bytes + HEADER + baseSize, n) ||
+            (hint && !nonzero(retry->bytes + retry->size - EPOCH, EPOCH)))
             return false;
         packet = *retry;
         // A different revision may have become current while this command was queued.
-        if (packet.bytes[16])
+        if (baseSize)
             base = findBase(packet.bytes + HEADER);
     } else {
-        if (HEADER + TAG + n <= MAX_PACKET)
+        if (HEADER + TAG + n + (epoch ? EPOCH : 0) <= MAX_PACKET)
             base = findBase(nullptr);
         packet = plain;
         packet.bytes[2] = VERSION;
-        packet.bytes[16] = base ? TAG : 0;
+        packet.bytes[16] = (base ? TAG : 0) | (epoch ? DRE_HINT : 0);
         packet.bytes[17] = n;
         if (base) {
             memcpy(packet.bytes + HEADER, base->tag, TAG);
             memcpy(packet.bytes + HEADER + TAG, plain.bytes + HEADER, n);
             packet.size += TAG;
+        }
+        if (epoch) {
+            memcpy(packet.bytes + packet.size, epoch, EPOCH);
+            packet.size += EPOCH;
         }
     }
     packet.packetId = plain.packetId;
@@ -344,9 +451,10 @@ Progress Objects::append(const uint8_t *p, size_t n)
 {
     if (!work || !p || n <= OFFSET || n > MAX_PACKET || memcmp(p, "MW\3", 3) || memcmp(p + 4, work->query.bytes + 4, 8) ||
         p[3] < LITERAL ||
-        p[3] > (full       ? DEFLATE
-                : EXTENDED ? DICTIONARY
-                           : PATCH))
+        p[3] > (full                                        ? DEFLATE
+                : DRE && (work->query.bytes[16] & DRE_HINT) ? BLOCK_DRE
+                : EXTENDED                                  ? DICTIONARY
+                                                            : PATCH))
         return Progress::Ignore;
     const uint8_t seq = p[12], total = p[13];
     const size_t off = size_t(seq) * SPAN, bytes = n - OFFSET;
@@ -397,6 +505,14 @@ bool Objects::decode()
     } else if (method == DICTIONARY) {
         if (!expandTokens(src, input, dst, n))
             return false;
+#if M9_MW32
+    } else if (method == BLOCK_DRE) {
+        if (!DRE || !(work->query.bytes[16] & DRE_HINT) || !dreAvailable() ||
+            memcmp(dre->epoch(), work->query.bytes + work->query.size - EPOCH, EPOCH) ||
+            !decodeDre(src, input, dst, n, access(dre)) || !dreAvailable() ||
+            memcmp(dre->epoch(), work->query.bytes + work->query.size - EPOCH, EPOCH))
+            return false;
+#endif
     } else {
         auto *base = work->base;
         if (!base || !matches(base->data, base->size, work->query.bytes + HEADER))
@@ -481,6 +597,10 @@ void Objects::accept()
     if (!verified)
         return;
     verified = false;
+#if M9_MW32
+    if (dreAvailable())
+        seedDre(work->result, size(), access(dre));
+#endif
     const auto op = work->query.bytes[3];
     if (op == Create || op == Reply || (op != Turn && state() != 9))
         invalidate(task());

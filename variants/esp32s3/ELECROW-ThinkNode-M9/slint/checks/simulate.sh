@@ -11,7 +11,7 @@ fi
 out="$PWD/target/simulator"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$out"
-set -- -I"$deps/Crypto" -I"$deps/LovyanGFX/src" -Ichecks/simulator -Ichecks/stubs -DM9_SLINT -DM9_MW31=1 -DM9_SIM_TEST
+set -- -I"$deps/Crypto" -I"$deps/LovyanGFX/src" -Ichecks/simulator -Ichecks/stubs -DM9_SLINT -DM9_MW31=1 -DM9_MW32=1 -DM9_SIM_TEST
 if [ "${M9_BENCH:-0}" = 1 ]; then
 	profile=release
 	cargo build --locked --release --lib
@@ -24,7 +24,7 @@ fi
 "${CC:-cc}" "$@" -c "$deps/LovyanGFX/src/lgfx/utility/lgfx_miniz.c" -o "$out/miniz.o"
 "${CC:-cc}" "$@" -c "$deps/LovyanGFX/src/lgfx/utility/lgfx_qrcode.c" -o "$out/qrcode.o"
 set -- "$@" -x c++ checks/simulator.cpp.in -x none "$out/miniz.o" "$out/qrcode.o" \
-	../MeshWork.cpp ../MeshWorkProtocol.cpp ../MeshWorkObjects.cpp \
+	../MeshWork.cpp ../MeshWorkProtocol.cpp ../MeshWorkObjects.cpp ../MeshWorkDreCodec.cpp ../MeshWorkDreStore.cpp \
 	"$deps/Crypto/Crypto.cpp" "$deps/Crypto/SHA256.cpp" "$deps/Crypto/Hash.cpp" \
 	"$CARGO_TARGET_DIR/$profile/libm9_slint.a"
 case "$(uname)" in

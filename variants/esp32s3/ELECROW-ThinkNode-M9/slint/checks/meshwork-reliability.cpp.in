@@ -1,11 +1,15 @@
-// Exercise the real Slint controller and object decoder through the MW3.1
-// revision and BUSY wire exchanges, including retry timing and clock wrap.
+// Exercise the real Slint controller and object decoder through revision and
+// BUSY exchanges, retry timing, clock wrap, and MW3.2 cache loss and recovery.
 #include "MeshWork.cpp"
 #include <SHA256.h>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace flipctl;
@@ -133,14 +137,16 @@ static std::vector<std::vector<uint8_t>> fragments(const Frame &q, const std::st
     return result;
 }
 
-static bool screenContains(const char *text)
+static bool screenContains(const char *text, Language language = Language::English)
 {
     slint::Frame result{};
     std::array<Icon, 6> icons{};
     slint::ListFrame::Storage storage;
-    slint::ListFrame frame(result, icons, storage);
+    slint::ListFrame frame(result, icons, storage, language);
     draw(frame);
     frame.finish();
+    if ((result.heading && std::strstr(result.heading, text)) || (result.extra && std::strstr(result.extra, text)))
+        return true;
     for (unsigned i = 0; i < std::size(result.details); ++i)
         if (result.details[i] && std::strstr(result.details[i], text))
             return true;
@@ -665,8 +671,119 @@ static void pausedCountdown(TestMesh &mesh)
     assert(same(q, sent(History)));
 }
 
+#if M9_MW32
+static std::vector<uint8_t> dreFragment(const Frame &q, const std::string &text, bool missing = false)
+{
+    std::vector<uint8_t> packet(q.bytes, q.bytes + wire::PREFIX);
+    packet[3] = 134;
+    packet.insert(packet.end(), {0, 1});
+    packet.insert(packet.end(), q.bytes + wire::PREFIX, q.bytes + wire::PREFIX + 4);
+    packet.push_back(9);
+    packet.push_back(uint8_t(text.size()));
+    packet.push_back(uint8_t(text.size() >> 8));
+    uint8_t tag[16];
+    SHA256 hash;
+    hash.update(text.data(), text.size());
+    hash.finalize(tag, sizeof(tag));
+    packet.insert(packet.end(), tag, tag + sizeof(tag));
+    packet.insert(packet.end(), {0, 0});
+    if (missing)
+        tag[0] ^= 1;
+    packet.insert(packet.end(), tag, tag + sizeof(tag));
+    return packet;
+}
+
+static void dreRoundtripAndRecovery(TestMesh &mesh)
+{
+    const char *tmp = std::getenv("TMPDIR");
+    const std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/meshwork-dre-XXXXXX";
+    std::vector<char> name(pattern.begin(), pattern.end());
+    name.push_back('\0');
+    const char *path = mkdtemp(name.data());
+    assert(path);
+    const std::string parent(path), card = parent + "/card", removed = parent + "/removed";
+    assert(mkdir(card.c_str(), 0700) == 0);
+    const std::string text = "A cached MeshWork response for DRE test.";
+    assert(text.size() >= 20 && text.size() < 64);
+    setup(mesh);
+    assert(unsetenv("MESHWORK_M9_SD") == 0);
+    assert(!objects.openDre(c.own, c.gateway, c.pinned.data()));
+    show(View::Main);
+    c.index = 4;
+    key(mesh, Enter);
+    assert(c.view == View::Gateway && screenContains("MW3.1") && screenContains(" / Off"));
+    assert(screenContains(" / Выкл", Language::Russian));
+    show(View::Main);
+    assert(screenContains("MW3.1 ШЛЮЗ", Language::Russian));
+    request(mesh, History, 42, 0, {}, true);
+    const auto fallback = sent(History);
+    assert(fallback.size == wire::HEADER && !(fallback.bytes[16] & wire::DRE_HINT));
+    feed(fragments(fallback, text)[0]);
+    assert(c.view == View::Reader && c.body == text);
+
+    assert(setenv("MESHWORK_M9_SD", card.c_str(), 1) == 0);
+    show(View::Main);
+    c.index = 4;
+    key(mesh, Enter);
+    assert(c.view == View::Gateway && screenContains("MW3.2") && screenContains(" / Ready"));
+    assert(screenContains(" / Готово", Language::Russian));
+    show(View::Main);
+    assert(screenContains("MW3.2 ШЛЮЗ", Language::Russian));
+    request(mesh, History, 42, 0, {}, true);
+    const auto seeded = sent(History);
+    assert(seeded.bytes[16] & wire::DRE_HINT);
+    std::array<uint8_t, 8> epoch{};
+    std::memcpy(epoch.data(), seeded.bytes + seeded.size - epoch.size(), epoch.size());
+    feed(fragments(seeded, text)[0]);
+    assert(c.view == View::Reader && c.body == text);
+
+    objects.clear();
+    assert(objects.openDre(c.own, c.gateway, c.pinned.data()));
+    request(mesh, History, 42, 0, {}, true);
+    const auto referenced = sent(History);
+    assert(referenced.size == wire::HEADER + epoch.size() && (referenced.bytes[16] & wire::DRE_HINT));
+    assert(!std::memcmp(referenced.bytes + referenced.size - epoch.size(), epoch.data(), epoch.size()));
+    feed(dreFragment(referenced, text));
+    assert(c.view == View::Reader && c.body == text && !take());
+
+    request(mesh, History, 42, 0, {}, true);
+    const auto missing = sent(History);
+    feed(dreFragment(missing, text, true));
+    const auto full = sent(30);
+    assert(std::strcmp(profile(), "MW3.2") == 0);
+    feed(fragments(full, text)[0]);
+    assert(c.view == View::Reader && c.body == text);
+
+    request(mesh, History, 42, 0, {}, true);
+    const auto interrupted = sent(History);
+    assert(std::rename(card.c_str(), removed.c_str()) == 0);
+    feed(dreFragment(interrupted, text));
+    const auto repair = sent(30);
+    assert(std::strcmp(profile(), "MW3.1") == 0);
+    feed(fragments(repair, text)[0]);
+    assert(c.view == View::Reader && c.body == text);
+    show(View::Main);
+    c.index = 4;
+    key(mesh, Enter);
+    assert(c.view == View::Gateway && screenContains("MW3.1") && screenContains(" / Off"));
+    assert(std::rename(removed.c_str(), card.c_str()) == 0);
+    show(View::Main);
+    c.index = 4;
+    key(mesh, Enter);
+    assert(c.view == View::Gateway && screenContains("MW3.2") && screenContains(" / Ready"));
+    objects.clear();
+    assert(unsetenv("MESHWORK_M9_SD") == 0);
+    assert(std::remove((card + "/meshwork-dre-v1.dat").c_str()) == 0);
+    assert(rmdir(card.c_str()) == 0);
+    assert(rmdir(parent.c_str()) == 0);
+}
+#endif
+
 int main()
 {
+#if M9_MW32
+    assert(unsetenv("MESHWORK_M9_SD") == 0);
+#endif
     TestMesh mesh;
     turnCodec();
     turnsControlCodec();
@@ -680,5 +797,8 @@ int main()
     deferredFullWithProgress(mesh);
     interleavedReplies(mesh);
     pausedCountdown(mesh);
-    std::cout << "PASS " << (wire::EXTENDED ? "MW3.1" : "MW3") << " Slint reliability\n";
+#if M9_MW32
+    dreRoundtripAndRecovery(mesh);
+#endif
+    std::cout << "PASS " << (wire::DRE ? "MW3.2" : wire::EXTENDED ? "MW3.1" : "MW3") << " Slint reliability\n";
 }

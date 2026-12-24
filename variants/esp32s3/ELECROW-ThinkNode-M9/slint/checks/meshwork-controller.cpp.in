@@ -36,6 +36,10 @@ bool Objects::begin(const Frame &plain, Frame &out, const Frame *retry)
 Progress Objects::append(const uint8_t *, size_t) { ++appendCalls; return appendResult; }
 bool Objects::repair(Frame &, bool) { ++repairCalls; return repairable; }
 #ifndef M9_BASELINE
+bool Objects::openDre(uint32_t, uint32_t, const uint8_t *) { return false; }
+bool Objects::retryDre(uint32_t, uint32_t, const uint8_t *) { return false; }
+bool Objects::dreAvailable() const { return false; }
+bool Objects::dreRecovery() const { return false; }
 bool Objects::activeRequest(const Frame &) const { return false; }
 bool Objects::save(Saved &) const { return true; }
 void Objects::restore(Saved &) {}
@@ -900,6 +904,11 @@ int main()
     renderEveryView();
     queueAndRecovery(mesh);
     checkPairAndState(mesh);
+    previewStart();
+    request(mesh, Approval, 42);
+    assert(c.view == View::Review && c.body.find("read this file once") != std::string::npos);
+    assert(c.body.find("/demo/meshwork/gateway/queue.go") != std::string::npos && !take());
+    closeDemo();
 #if M9_MW31
     checkTurnTransfer(mesh);
     checkStaleTurnError(mesh);
