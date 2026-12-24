@@ -17,6 +17,8 @@ uint32_t flipctl::ticks() { return now; }
 namespace flipctl::meshwork
 {
 void open(Mesh &) {}
+void leave(Mesh &) {}
+void poll(Mesh &) {}
 void closeDemo() {}
 bool key(Mesh &, uint32_t) { return false; }
 void draw(slint::ListFrame &) {}

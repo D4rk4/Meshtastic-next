@@ -258,8 +258,12 @@ class Native final : public Mesh, public concurrency::OSThread, public invite::H
         p->channel = pki ? 0 : direct ? node->channel : id;
         p->want_ack = true;
         p->pki_encrypted = pki;
-        if (request)
+        if (request) {
             p->id = request;
+            const auto &key = meshwork::pairedKey();
+            p->public_key.size = key.size();
+            memcpy(p->public_key.bytes, key.data(), key.size());
+        }
         p->decoded.portnum = request ? meshtastic_PortNum_PRIVATE_APP : meshtastic_PortNum_TEXT_MESSAGE_APP;
         p->decoded.dest = p->to;
         p->decoded.payload.size = size;
@@ -879,7 +883,8 @@ void Native::receive(const meshtastic_MeshPacket &p)
     }
     if (data.portnum == meshtastic_PortNum_PRIVATE_APP && data.payload.size >= 3 && data.payload.bytes[0] == 'M' &&
         data.payload.bytes[1] == 'W' && data.payload.bytes[2] == 3 && p.to == nodeDB->getNodeNum()) {
-        meshwork::receive(p.from, p.to, p.pki_encrypted, data.payload.bytes, data.payload.size);
+        meshwork::receive(p.from, p.to, p.pki_encrypted, p.public_key.bytes, p.public_key.size, data.payload.bytes,
+                          data.payload.size);
     } else if (data.portnum == meshtastic_PortNum_ROUTING_APP && data.request_id) {
         meshtastic_Routing routing{};
         if (pb_decode_from_bytes(data.payload.bytes, data.payload.size, &meshtastic_Routing_msg, &routing) &&

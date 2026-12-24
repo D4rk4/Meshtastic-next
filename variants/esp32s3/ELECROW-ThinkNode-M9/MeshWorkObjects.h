@@ -29,7 +29,10 @@ class Objects
     bool begin(const Frame &plain, Frame &packet, const Frame *retry = nullptr);
     Progress append(const uint8_t *p, size_t size);
     bool repair(Frame &packet, bool selective);
+    bool resume(Frame &packet);
+    bool hasTail() const { return length != 0; }
     void accept();
+    void refresh(uint32_t task, const Versions &versions);
     void invalidate(uint32_t task);
     bool cached(uint8_t op, uint32_t task, std::string &out);
     uint8_t parts() const { return count; }

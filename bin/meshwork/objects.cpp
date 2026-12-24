@@ -36,8 +36,142 @@ static std::vector<Frame> response(const Frame &q, const std::string &text, uint
     return packets;
 }
 
+// Objects::begin/append and decodeControl must reject invalid input before the
+// controller can expose it. The two profiles share the prefix and even the
+// 0x91 reply code, so tests must pin both request context and feature gates.
+static void profiles()
+{
+    Frame request{}, sent{};
+    request.size = HEADER;
+    memcpy(request.bytes, "MW\3", 3);
+    request.bytes[3] = ReadPlus;
+    request.bytes[12] = 7;
+    assert(!encodeControl(request, sent));
+    for (unsigned i = 0; i < 8; ++i)
+        request.bytes[4 + i] = i + 1;
+    assert(encodeControl(request, sent) == EXTENDED);
+    Control decoded;
+    auto reply = request;
+    reply.bytes[3] = 0x91;
+    reply.bytes[16] = 9;
+    memcpy(reply.bytes + 55, "OK", 2);
+    assert(decodeControl(request, reply.bytes, 57, decoded) == EXTENDED);
+    if (EXTENDED) {
+        assert(sent.size == 16 && decoded.id == 7 && decoded.size == 2 && !memcmp(decoded.data, "OK", 2));
+        for (auto pos : {17, 36}) {
+            reply.bytes[pos] = 1;
+            assert(!decodeControl(request, reply.bytes, 57, decoded));
+            reply.bytes[pos] = 0;
+        }
+        assert(!decodeControl(request, reply.bytes, 54, decoded));
+        assert(!decodeControl(request, reply.bytes, 188, decoded));
+    }
+    request.bytes[3] = Spaces;
+    reply.bytes[12] = 0;
+    assert(decodeControl(request, reply.bytes, 14, decoded) && !decoded.size);
+    request.bytes[3] = Turns;
+    assert(encodeControl(request, sent) == EXTENDED);
+    request.bytes[16] = reply.bytes[12] = 255;
+    reply.bytes[3] = CONTROL | Turns;
+    reply.bytes[13] = 1;
+    assert(!decodeControl(request, reply.bytes, 14, decoded));
+    request.bytes[16] = 0;
+    request.bytes[3] = Turn;
+    request.size = HEADER + 4;
+    Objects objects;
+    assert(!objects.begin(request, sent));
+    request.bytes[18] = 2;
+    assert(objects.begin(request, sent) == EXTENDED);
+    if (EXTENDED)
+        assert(sent.size == 22 && !memcmp(sent.bytes, request.bytes, 22));
+    request.size = HEADER;
+    request.bytes[3] = History;
+    auto append = [&](const Frame &f) { return objects.append(f.bytes, f.size); };
+    for (size_t n : {0, 150, 151, 323, 324, 8192}) {
+        ++request.bytes[4];
+        assert(objects.begin(request, sent));
+        std::string text(n, 'a');
+        const auto frames = response(sent, text, 128, text);
+        assert(frames.size() == (n <= 150 ? 1 : n <= 323 ? 2 : n == 324 ? 3 : 48));
+        for (size_t i = frames.size(); i-- > 0;)
+            assert(append(frames[i]) == (i ? Progress::Advanced : Progress::Complete));
+        objects.accept();
+    }
+    auto frames = response(sent, std::string(8192, 'x'), 128, std::string(8192, 'x'));
+    assert(objects.begin(request, sent));
+    auto bad = frames.front();
+    bad.bytes[13] = 49;
+    assert(append(bad) == Progress::Ignore);
+    for (size_t i = 1; i < 47; ++i)
+        if (i != 9)
+            assert(append(frames[i]) == Progress::Advanced);
+    Frame repair;
+    assert(objects.resume(repair));
+    if (EXTENDED) {
+        const uint8_t mask[] = {1, 2, 0, 0, 0, 128};
+        assert(repair.bytes[3] == 32 && repair.size == 18 && !memcmp(repair.bytes + 12, mask, 6));
+    } else
+        assert(repair.bytes[3] == 31 && !repair.bytes[12] && repair.bytes[13] == 1);
+    assert(objects.repair(repair, false) && repair.bytes[3] == 30);
+    assert(objects.resume(repair) && repair.bytes[3] == 30);
+    assert(append(response(sent, "x", 133, "x").front()) == Progress::Ignore);
+    const auto verifiedBytes = objects.cacheBytes();
+    for (const auto state : {0, 11}) {
+        assert(objects.begin(request, sent));
+        auto frame = response(sent, "abc", 128, "abc").front();
+        frame.bytes[18] = state;
+        assert(append(frame) == Progress::Invalid);
+        objects.accept();
+        assert(objects.cacheBytes() == verifiedBytes);
+    }
+    for (auto offset : {14, 19, 21}) {
+        assert(objects.begin(request, sent));
+        auto frame = response(sent, "abc", 128, "abc").front();
+        frame.bytes[offset] ^= 1;
+        if (offset == 19) {
+            frame.bytes[19] = 1;
+            frame.bytes[20] = 32;
+        }
+        assert(append(frame) == Progress::Invalid);
+    }
+    assert(objects.begin(request, sent));
+    auto dict = response(sent, "Running", 133, std::string("\xff\x0c", 2)).front();
+    assert(append(dict) == (EXTENDED ? Progress::Complete : Progress::Ignore));
+    assert(objects.begin(request, sent));
+    assert(append(response(sent, "x", 133, "\xff").front()) == (EXTENDED ? Progress::Invalid : Progress::Ignore));
+    assert(objects.begin(request, sent));
+    assert(append(response(sent, "a!", 132, std::string("\1\0\xff\x1f!", 5)).front()) ==
+           (EXTENDED ? Progress::Complete : Progress::Ignore));
+    request.bytes[3] = Report;
+    assert(objects.begin(request, sent));
+    assert(append(response(sent, "abc", 128, "abc").front()) == Progress::Complete);
+    objects.accept();
+    request.bytes[3] = Reply;
+    for (size_t n : {153, 154, 160, 161}) {
+        std::string text(n % 2, 'x');
+        while (text.size() < n)
+            text += "Я";
+        request.size = HEADER + n;
+        memcpy(request.bytes + HEADER, text.data(), n);
+        assert(objects.begin(request, sent) == (n <= 160));
+        if (n <= 160) {
+            assert(sent.bytes[16] == (n <= 153 ? 16 : 0));
+            auto retry = sent;
+            retry.bytes[16] = 15;
+            assert(!objects.begin(request, sent, &retry));
+        }
+    }
+    for (auto b : {0, 9, 11, 31, 32, 127, 208}) {
+        request.size = HEADER + 1;
+        request.bytes[HEADER] = b;
+        assert(!objects.begin(request, sent));
+    }
+    puts(EXTENDED ? "PASS MW3.1 controls, bounds, mask and delta methods" : "PASS MW3 compatibility and bounds");
+}
+
 int main()
 {
+    profiles();
     // A compact control must bind to the request ID, operation and page.
     Frame req{}, sent{};
     req.size = HEADER;
@@ -143,6 +277,7 @@ int main()
     receiver.clear();
     assert(receiver.begin(p, q, &retry) && !memcmp(q.bytes, retry.bytes, q.size));
     assert(feed(response(q, original, 130, "")[0]) == Progress::Invalid);
+    memset(p.bytes + p.size, 'x', 7);
     p.size += 7;
     assert(receiver.begin(p, q) && q.size == 178 && !q.bytes[16]);
     receiver.clear();

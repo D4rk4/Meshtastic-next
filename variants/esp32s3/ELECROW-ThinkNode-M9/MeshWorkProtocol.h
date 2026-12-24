@@ -17,24 +17,41 @@ enum Op : uint8_t {
     Approvals,
     Activity,
     Report,
-    Overview
+    Overview,
+    Turns,
+    Turn,
+    ReadPlus
 };
 
 namespace wire
 {
+#ifndef M9_MW31
+#define M9_MW31 0
+#endif
+constexpr bool EXTENDED = M9_MW31;
 constexpr uint8_t VERSION = 3, CONTROL = 0x90, ERROR_REPLY = 255;
 constexpr size_t PREFIX = 12, HEADER = 18, BLOCK = 160, MAX_PACKET = 187;
 constexpr bool isObject(uint8_t op)
 {
-    return op == Create || op == Reply || op == History || op == Activity || op == Report;
+    return op == Create || op == Reply || op == History || op == Activity || op == Report || (EXTENDED && op == Turn);
 }
 constexpr bool isList(uint8_t op)
 {
-    return op == Spaces || op == Tasks || op == Approvals;
+    return op == Spaces || op == Tasks || op == Approvals || (EXTENDED && op == Turns);
 }
+struct Hint {
+    uint8_t tag[16]{};
+    uint16_t bytes = 0;
+    uint8_t frames = 0;
+};
+struct Versions {
+    Hint history, report;
+};
+bool validText(const uint8_t *p, size_t size);
 bool validPrefix(const uint8_t *data, size_t size);
 bool encodeControl(const Frame &request, Frame &packet);
 struct Control {
+    Versions versions;
     uint32_t id = 0;
     uint8_t state = 0, page = 0;
     bool more = false;

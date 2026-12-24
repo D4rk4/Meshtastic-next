@@ -6,15 +6,19 @@ variant="$root/variants/esp32s3/ELECROW-ThinkNode-M9"
 base=${M9_BASE:-"$root/.pio/m9-opt/base"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-targets=current
+targets="current extended"
 if [ -f "$base/MeshWork.cpp" ]; then
-	targets="base current"
+	targets="base current extended"
 fi
 for target in $targets; do
 	case "$target" in
 	base)
 		include="$base"
 		set -- -DM9_BASELINE
+		;;
+	extended)
+		include="$variant"
+		set -- -DM9_SIM_TEST -DM9_MW31=1
 		;;
 	current)
 		include="$variant"
@@ -33,4 +37,4 @@ if [ -f "$tmp/base.check" ]; then
 else
 	echo "Saved baseline unavailable; current controller checks passed"
 fi
-cat "$tmp/current.check"
+cat "$tmp/current.check" "$tmp/extended.check"

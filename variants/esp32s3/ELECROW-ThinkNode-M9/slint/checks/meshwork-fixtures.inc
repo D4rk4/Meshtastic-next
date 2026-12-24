@@ -2,6 +2,14 @@
 
 namespace flipctl::meshwork
 {
+#if !defined(ARCH_ESP32)
+GatewayKey testPeer{1, 2, 3};
+GatewayKey peerKey(uint32_t node)
+{
+    return node == 11 ? testPeer : GatewayKey{};
+}
+#endif
+
 const char *testView(unsigned index)
 {
     struct Example {
@@ -16,13 +24,16 @@ const char *testView(unsigned index)
         {View::Review, "work-review"},   {View::Confirm, "work-confirm"},
         {View::Gateway, "work-gateway"}, {View::Reader, "work-reader"},
         {View::Result, "work-result"},   {View::Outbox, "work-outbox"},
+#if M9_MW31
+        {View::Paused, "work-paused"},   {View::Estimate, "work-estimate"},
+#endif
     };
     if (index >= std::size(examples))
         return nullptr;
     c = Client{};
     c.own = 10;
     c.gateway = 11;
-    c.keyHash = 1234;
+    c.pinned = c.selected = peerKey(c.gateway);
     c.task = 42;
     c.approval = 42;
     c.taskState = 2;
@@ -68,6 +79,5 @@ void testClear()
     live = Client{};
     samples.clear();
     outbound = {};
-    recovery = 0;
 }
 } // namespace flipctl::meshwork

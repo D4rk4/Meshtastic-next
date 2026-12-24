@@ -11,7 +11,7 @@ fi
 out="$PWD/target/simulator"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$out"
-set -- -I"$deps/Crypto" -I"$deps/LovyanGFX/src" -Ichecks/simulator -Ichecks/stubs -DM9_SLINT -DM9_SIM_TEST
+set -- -I"$deps/Crypto" -I"$deps/LovyanGFX/src" -Ichecks/simulator -Ichecks/stubs -DM9_SLINT -DM9_MW31=1 -DM9_SIM_TEST
 if [ "${M9_BENCH:-0}" = 1 ]; then
 	profile=release
 	cargo build --locked --release --lib

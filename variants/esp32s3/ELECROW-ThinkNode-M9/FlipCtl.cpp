@@ -405,7 +405,7 @@ class Screen
         setup.reset();
         if (auto *active = mesh.activeTools())
             active->stop();
-        meshwork::closeDemo();
+        meshwork::leave(mesh);
         if (mesh.panel() != Panel::Home)
             mesh.act(Action::Home);
         depth = 0;
@@ -1105,6 +1105,8 @@ class Screen
             handle(key);
             force = true;
         }
+        if (cursor.page == Page::Work)
+            meshwork::poll(mesh);
         mesh.chatVisibility(recipient, cursor.page == Page::Chat && messageOffset == 0);
         const auto unreadNow = mesh.status().unread;
         if (unreadNow > lastUnread) {

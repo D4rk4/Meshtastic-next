@@ -20,9 +20,8 @@ void exerciseScreens(TestMesh &mesh, Step step, Save save, Idle idle, const char
     ++mesh.revision;
     step(HOME_KEY);
     step(Enter);
-    for (unsigned i = 0; i < 14; ++i) {
-        const auto *name = meshwork::testView(i);
-        assert(name && name[0]);
+    for (unsigned i = 0; const auto *name = meshwork::testView(i); ++i) {
+        assert(name[0]);
         step();
         assert(lastScreen == Page::Work);
         save(name);

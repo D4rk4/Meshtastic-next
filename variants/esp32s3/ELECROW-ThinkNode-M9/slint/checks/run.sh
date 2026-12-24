@@ -45,3 +45,4 @@ if [ -n "$card" ]; then sh map-dynamic.sh "$card"; fi
 sh packet.sh
 sh meshwork-pager.sh
 sh meshwork-controller.sh
+sh meshwork-wire.sh

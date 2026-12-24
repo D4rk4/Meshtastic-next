@@ -35,6 +35,10 @@ bool Objects::begin(const Frame &plain, Frame &out, const Frame *retry)
 }
 Progress Objects::append(const uint8_t *, size_t) { ++appendCalls; return appendResult; }
 bool Objects::repair(Frame &, bool) { ++repairCalls; return repairable; }
+#ifndef M9_BASELINE
+bool Objects::resume(Frame &) { ++retryCalls; return repairable; }
+void Objects::refresh(uint32_t, const Versions &) {}
+#endif
 void Objects::accept() { ++acceptCalls; }
 void Objects::invalidate(uint32_t) {}
 bool Objects::cached(uint8_t, uint32_t, std::string &out)
@@ -148,11 +152,24 @@ static std::vector<uint8_t> packet(Op op, uint32_t id, uint8_t state, const std:
     return p;
 }
 
+static void feed(uint32_t from, uint32_t to, bool pki, const uint8_t *bytes, size_t size)
+{
+#ifdef M9_BASELINE
+    receive(from, to, pki, bytes, size);
+#else
+    receive(from, to, pki, c.pinned.data(), c.pinned.size(), bytes, size);
+#endif
+}
+
 static void prepare(Op op)
 {
     c = Client{};
     c.own = 10;
     c.gateway = 11;
+#ifndef M9_BASELINE
+    testPeer = {1, 2, 3};
+    c.pinned = testPeer;
+#endif
     c.task = 42;
     c.op = op;
     c.view = View::Wait;
@@ -214,7 +231,7 @@ static void resetMocks()
     wire::objectTask = 0;
     wire::objectState = 0;
     wire::appendResult = wire::Progress::Invalid;
-    recovery = 0;
+    testPeer = {1, 2, 3};
 }
 
 static void renderEveryView()
@@ -225,7 +242,7 @@ static void renderEveryView()
         const char *visible;
     };
     const Example examples[] = {
-        {View::Main, "MeshWork", "MW3 GATEWAY"},
+        {View::Main, "MeshWork", wire::EXTENDED ? "MW3.1 GATEWAY" : "MW3 GATEWAY"},
         {View::Nodes, "Select gateway", "Item Alpha"},
         {View::Pair, "Use this gateway?", "Gateway"},
         {View::List, "Tasks", "Item Alpha"},
@@ -239,8 +256,12 @@ static void renderEveryView()
         {View::Reader, "Task history", "Review request"},
         {View::Result, "Result", "Review request"},
         {View::Outbox, "Send queue", "Queued task"},
+#if M9_MW31
+        {View::Paused, "Download paused", "Task not stopped"},
+        {View::Estimate, "Task history", "Frames without cache"},
+#endif
     };
-    static_assert(std::size(examples) == 14);
+    static_assert(std::size(examples) == (wire::EXTENDED ? 16 : 14));
     std::vector<std::string> names;
     for (unsigned index = 0; index < std::size(examples); ++index) {
         const auto &example = examples[index];
@@ -256,7 +277,7 @@ static void renderEveryView()
     assert(!testView(std::size(examples)) && c.view == previous);
     testClear();
     assert(c.view == View::Main && !c.gateway && c.outbox.empty());
-    std::cout << "COVERAGE MeshWork views=14\n";
+    std::cout << "COVERAGE MeshWork views=" << std::size(examples) << "\n";
 }
 
 static void installPeer(TestMesh &mesh)
@@ -280,7 +301,7 @@ static void queueAndRecovery(TestMesh &mesh)
     c = Client{};
     c.own = 10;
     c.gateway = 11;
-    c.keyHash = 1234;
+    c.pinned = testPeer;
     c.target = {99, "Project", 0, ""};
     request(mesh, Create, 99, 0, "Проверить очередь");
     assert(c.view == View::Outbox && c.outbox.size() == 1 && !c.queued);
@@ -309,16 +330,16 @@ static void queueAndRecovery(TestMesh &mesh)
     wire::objectState = 9;
     wire::objectText.assign(1, char(0xd0));
     auto response = packet(Create, 77, 9, "object");
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
     assert(c.view == View::Wait && c.outbox.size() == 1 && wire::repairCalls == 1 && !wire::acceptCalls);
     wire::objectText = "Готово";
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
     assert(c.view == View::Result && c.task == 77 && c.outbox.empty() && wire::acceptCalls == 1);
     assert(c.body == "Готово");
 
     c.started = std::numeric_limits<uint32_t>::max() - 1000;
     c.failed = false;
-    now = c.started + TIMEOUT_MS - 1;
+    now = c.started + c.retry.delay(false, false) - 1;
     assert(!expired());
     ++now;
     assert(expired());
@@ -327,7 +348,7 @@ static void queueAndRecovery(TestMesh &mesh)
     c = Client{};
     c.own = 10;
     c.gateway = 11;
-    c.keyHash = 1234;
+    c.pinned = testPeer;
     c.target = {99, "Project", 0, ""};
     mesh.tx = false;
     for (unsigned i = 0; i < 5; ++i)
@@ -338,6 +359,96 @@ static void queueAndRecovery(TestMesh &mesh)
     mesh.tx = true;
     std::cout << "CHAOS queue/retry, invalid object, timeout rollover and capacity passed\n";
 }
+
+// A changed NodeDB entry must stop a queued send and incoming fragments.
+// Invalid object states must never enter the cache, even if the decoder reports completion.
+static void checkPairAndState(TestMesh &mesh)
+{
+    resetMocks();
+    installPeer(mesh);
+    prepare(Overview);
+    request(mesh, Overview);
+    assert(c.queued);
+    testPeer.back() ^= 1;
+    assert(!take() && c.view == View::Error);
+    prepare(Report);
+    c.object = true;
+    const auto p = packet(Report, 42, 9, "result");
+    auto other = c.pinned;
+    other.back() ^= 1;
+    receive(11, 10, true, other.data(), other.size(), p.data(), p.size());
+    receive(11, 10, true, c.pinned.data(), 31, p.data(), p.size());
+    feed(12, 10, true, p.data(), p.size());
+    feed(11, 12, true, p.data(), p.size());
+    feed(11, 10, false, p.data(), p.size());
+    testPeer = other;
+    feed(11, 10, true, p.data(), p.size());
+    assert(!wire::appendCalls && !wire::acceptCalls && c.view == View::Wait);
+    wire::objectTask = 42;
+    wire::objectText = "result";
+    wire::appendResult = wire::Progress::Complete;
+    for (auto state : {0, 11, 9}) {
+        prepare(Report);
+        c.object = true;
+        wire::objectState = state;
+        feed(11, 10, true, p.data(), p.size());
+        if (state == 9)
+            assert(wire::acceptCalls == 1 && c.view == View::Result && c.body == "result");
+        else
+            assert(!wire::acceptCalls && c.view == View::Error && c.body.empty());
+    }
+}
+
+#if M9_MW31
+// A retry keeps the original RID across clock rollover. Pausing an individual turn
+// cancels the download only and prevents a late fragment from changing the view.
+static void checkTurnTransfer(TestMesh &mesh)
+{
+    resetMocks();
+    prepare(Read);
+    now = UINT32_MAX - 100;
+    request(mesh, Read, 42);
+    const auto *first = take();
+    assert(first && first->bytes[3] == ReadPlus);
+    const Frame original = *first;
+    now += c.retry.delay(false, false) - 1;
+    poll(mesh);
+    assert(!take());
+    ++now;
+    poll(mesh);
+    const auto *retry = take();
+    assert(retry && original.size == retry->size && !memcmp(original.bytes, retry->bytes, original.size));
+    auto detail = packet(ReadPlus, 42, 9, std::string(38, '\0') + "Ready");
+    feed(11, 10, true, detail.data(), detail.size());
+    assert(c.view == View::Detail);
+    key(mesh, 'T');
+    const auto *list = take();
+    assert(list && list->bytes[3] == Turns && read32(list->bytes + 12) == 42);
+    std::vector<uint8_t> rows(list->bytes, list->bytes + wire::PREFIX);
+    rows[3] |= wire::CONTROL;
+    rows.insert(rows.end(), {0, 0, 2, 0, 0, 0, 0, 1, 'A'});
+    feed(11, 10, true, rows.data(), rows.size());
+    assert(c.view == View::List && c.rows.size() == 1);
+    wire::beginResult = true;
+    key(mesh, Enter);
+    const auto *turn = take();
+    assert(turn && turn->bytes[3] == Turn && read32(turn->bytes + wire::HEADER) == 2);
+    auto late = packet(Turn, 42, 9, "late");
+    key(mesh, 'P');
+    const auto *cancel = take();
+    assert(cancel && cancel->destination == 11 && cancel->size == wire::PREFIX && cancel->bytes[3] == 33);
+    assert(!memcmp(cancel->bytes + 4, late.data() + 4, 8));
+    feed(11, 10, true, late.data(), late.size());
+    assert(!wire::appendCalls && c.view == View::Paused);
+    key(mesh, Escape);
+    assert(c.view == View::List && c.op == Turns && !take());
+    key(mesh, Enter);
+    assert(take());
+    leave(mesh);
+    cancel = take();
+    assert(c.view == View::Main && cancel && cancel->bytes[3] == 33 && !take());
+}
+#endif
 
 struct ChaosRandom {
     uint32_t state;
@@ -385,6 +496,8 @@ static std::vector<uint8_t> mockResponse(ChaosRandom &rng)
         for (unsigned b = 0; b < 4; ++b)
             result.push_back(id >> (8 * b));
         result.push_back(c.op == Approval ? 5 : uint8_t(1 + rng.next() % 10));
+        if (c.op == ReadPlus)
+            result.insert(result.end(), 38, 0);
         const std::string body = c.op == Approval ? "Разрешить?\nПроверить изменения" : "Prompt\nОтвет готов";
         result.insert(result.end(), body.begin(), body.end());
     }
@@ -404,7 +517,7 @@ static void mockReceive(ChaosRandom &rng, uint32_t seed, unsigned step)
         const auto beforeAppends = wire::appendCalls;
         if (fault == 3)
             response[4] ^= 0x80;
-        receive(fault == 0 ? 12 : 11, fault == 1 ? 12 : 10, fault != 2, response.data(), response.size());
+        feed(fault == 0 ? 12 : 11, fault == 1 ? 12 : 10, fault != 2, response.data(), response.size());
         checkChaos(c.view == beforeView && c.body == beforeBody && c.detail == beforeDetail &&
                        c.outbox.size() == beforeQueue && wire::appendCalls == beforeAppends,
                    seed, step, "unauthenticated or mismatched response changed state");
@@ -424,12 +537,12 @@ static void mockReceive(ChaosRandom &rng, uint32_t seed, unsigned step)
         wire::objectState = uint8_t(1 + rng.next() % 10);
         wire::objectText = (rng.next() % 8 == 0) ? std::string(1, char(0xd0)) : "Mock result\nОтвет готов";
     }
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
 }
 
 static void checkState(uint32_t seed, unsigned step)
 {
-    checkChaos(unsigned(c.view) <= unsigned(View::Outbox), seed, step, "unknown view");
+    checkChaos(unsigned(c.view) <= unsigned(wire::EXTENDED ? View::Estimate : View::Outbox), seed, step, "unknown view");
     checkChaos(c.frame.size <= sizeof(c.frame.bytes), seed, step, "oversized request frame");
     checkChaos(c.outbox.size() <= 5 && c.drafts.size() <= 8, seed, step, "queue or draft bound");
     for (const auto &item : c.drafts) {
@@ -453,12 +566,12 @@ static void seededChaos(TestMesh &mesh, uint32_t seed)
 {
     ChaosRandom rng{seed};
     constexpr uint32_t keys[] = {Up, Down, Left, Right, Enter, Escape, Backspace, Diacritic,
-                                 'd', 'n', 'r', 'A', 'a', 'q', '?', ' '};
-    constexpr uint32_t elapsedTimes[] = {0, 1, 17, 1000, TIMEOUT_MS, 120001, 0xfffffff0U};
-    std::array<unsigned, 14> visited{};
+                                 'd', 'n', 'r', 'A', 'a', 'q', '?', ' ', 't', 'p'};
+    constexpr uint32_t elapsedTimes[] = {0, 1, 17, 1000, 45000, 120001, 0xfffffff0U};
+    std::array<unsigned, wire::EXTENDED ? 16 : 14> visited{};
     uint64_t trace = 1469598103934665603ULL;
     unsigned step = 0;
-    for (unsigned episode = 0; episode < 18; ++episode) {
+    for (unsigned episode = 0; episode < visited.size() + 4; ++episode) {
         testClear();
         resetMocks();
         installPeer(mesh);
@@ -467,7 +580,7 @@ static void seededChaos(TestMesh &mesh, uint32_t seed)
         now = 100 + episode;
         c.own = 10;
         c.gateway = 11;
-        c.keyHash = 1234;
+        c.pinned = testPeer;
         c.initialized = c.online = c.tx = true;
         c.lastSeen = now;
         c.target = {99, "Project", 0, ""};
@@ -510,7 +623,7 @@ static void seededChaos(TestMesh &mesh, uint32_t seed)
             } else if (action == 10) {
                 mesh.tx = rng.next() & 1;
                 mesh.locked = rng.next() % 5 == 0;
-                mesh.peers.at(11).user.publicKeyHash = (rng.next() % 6 == 0) ? 4321 : 1234;
+                testPeer.back() = rng.next() % 6 == 0;
             } else {
                 key(mesh, (rng.next() & 1) ? Enter : Escape);
             }
@@ -526,7 +639,7 @@ static void seededChaos(TestMesh &mesh, uint32_t seed)
     for (auto value : visited)
         count += value != 0;
     checkChaos(count == std::size(visited), seed, step, "not all views visited");
-    std::cout << "CHAOS seed=" << seed << " steps=" << step << " visited=" << count << "/14 trace=" << trace << '\n';
+    std::cout << "CHAOS seed=" << seed << " steps=" << step << " visited=" << count << "/" << visited.size() << " trace=" << trace << '\n';
     testClear();
 }
 #endif
@@ -617,25 +730,25 @@ int main()
     c.body = "unchanged";
     c.detail = "old detail";
     auto response = packet(Read, 42, 2, "Prompt\nResult");
-    receive(11, 10, false, response.data(), response.size());
-    receive(12, 10, true, response.data(), response.size());
-    receive(11, 12, true, response.data(), response.size());
+    feed(11, 10, false, response.data(), response.size());
+    feed(12, 10, true, response.data(), response.size());
+    feed(11, 12, true, response.data(), response.size());
     auto badNonce = response;
     badNonce[4] ^= 1;
-    receive(11, 10, true, badNonce.data(), badNonce.size());
+    feed(11, 10, true, badNonce.data(), badNonce.size());
     auto badId = packet(Read, 43, 2, "other task");
-    receive(11, 10, true, badId.data(), badId.size());
+    feed(11, 10, true, badId.data(), badId.size());
     auto badText = packet(Read, 42, 2, std::string(1, char(0xd0)));
-    receive(11, 10, true, badText.data(), badText.size());
+    feed(11, 10, true, badText.data(), badText.size());
     assert(c.view == View::Wait && c.body == "unchanged" && c.detail == "old detail");
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
     assert(c.view == View::Detail && c.detail == "Prompt\nResult");
     std::cout << "CHECK read " << labelHash(labels()) << '\n';
 
     prepare(Approval);
     c.detail = "previous\nresponse";
     response = packet(Approval, 42, 5, "Approve?\nPlease review");
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
     assert(c.view == View::Review && c.body == "Approve?\nPlease review");
     std::cout << "CHECK approval " << labelHash(labels()) << '\n';
     key(mesh, Escape);
@@ -643,7 +756,7 @@ int main()
 
     prepare(Approval);
     response = packet(Approval, 42, 5, "Permission\nOne\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen");
-    receive(11, 10, true, response.data(), response.size());
+    feed(11, 10, true, response.data(), response.size());
     assert(c.view == View::Review);
     key(mesh, Right);
     assert(c.line == 1 && !c.yes);
@@ -664,7 +777,11 @@ int main()
     c = Client{};
     c.own = 10;
     c.gateway = 11;
+#ifdef M9_BASELINE
     c.keyHash = 1234;
+#else
+    c.pinned = testPeer;
+#endif
     c.task = 42;
     wire::cacheHit = true;
     wire::cachedText = "Cached task result";
@@ -672,7 +789,11 @@ int main()
     request(mesh, History, 42);
     assert(wire::cacheCalls == 1 && c.cached && c.object && c.body == wire::cachedText && c.view == View::Reader);
     std::cout << "CHECK cache " << labelHash(labels()) << '\n';
+#ifdef M9_BASELINE
     mesh.peers.at(11).user.publicKeyHash = 4321;
+#else
+    testPeer.back() ^= 1;
+#endif
     request(mesh, History, 42);
     assert(wire::cacheCalls == 1 && c.view == View::Error && c.error == "Check TX and gateway key");
 
@@ -681,14 +802,23 @@ int main()
     wire::appendCalls = wire::repairCalls = 0;
     wire::repairable = true;
     response = packet(Report, 42, 9, "bad object");
-    receive(11, 10, false, response.data(), response.size());
+    feed(11, 10, false, response.data(), response.size());
     assert(!wire::appendCalls && !wire::repairCalls);
-    receive(11, 10, true, response.data(), response.size());
-    assert(wire::appendCalls == 1 && wire::repairCalls == 1 && recovery == 1 && c.queued && c.view == View::Wait);
+    feed(11, 10, true, response.data(), response.size());
+    assert(wire::appendCalls == 1 && wire::repairCalls == 1 && c.queued && c.view == View::Wait);
+#ifdef M9_BASELINE
+    assert(recovery == 1);
+#else
+    assert(c.retry.attempts == 1);
+#endif
     std::cout << "CHECK gates and recovery passed\n";
 #ifndef M9_BASELINE
     renderEveryView();
     queueAndRecovery(mesh);
+    checkPairAndState(mesh);
+#if M9_MW31
+    checkTurnTransfer(mesh);
+#endif
     const char *seedText = std::getenv("M9_MESHWORK_SEED");
     if (seedText && *seedText) {
         const auto seed = uint32_t(std::strtoul(seedText, nullptr, 0));

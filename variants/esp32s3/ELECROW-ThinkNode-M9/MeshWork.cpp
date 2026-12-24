@@ -6,6 +6,7 @@
 #include "MeshWorkPager.h"
 #include "MeshWorkProtocol.h"
 #include "slint/ListFrame.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -24,9 +25,44 @@ namespace
 constexpr size_t HEADER = wire::HEADER, MAX_TEXT = wire::BLOCK;
 wire::Objects objects;
 Frame outbound;
-uint8_t recovery = 0;
-constexpr uint32_t TIMEOUT_MS = 45000;
-enum class View { Main, Nodes, Pair, List, Compose, Wait, Error, Detail, Review, Confirm, Gateway, Reader, Result, Outbox };
+enum class View {
+    Main,
+    Nodes,
+    Pair,
+    List,
+    Compose,
+    Wait,
+    Error,
+    Detail,
+    Review,
+    Confirm,
+    Gateway,
+    Reader,
+    Result,
+    Outbox,
+    Paused,
+    Estimate
+};
+struct Retry {
+    uint32_t gap = 3000;
+    unsigned attempts = 0, misses = 0;
+    bool measuring = false;
+
+    void progress(uint32_t elapsed)
+    {
+        if (measuring)
+            gap = (3 * gap + std::clamp<uint32_t>(elapsed, 1000, 15000)) / 4;
+        measuring = true;
+        misses = 0;
+    }
+
+    uint32_t delay(bool partial, bool tail) const
+    {
+        // A missing interior fragment may still be in the mesh retransmission queue.
+        const uint32_t wait = !partial ? 45000 : tail ? std::max<uint32_t>(6000, 2 * gap) : std::max<uint32_t>(18000, 4 * gap);
+        return std::min<uint32_t>(120000, wait << std::min(2U, misses));
+    }
+};
 struct Item {
     uint32_t id;
     std::string name;
@@ -44,7 +80,14 @@ struct Pending {
 };
 struct Client {
     Frame frame;
-    uint32_t own = 0, gateway = 0, keyHash = 0, started = 0;
+    Retry retry;
+    wire::Versions versions;
+    uint32_t turn = 0;
+    unsigned turnIndex = 0;
+    uint8_t turnPage = 0;
+    bool turnMore = false;
+    uint32_t own = 0, gateway = 0, started = 0;
+    GatewayKey pinned{};
     uint32_t task = 0, approval = 0;
     View view = View::Main;
     Op op = Tasks;
@@ -69,7 +112,7 @@ struct Client {
     std::string detail;
     uint8_t taskState = 0;
     std::vector<Item> savedRows;
-    uint32_t selectedHash = 0;
+    GatewayKey selected{};
     std::vector<Item> rows, drafts;
     Item target{};
     std::string body, error, composer;
@@ -103,27 +146,7 @@ void write32(uint8_t *p, uint32_t value)
         p[i] = value >> (8 * i);
 }
 
-bool validText(const uint8_t *p, size_t size)
-{
-    for (size_t i = 0; i < size;) {
-        const uint8_t first = p[i++];
-        if (first < 128) {
-            if ((first < 32 && first != '\n') || first == 127)
-                return false;
-            continue;
-        }
-        if (first < 194 || first > 244)
-            return false;
-        int n = first < 224 ? 1 : first < 240 ? 2 : 3;
-        if (i + n > size || (first == 224 && p[i] < 160) || (first == 237 && p[i] >= 160) || (first == 240 && p[i] < 144) ||
-            (first == 244 && p[i] >= 144))
-            return false;
-        while (n--)
-            if ((p[i++] & 192) != 128)
-                return false;
-    }
-    return true;
-}
+using wire::validText;
 
 void show(View view)
 {
@@ -135,6 +158,7 @@ void show(View view)
 
 void fail(const char *error)
 {
+    c.queued = false;
     show(View::Error);
     c.error = error;
     c.localError = true;
@@ -142,19 +166,19 @@ void fail(const char *error)
 
 bool expired()
 {
-    return c.failed || elapsed(c.started) >= TIMEOUT_MS;
+    return c.failed || elapsed(c.started) >= c.retry.delay(c.object && objects.done(), objects.hasTail());
 }
 
 bool valid(const NodeRecord &node)
 {
-    return node.id > 3 && node.id < UINT32_MAX - 1 && node.id != c.own && node.hasKey && !node.hasBadKey && !node.unmessagable &&
+    return node.id >= 8 && node.id < UINT32_MAX - 1 && node.id != c.own && node.hasKey && !node.hasBadKey && !node.unmessagable &&
            node.user.publicKeySize == 32;
 }
 
-uint32_t fingerprint(Mesh &mesh, uint32_t id)
+GatewayKey fingerprint(Mesh &mesh, uint32_t id)
 {
     auto it = mesh.nodes().find(id);
-    return it != mesh.nodes().end() && valid(it->second) ? it->second.user.publicKeyHash : 0;
+    return it != mesh.nodes().end() && valid(it->second) ? peerKey(id) : GatewayKey{};
 }
 
 void choose(Mesh &mesh)
@@ -185,6 +209,13 @@ bool connected()
 
 void previewRequest();
 
+bool canSend(Mesh &mesh)
+{
+    const auto status = mesh.status();
+    return status.tx && !status.locked && status.own == c.own && c.pinned != GatewayKey{} &&
+           fingerprint(mesh, c.gateway) == c.pinned;
+}
+
 void queueFrame()
 {
     outbound.packetId = c.frame.packetId = randomId();
@@ -199,10 +230,10 @@ void transmit(Mesh &mesh)
 {
     if (c.demo)
         return previewRequest();
-    if (!mesh.status().tx || mesh.status().locked || !c.keyHash || fingerprint(mesh, c.gateway) != c.keyHash)
+    if (!canSend(mesh))
         return fail("Check TX and gateway key");
     c.frame.destination = c.gateway;
-    recovery = 0;
+    c.retry = {};
     Frame *sent = c.sending >= 0 && size_t(c.sending) < c.outbox.size() ? &c.outbox[c.sending].sent : nullptr;
     const bool retry = sent && sent->size;
     c.object = wire::isObject(c.op);
@@ -217,21 +248,70 @@ void transmit(Mesh &mesh)
     queueFrame();
 }
 
+void retryRequest(Mesh &mesh, bool automatic)
+{
+    if (!canSend(mesh))
+        return fail("Check TX and gateway key");
+    if (c.object ? !objects.resume(outbound) : !wire::encodeControl(c.frame, outbound))
+        return fail("Invalid MW3 request");
+    if (!automatic)
+        c.retry = {};
+    else {
+        ++c.retry.attempts;
+        ++c.retry.misses;
+        c.retry.measuring = false;
+    }
+    queueFrame();
+}
+
+void pauseTransfer(Mesh &mesh)
+{
+    const bool dispatched = !c.queued || c.retry.attempts || objects.done();
+    c.queued = false;
+    if (dispatched && canSend(mesh)) {
+        outbound = c.frame;
+        outbound.packetId = randomId();
+        outbound.bytes[3] = 33;
+        outbound.size = wire::PREFIX;
+        c.queued = true;
+    }
+    show(View::Paused);
+}
+
+void abandon(Mesh &mesh)
+{
+    if (wire::EXTENDED && c.object)
+        pauseTransfer(mesh);
+    else
+        c.queued = false;
+}
+
+const wire::Hint &estimate()
+{
+    return c.op == History ? c.versions.history : c.versions.report;
+}
+
 void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::string &text = {}, bool refresh = false)
 {
     if (text.size() > MAX_TEXT)
         return fail("Prompt too long");
+    if (op == Read && wire::EXTENDED && !c.demo)
+        op = ReadPlus;
+    if (op == Read || op == ReadPlus || op == Create || op == Reply || op == Approval)
+        c.versions = {};
     c.op = op;
     c.cached = c.object = false;
     c.queued = false;
-    if (!c.demo && !refresh && !page && (op == History || op == Report) && c.keyHash &&
-        c.keyHash == fingerprint(mesh, c.gateway) && objects.cached(op, id, c.body)) {
+    if (!c.demo && !refresh && !page && (op == History || op == Report) && c.pinned != GatewayKey{} &&
+        c.pinned == fingerprint(mesh, c.gateway) && objects.cached(op, id, c.body)) {
         c.cached = c.object = true;
         c.more = false;
         c.page = 0;
         show(op == Report ? View::Result : View::Reader);
         return;
     }
+    if (!refresh && (op == History || op == Report) && estimate().bytes > 150)
+        return show(View::Estimate);
     c.frame = {};
     auto p = c.frame.bytes;
     p[0] = 'M';
@@ -244,6 +324,10 @@ void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::st
     p[16] = page;
     memcpy(p + HEADER, text.data(), text.size());
     c.frame.size = HEADER + text.size();
+    if (op == Turn) {
+        write32(p + HEADER, c.turn);
+        c.frame.size = HEADER + 4;
+    }
     c.sending = -1;
     if (op == Create || op == Reply) {
         if (c.outbox.size() >= 5)
@@ -266,6 +350,15 @@ void selectTask()
     c.state = c.taskState;
     c.page = 0;
     c.more = false;
+}
+
+void returnToTurns()
+{
+    show(View::List);
+    c.op = Turns;
+    c.page = c.turnPage;
+    c.more = c.turnMore;
+    c.index = c.turnIndex;
 }
 
 void restoreList()
@@ -376,6 +469,14 @@ void previewRequest()
             c.rows.push_back({s.id, s.title, s.state, "#" + std::to_string(s.id) + " / " + PROJECTS[s.project - 1]});
         }
         return show(View::List);
+    }
+    if (c.op == Turns) {
+        c.rows = {{1, "Demo turn", c.taskState}};
+        return show(View::List);
+    }
+    if (c.op == Turn) {
+        c.body = c.detail;
+        return show(View::Reader);
     }
     if (c.op == Create || c.op == Reply) {
         std::string text(reinterpret_cast<const char *>(c.frame.bytes + HEADER), c.frame.size - HEADER);
@@ -491,6 +592,7 @@ void list(slint::ListFrame &p)
     const bool nodes = c.view == View::Nodes;
     p.title(trStatic(p.language, nodes               ? "Select gateway"
                                  : c.op == Spaces    ? "Projects"
+                                 : c.op == Turns     ? "Turns"
                                  : c.op == Approvals ? "Approvals"
                                                      : "Tasks"),
             nodes ? "PKI" : std::string(trStatic(p.language, "Page")) + " " + std::to_string(c.page + 1));
@@ -510,7 +612,11 @@ void list(slint::ListFrame &p)
                                : Icon{icons::Chat},
               r.name, nodes ? nodeId(r.id) : trStatic(p.language, STATES[r.state]), r.subtitle);
     }
-    p.footer("Back", !nodes && c.page ? "< Prev" : "Up", !nodes && c.more ? "Next >" : nodes ? "Down" : "N New", "Open");
+    p.footer("Back", !nodes && c.page ? "< Prev" : "Up",
+             !nodes && c.more         ? "Next >"
+             : nodes || c.op == Turns ? "Down"
+                                      : "N New",
+             "Open");
 }
 
 std::string typed(uint32_t code)
@@ -569,11 +675,21 @@ void detail(slint::ListFrame &p)
     p.box(6, 59, 308, 52, INK, 5);
     p.text(13, 61, 290, trStatic(p.language, "YOU"), 12, AMBER);
     p.text(13, 75, 292, prompt.substr(0, wrappedPrefix(prompt, 292, 35)), 14, AMBER, Align::Start, 35);
-    p.text(10, 113, 296, "MESHWORK", 12, MUTED);
+    p.text(10, 113, 180, "MESHWORK", 12, MUTED);
+    if (wire::EXTENDED)
+        p.right(308, 113, 110, std::string("T ") + trStatic(p.language, "Turns"));
     p.text(10, 127, 300, answer.substr(0, wrappedPrefix(answer, 300, 52)), 14, INK, Align::Start, 52);
     taskButtons(p);
 }
 } // namespace
+
+void poll(Mesh &mesh)
+{
+    if (c.demo || c.view != View::Wait || c.queued || c.retry.attempts >= 8 || c.retry.misses >= 3)
+        return;
+    if (elapsed(c.started) >= c.retry.delay(c.object && objects.done(), objects.hasTail()))
+        retryRequest(mesh, true);
+}
 
 void closeDemo()
 {
@@ -583,11 +699,31 @@ void closeDemo()
     c = std::move(live);
 }
 
+void leave(Mesh &mesh)
+{
+    closeDemo();
+    if (c.view == View::Wait) {
+        abandon(mesh);
+        show(View::Main);
+    } else if (c.view == View::Paused)
+        show(View::Main);
+}
+
+const GatewayKey &pairedKey()
+{
+    return c.pinned;
+}
+
 const Frame *take()
 {
     if (c.demo || !c.queued)
         return nullptr;
     c.queued = false;
+    if (!c.gateway || c.gateway != outbound.destination || c.pinned == GatewayKey{} || peerKey(c.gateway) != c.pinned) {
+        objects.clear();
+        fail("Check gateway key");
+        return nullptr;
+    }
     return &outbound;
 }
 
@@ -608,6 +744,7 @@ static void receiveObject(const uint8_t *packet, size_t size)
     if (progress == wire::Progress::Ignore)
         return;
     if (progress == wire::Progress::Advanced) {
+        c.retry.progress(elapsed(c.started));
         c.started = ticks();
         c.delivered = true;
         c.failed = false;
@@ -616,7 +753,8 @@ static void receiveObject(const uint8_t *packet, size_t size)
     if (progress != wire::Progress::Complete || !objects.state() || objects.state() >= std::size(STATES) ||
         !validText(objects.data(), objects.size())) {
         if (objects.repair(outbound, false)) {
-            recovery = 1;
+            c.retry.measuring = false;
+            ++c.retry.attempts;
             return queueFrame();
         }
         return fail("Invalid MW3 result");
@@ -634,6 +772,10 @@ static void receiveObject(const uint8_t *packet, size_t size)
     c.state = state;
     c.body.assign(reinterpret_cast<const char *>(objects.data()), objects.size());
     if (!command) {
+        if (c.op == History)
+            c.versions.history = {};
+        if (c.op == Report)
+            c.versions.report = {};
         show(c.op == Report ? View::Result : View::Reader);
         return;
     }
@@ -643,6 +785,7 @@ static void receiveObject(const uint8_t *packet, size_t size)
     }
     c.outbox.erase(c.outbox.begin() + c.sending);
     c.sending = -1;
+    c.versions = {};
     c.haveStats = false;
     c.task = id;
     c.taskState = state;
@@ -655,17 +798,19 @@ static void receiveObject(const uint8_t *packet, size_t size)
     while (preview && preview < c.body.size() && (uint8_t(c.body[preview]) & 192) == 128)
         --preview;
     c.detail.append(c.body, 0, preview);
-    if (state == 9) {
+    if (state == 9 && !c.body.empty()) {
         c.op = Report;
         show(View::Result);
     } else
         selectTask();
 }
 
-void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, size_t wireSize)
+void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *key, size_t keySize, const uint8_t *packet,
+             size_t wireSize)
 {
     if (c.demo || c.view != View::Wait || !encrypted || !c.gateway || from != c.gateway || to != c.own || !packet ||
-        wireSize > wire::MAX_PACKET)
+        wireSize > wire::MAX_PACKET || !key || keySize != c.pinned.size() || c.pinned == GatewayKey{} ||
+        memcmp(c.pinned.data(), key, keySize) || peerKey(c.gateway) != c.pinned)
         return;
     if (!wire::validPrefix(packet, wireSize) || memcmp(packet + 4, c.frame.bytes + 4, 8))
         return;
@@ -691,10 +836,10 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
         memcpy(c.counts, data, 4);
         c.haveStats = true;
         show(View::Main);
-    } else if (c.op == Tasks || c.op == Spaces || c.op == Approvals) {
+    } else if (wire::isList(c.op)) {
         std::vector<Item> items;
         while (length) {
-            if (length < 6 || !read32(data) || data[4] >= std::size(STATES) || !data[5] || data[5] > length - 6 ||
+            if (length < 6 || !read32(data) || data[4] >= std::size(STATES) || !data[5] || data[5] > 37 || data[5] > length - 6 ||
                 items.size() >= 4 || !validText(data + 6, data[5]))
                 return;
             std::string label(reinterpret_cast<const char *>(data + 6), data[5]);
@@ -719,14 +864,17 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
             c.approval = id;
             show(View::Review);
         } else {
-            if (c.op != Read)
+            if (c.op != Read && c.op != ReadPlus)
                 c.haveStats = false;
             for (auto &item : c.savedRows)
                 if (item.id == id)
                     item.state = state;
             if (c.listOp == Approvals && state != 5)
                 c.savedRows.clear();
-            if (c.op != Read || state != 9)
+            c.versions = response.versions;
+            if (c.op == ReadPlus && state == 9)
+                objects.refresh(id, c.versions);
+            else if (c.op != Read || state != 9)
                 objects.invalidate(id);
             c.taskState = state;
             c.detail.assign(reinterpret_cast<const char *>(data), length);
@@ -740,6 +888,11 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
     c.page = response.page;
     c.more = response.more;
 }
+
+struct Pairing {
+    uint32_t id;
+    GatewayKey key;
+};
 
 void open(Mesh &mesh)
 {
@@ -756,21 +909,24 @@ void open(Mesh &mesh)
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
         // A new M9 has no MeshWork namespace. Read without creating one on first launch.
         nvs_handle_t handle;
-        uint64_t saved = 0;
+        Pairing saved{};
+        size_t length = sizeof(saved);
         auto result = nvs_open("meshwork", NVS_READONLY, &handle);
         if (result == ESP_OK) {
-            result = nvs_get_u64(handle, "gateway", &saved);
+            result = nvs_get_blob(handle, "peer", &saved, &length);
             nvs_close(handle);
         }
         if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
             c.initialized = false;
             return fail("Cannot read gateway");
         }
-        c.gateway = saved >> 32;
-        c.keyHash = uint32_t(saved);
+        if (result == ESP_OK && length == sizeof(saved) && saved.key != GatewayKey{}) {
+            c.gateway = saved.id;
+            c.pinned = saved.key;
+        }
 #endif
     }
-    if (c.gateway && c.keyHash != fingerprint(mesh, c.gateway)) {
+    if (c.gateway && c.pinned != fingerprint(mesh, c.gateway)) {
         objects.clear();
         if (c.view == View::Wait) {
             c.queued = false;
@@ -803,15 +959,19 @@ bool key(Mesh &mesh, uint32_t code)
         c.tx = mesh.status().tx;
     if (code == Escape) {
         if (c.view == View::Wait)
-            c.queued = false;
+            abandon(mesh);
         if (c.view == View::Main) {
             if (!c.demo)
                 return false;
             closeDemo();
             return true;
         }
-        if (c.view == View::Confirm || c.view == View::Review || c.view == View::Reader || c.view == View::Result ||
-            (c.view == View::Compose && c.task))
+        if (c.op == Turn && (c.view == View::Reader || c.view == View::Paused || c.view == View::Wait))
+            returnToTurns();
+        else if (c.view == View::Confirm || c.view == View::Review || c.view == View::Reader || c.view == View::Result ||
+                 c.view == View::Estimate || (c.view == View::List && c.op == Turns) ||
+                 ((c.view == View::Paused || c.view == View::Wait) && (c.op == History || c.op == Report || c.op == Activity)) ||
+                 (c.view == View::Compose && c.task))
             selectTask();
         else if (c.view == View::Detail)
             restoreList();
@@ -887,7 +1047,7 @@ bool key(Mesh &mesh, uint32_t code)
         move(code, c.rows.size());
         if (enter && !c.rows.empty()) {
             c.target = c.rows[c.index];
-            c.selectedHash = fingerprint(mesh, c.target.id);
+            c.selected = fingerprint(mesh, c.target.id);
             show(View::Pair);
         }
         break;
@@ -895,60 +1055,72 @@ bool key(Mesh &mesh, uint32_t code)
         if (left || right)
             c.yes = right;
         if (enter && c.yes) {
-            const auto hash = fingerprint(mesh, c.target.id);
-            if (!hash || hash != c.selectedHash) {
+            const Pairing pair{c.target.id, fingerprint(mesh, c.target.id)};
+            if (pair.key == GatewayKey{} || pair.key != c.selected) {
                 fail("Node key unavailable");
                 break;
             }
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
             Preferences prefs;
-            if (!prefs.begin("meshwork", false) || !prefs.putULong64("gateway", (uint64_t(c.target.id) << 32) | hash)) {
+            if (!prefs.begin("meshwork", false) || prefs.putBytes("peer", &pair, sizeof(pair)) != sizeof(pair)) {
                 fail("Cannot save gateway");
                 break;
             }
             prefs.end();
 #endif
             objects.clear();
-            c.cached = c.object = false;
-            c.drafts.clear();
-            c.savedRows.clear();
-            c.projects.clear();
-            c.task = c.project = 0;
-            c.online = c.haveStats = false;
-            c.gateway = c.target.id;
-            c.keyHash = hash;
+            c = Client{};
+            c.own = mesh.status().own;
+            c.tx = mesh.status().tx;
+            c.preset = mesh.status().preset ? mesh.status().preset : "LoRa";
+            c.initialized = true;
+            c.gateway = pair.id;
+            c.pinned = pair.key;
             request(mesh, Overview);
         } else if (enter)
             choose(mesh);
         break;
+    case View::Estimate:
+        if (enter)
+            request(mesh, c.op, c.task, 0, {}, true);
+        break;
+    case View::Paused:
+        if (enter)
+            retryRequest(mesh, false);
+        break;
     case View::Wait:
-        if (enter && expired()) {
-            if (c.object && objects.done() && mesh.status().tx && !mesh.status().locked && c.keyHash &&
-                fingerprint(mesh, c.gateway) == c.keyHash && objects.repair(outbound, true)) {
-                recovery = 1;
-                queueFrame();
-            } else
-                transmit(mesh);
-        }
+        if (wire::EXTENDED && c.object && (code == 'p' || code == 'P'))
+            pauseTransfer(mesh);
+        else if (enter && expired())
+            retryRequest(mesh, false);
         break;
     case View::Error:
         if (enter)
             show(View::Main);
         break;
-    case View::List:
+    case View::List: {
+        const uint32_t parent = c.op == Tasks ? c.project : c.op == Turns ? c.task : 0;
         move(code, c.rows.size());
         if (right && c.more && c.page < 255)
-            request(mesh, c.op, c.op == Tasks ? c.project : 0, c.page + 1);
+            request(mesh, c.op, parent, c.page + 1);
         else if (left && c.page)
-            request(mesh, c.op, c.op == Tasks ? c.project : 0, c.page - 1);
-        else if (code == 'n' || code == 'N') {
+            request(mesh, c.op, parent, c.page - 1);
+        else if (c.op == Turns && (code == 'r' || code == 'R'))
+            request(mesh, Turns, c.task);
+        else if (c.op != Turns && (code == 'n' || code == 'N')) {
             if (c.op == Spaces && !c.rows.empty())
                 compose(c.rows[c.index], false);
             else
                 newTask(mesh);
         } else if (enter && !c.rows.empty()) {
             c.target = c.rows[c.index];
-            if (c.op == Spaces) {
+            if (c.op == Turns) {
+                c.turn = c.target.id;
+                c.turnPage = c.page;
+                c.turnMore = c.more;
+                c.turnIndex = c.index;
+                request(mesh, Turn, c.task);
+            } else if (c.op == Spaces) {
                 c.project = c.target.id;
                 request(mesh, Tasks, c.project);
             } else {
@@ -968,11 +1140,14 @@ bool key(Mesh &mesh, uint32_t code)
             }
         }
         break;
+    }
     case View::Compose:
         return edit(mesh, code);
     case View::Detail:
         if (left || right)
             move(left ? Up : Down, 3);
+        else if (wire::EXTENDED && (code == 't' || code == 'T'))
+            request(mesh, Turns, c.task);
         else if (code == Up)
             request(mesh, History, c.task);
         else if (code == Down)
@@ -1022,6 +1197,8 @@ bool key(Mesh &mesh, uint32_t code)
             request(mesh, c.op, c.task, c.page - 1);
         else if (enter && c.view == View::Result)
             compose(c.session, true);
+        else if (enter && c.op == Turn)
+            returnToTurns();
         else if (enter)
             selectTask();
         break;
@@ -1051,7 +1228,11 @@ void drawView(slint::ListFrame &p)
         const char *status = !c.gateway ? "Setup" : connected() ? "Online" : "No reply";
         p.title("MeshWork", c.demo ? "DEMO / Mac" : "Mac / " + c.preset);
         p.box(5, 39, 310, 47, INK, 5);
-        p.text(13, 44, 114, trStatic(p.language, c.demo ? "GO GATEWAY" : "MW3 GATEWAY"), 12, AMBER);
+        p.text(13, 44, 114,
+               trStatic(p.language, c.demo           ? "GO GATEWAY"
+                                    : wire::EXTENDED ? "MW3.1 GATEWAY"
+                                                     : "MW3 GATEWAY"),
+               12, AMBER);
         p.text(13, 60, 114, trStatic(p.language, status), 14, AMBER);
         const char *labels[] = {"Review", "Active", "Queue"};
         for (unsigned i = 0; i < 3; i++) {
@@ -1067,7 +1248,7 @@ void drawView(slint::ListFrame &p)
         break;
     }
     case View::Gateway: {
-        p.title(trStatic(p.language, "Link and queue"), c.demo ? c.preset : "MW3 / " + c.preset);
+        p.title(trStatic(p.language, "Link and queue"), c.demo ? c.preset : (wire::EXTENDED ? "MW3.1 / " : "MW3 / ") + c.preset);
         p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
         const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "DRE / PSRAM"};
         const std::string info[] = {
@@ -1103,14 +1284,24 @@ void drawView(slint::ListFrame &p)
     case View::Nodes:
         list(p);
         break;
-    case View::Pair:
+    case View::Pair: {
         p.title(trStatic(p.language, "Use this gateway?"), "PKI");
-        paragraph(p,
-                  c.target.name + "\n" + nodeId(c.target.id) + "\n" +
-                      trStatic(p.language, "Verify this node on the Mac before sending tasks."),
-                  106);
+        p.text(12, 42, 296, nodeId(c.target.id) + " " + c.target.name);
+        p.text(12, 63, 296, trStatic(p.language, "Check this key on the Mac"), 14);
+        constexpr char KEY_DIGITS[] = "0123456789abcdef";
+        for (size_t line = 0; line < 4; ++line) {
+            std::string text;
+            for (size_t i = 0; i < 8; ++i) {
+                const auto b = c.selected[line * 8 + i];
+                text += KEY_DIGITS[b >> 4];
+                text += KEY_DIGITS[b & 15];
+                text += ' ';
+            }
+            p.text(12, 84 + 19 * line, 296, text, 14);
+        }
         chooseButton(p, "Cancel", "Connect");
         break;
+    }
     case View::Compose: {
         const auto &current = draft();
         p.title(trStatic(p.language, c.task ? "Reply" : "New task"), c.russian ? "RU" : "EN");
@@ -1134,25 +1325,43 @@ void drawView(slint::ListFrame &p)
         p.footer("Back", "Up RU/EN", "Delete", connected() ? "Send" : "Queue");
         break;
     }
+    case View::Estimate:
+        p.title(trStatic(p.language, c.op == History ? "Task history" : "Result"), "MW3.1");
+        paragraph(p,
+                  std::to_string(estimate().bytes) + " B\n" + trStatic(p.language, "Frames without cache") + " " +
+                      std::to_string(estimate().frames),
+                  144);
+        p.footer("Back", "", "", "Open");
+        break;
+    case View::Paused:
+        p.title(trStatic(p.language, "Download paused"), "MW3.1");
+        paragraph(p,
+                  std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
+                      trStatic(p.language, "fragments") + "\n" + trStatic(p.language, "Task not stopped."),
+                  144);
+        p.footer("Cancel", "", "", "Resume");
+        break;
     case View::Wait:
-        p.title("MeshWork", c.object ? "MW3 / " + nodeId(c.gateway) : nodeId(c.gateway));
+        p.title("MeshWork", c.object ? (wire::EXTENDED ? "MW3.1 / " : "MW3 / ") + nodeId(c.gateway) : nodeId(c.gateway));
         p.row(50, 40, false, icons::Network, trStatic(p.language, "Radio"),
               trStatic(p.language, c.delivered ? "Delivered"
                                    : c.failed  ? "Failed"
                                                : "Sent"));
         p.row(90, 40, false, icons::Tool, trStatic(p.language, "Gateway"),
-              trStatic(p.language, expired()  ? "No reply"
-                                   : recovery ? "Repair"
-                                              : "Waiting"));
+              trStatic(p.language, expired()          ? "No reply"
+                                   : c.retry.attempts ? "Repair"
+                                                      : "Waiting"));
         if (c.object && objects.parts() && !expired())
             p.text(12, 157, 296,
-                   "MW3  " + std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
-                       trStatic(p.language, "fragments"),
+                   (wire::EXTENDED ? "MW3.1  " : "MW3  ") + std::to_string(objects.done()) + " / " +
+                       std::to_string(objects.parts()) + " " + trStatic(p.language, "fragments"),
                    14);
         else
             p.text(12, 157, 296, trStatic(p.language, expired() ? "Retry uses the same request ID." : "Esc leaves this screen."),
                    14);
-        p.footer("Back", "", "", expired() ? "Retry" : "Wait");
+        if (wire::EXTENDED && c.object)
+            p.text(12, 184, 296, trStatic(p.language, "Esc cancels transfer only."), 14);
+        p.footer("Back", wire::EXTENDED && c.object ? "P Pause" : "", "", expired() ? "Retry" : "Wait");
         break;
     case View::Error:
         p.title("MeshWork", trStatic(p.language, "Check link"));
@@ -1163,9 +1372,10 @@ void drawView(slint::ListFrame &p)
         detail(p);
         break;
     case View::Reader: {
-        p.title(trStatic(p.language, c.op == Activity ? "Activity" : "Task history"),
+        p.title(c.op == Turn ? std::string(trStatic(p.language, "Turns")) + " / " + std::to_string(c.turn)
+                             : trStatic(p.language, c.op == Activity ? "Activity" : "Task history"),
                 c.cached   ? trStatic(p.language, "Cached / R Sync")
-                : c.object ? "MW3 / R Sync"
+                : c.object ? (wire::EXTENDED ? "MW3.1 / R Sync" : "MW3 / R Sync")
                            : trStatic(p.language, STATES[c.taskState]));
         if (c.op == Activity && std::count(c.body.begin(), c.body.end(), '\n') < 6 &&
             wrappedPrefix(c.body, 278, 158) == c.body.size()) {
@@ -1185,12 +1395,12 @@ void drawView(slint::ListFrame &p)
             }
         } else
             paragraph(p, c.body, 158);
-        p.footer("Back", "Earlier", "Later", "Task");
+        p.footer("Back", "Earlier", "Later", c.op == Turn ? "Turns" : "Task");
         break;
     }
     case View::Result: {
         p.title(trStatic(p.language, "Result"), c.cached   ? trStatic(p.language, "Cached / R Sync")
-                                                : c.object ? "MW3 / R Sync"
+                                                : c.object ? (wire::EXTENDED ? "MW3.1 / R Sync" : "MW3 / R Sync")
                                                            : c.session.name);
         bool more = false;
         auto text = visible(c.body, 122, c.line, more);

@@ -2,6 +2,7 @@
 #include "MeshWorkObjects.h"
 #include <Crypto.h>
 #include <SHA256.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <lgfx/utility/lgfx_miniz.h>
@@ -16,8 +17,43 @@ namespace
 {
 constexpr size_t OFFSET = 14, SPAN = MAX_PACKET - OFFSET, META = 23, TAG = 16;
 constexpr uint8_t LITERAL = 128, DEFLATE = 129, SAME = 130, PATCH = 131;
+constexpr uint8_t SLIDE = 132, DICTIONARY = 133;
 constexpr size_t MAX_PARTS = (Objects::LIMIT + META + SPAN - 1) / SPAN;
 static_assert(MAX_PARTS == 48);
+
+bool expandTokens(const uint8_t *src, size_t input, uint8_t *out, size_t size)
+{
+    static constexpr const char *tokens[] = {
+#include "dictionary.inc"
+    };
+    static_assert(sizeof(tokens) / sizeof(*tokens) <= 255);
+    while (input) {
+        auto b = *src++;
+        --input;
+        if (b == 255) {
+            if (!input)
+                return false;
+            b = *src++;
+            --input;
+            if (b != 255) {
+                if (b >= sizeof(tokens) / sizeof(*tokens))
+                    return false;
+                auto len = strlen(tokens[b]);
+                if (len > size)
+                    return false;
+                memcpy(out, tokens[b], len);
+                out += len;
+                size -= len;
+                continue;
+            }
+        }
+        if (!size)
+            return false;
+        *out++ = b;
+        --size;
+    }
+    return size == 0;
+}
 
 void *reserveBytes(size_t n)
 {
@@ -194,7 +230,18 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
         return false;
     const auto op = plain.bytes[3];
     const auto id = get32(plain.bytes + 12);
-    if (!id || !isObject(op) || ((op != Create && op != Reply) && plain.size != HEADER))
+    if (!id || !isObject(op))
+        return false;
+    if (op == Create || op == Reply) {
+        const auto *text = plain.bytes + HEADER;
+        const auto n = plain.size - HEADER;
+        if (!validText(text, n) || std::all_of(text, text + n, [](uint8_t b) { return b == ' ' || b == '\n'; }))
+            return false;
+    }
+    if (op == Turn) {
+        if (plain.size != HEADER + 4 || plain.bytes[17] || !get32(plain.bytes + HEADER) || retry)
+            return false;
+    } else if (op != Create && op != Reply && plain.size != HEADER)
         return false;
     if (!work) {
         void *mem = reserveBytes(sizeof(Workspace));
@@ -203,6 +250,11 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
         work = new (mem) Workspace{};
     }
     restart(false);
+    if (op == Turn) {
+        work->base = nullptr;
+        work->query = packet = plain;
+        return true;
+    }
     const size_t n = plain.size - HEADER;
     digest(plain.bytes + HEADER, n, work->prompt);
     auto *base = work->find(op, id);
@@ -239,7 +291,10 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
 Progress Objects::append(const uint8_t *p, size_t n)
 {
     if (!work || !p || n <= OFFSET || n > MAX_PACKET || memcmp(p, "MW\3", 3) || memcmp(p + 4, work->query.bytes + 4, 8) ||
-        p[3] < LITERAL || p[3] > (full ? DEFLATE : PATCH))
+        p[3] < LITERAL ||
+        p[3] > (full       ? DEFLATE
+                : EXTENDED ? DICTIONARY
+                           : PATCH))
         return Progress::Ignore;
     const uint8_t seq = p[12], total = p[13];
     const size_t off = size_t(seq) * SPAN, bytes = n - OFFSET;
@@ -266,7 +321,8 @@ Progress Objects::append(const uint8_t *p, size_t n)
 
 bool Objects::decode()
 {
-    if (length < META || !task() || size() > LIMIT || (work->query.bytes[3] != Create && task() != get32(work->query.bytes + 12)))
+    if (length < META || !task() || !state() || state() > 10 || size() > LIMIT ||
+        (work->query.bytes[3] != Create && task() != get32(work->query.bytes + 12)))
         return false;
     const size_t n = size();
     size_t input = length - META;
@@ -286,6 +342,9 @@ bool Objects::decode()
                 TINFL_STATUS_DONE ||
             output != n || input != length - META || d.m_num_bits >= 8)
             return false;
+    } else if (method == DICTIONARY) {
+        if (!expandTokens(src, input, dst, n))
+            return false;
     } else {
         auto *base = work->base;
         if (!base || !matches(base->data, base->size, work->query.bytes + HEADER))
@@ -294,6 +353,15 @@ bool Objects::decode()
             if (input || base->size != n)
                 return false;
             memcpy(dst, base->data, n);
+        } else if (method == SLIDE) {
+            if (input < 4 || work->query.bytes[3] != History)
+                return false;
+            const size_t keep = get16(src), drop = get16(src + 2);
+            if (keep + drop > base->size || base->size - drop + input - 4 != n)
+                return false;
+            memcpy(dst, base->data, keep);
+            memcpy(dst + keep, base->data + keep + drop, base->size - keep - drop);
+            memcpy(dst + base->size - drop, src + 4, input - 4);
         } else {
             if (input < 4)
                 return false;
@@ -305,7 +373,7 @@ bool Objects::decode()
             memcpy(dst + n - right, base->data + base->size - right, right);
         }
     }
-    return matches(dst, n, work->stream + 7);
+    return matches(dst, n, work->stream + 7) && validText(dst, n);
 }
 
 bool Objects::repair(Frame &packet, bool selective)
@@ -318,9 +386,17 @@ bool Objects::repair(Frame &packet, bool selective)
         while (mask & (uint64_t(1) << i))
             ++i;
         const unsigned start = i & ~7U;
+        const auto missing = (((uint64_t(1) << count) - 1) & ~mask);
+        if (EXTENDED && (missing >> (start + 8))) {
+            packet.bytes[3] = 32;
+            for (unsigned j = 0; j < 6; ++j)
+                packet.bytes[PREFIX + j] = missing >> (8 * j);
+            packet.size = PREFIX + 6;
+            return true;
+        }
         packet.bytes[3] = 31;
         packet.bytes[12] = start;
-        packet.bytes[13] = (((uint64_t(1) << count) - 1) & ~mask) >> start;
+        packet.bytes[13] = missing >> start;
         packet.size = 14;
         return true;
     }
@@ -332,15 +408,48 @@ bool Objects::repair(Frame &packet, bool selective)
     return true;
 }
 
+bool Objects::resume(Frame &packet)
+{
+    if (!work || verified || (count && received == count))
+        return false;
+    if (received)
+        return repair(packet, true);
+    packet = work->query;
+    if (full) {
+        packet.bytes[3] = 30;
+        packet.size = PREFIX;
+    }
+    return true;
+}
+
 void Objects::accept()
 {
     if (!verified)
         return;
     verified = false;
-    if (work->query.bytes[3] == Create || work->query.bytes[3] == Reply)
+    const auto op = work->query.bytes[3];
+    if (op == Create || op == Reply || (op != Turn && state() != 9))
         invalidate(task());
-    if (size() && state() == 9)
+    if ((op == History || op == Report) && !size())
+        for (auto &e : work->entries)
+            if (e.task == task() && e.resource == op)
+                e.current = false;
+    if (size() && state() == 9 && op != Turn)
         work->store(task(), size());
+}
+
+void Objects::refresh(uint32_t task, const Versions &versions)
+{
+    if (!work)
+        return;
+    for (auto &e : work->entries) {
+        if (e.task != task || (e.resource != History && e.resource != Report))
+            continue;
+        const auto &hint = e.resource == History ? versions.history : versions.report;
+        e.current = hint.frames && e.size == hint.bytes && !memcmp(e.tag, hint.tag, TAG);
+        if (e.current)
+            e.revision = ++work->clock;
+    }
 }
 
 void Objects::invalidate(uint32_t task)
