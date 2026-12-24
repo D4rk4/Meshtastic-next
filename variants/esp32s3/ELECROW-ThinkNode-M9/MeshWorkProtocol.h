@@ -50,8 +50,10 @@ struct Versions {
 bool validText(const uint8_t *p, size_t size);
 bool validPrefix(const uint8_t *data, size_t size);
 bool encodeControl(const Frame &request, Frame &packet);
+bool decodeBusy(const Frame &request, const uint8_t *packet, size_t size, uint16_t &seconds);
 struct Control {
     Versions versions;
+    std::array<uint8_t, 8> turnToken{};
     uint32_t id = 0;
     uint8_t state = 0, page = 0;
     bool more = false;

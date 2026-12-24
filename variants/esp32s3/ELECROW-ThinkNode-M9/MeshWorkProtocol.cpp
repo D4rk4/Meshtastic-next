@@ -41,6 +41,18 @@ static uint32_t objectId(const uint8_t *p)
     return p[0] | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 
+bool decodeBusy(const Frame &request, const uint8_t *packet, size_t size, uint16_t &seconds)
+{
+    if (!EXTENDED || size != 14 || !validPrefix(request.bytes, request.size) || !validPrefix(packet, size) || packet[3] != 0xfe ||
+        memcmp(request.bytes + 4, packet + 4, 8))
+        return false;
+    const uint16_t wait = uint16_t(packet[12]) | (uint16_t(packet[13]) << 8);
+    if (!wait || wait > 3600)
+        return false;
+    seconds = wait;
+    return true;
+}
+
 bool encodeControl(const Frame &request, Frame &packet)
 {
     if (request.size != HEADER || !validPrefix(request.bytes, request.size))
@@ -105,12 +117,32 @@ bool decodeControl(const Frame &request, const uint8_t *packet, size_t size, Con
         if (size != 4)
             return false;
     } else if (isList(op)) {
-        if (size < 2 || p[0] != request.bytes[16] || p[1] > 1 || (p[0] == 255 && p[1]))
+        const bool turns = op == Turns;
+        if (size < 2 || p[0] != request.bytes[16] || (turns ? (p[1] != 0x80 && p[1] != 0x81) : p[1] > 1) ||
+            (p[0] == 255 && (p[1] & 1)))
             return false;
         out.page = p[0];
-        out.more = p[1];
+        out.more = p[1] & 1;
         p += 2;
         size -= 2;
+        if (turns) {
+            static constexpr uint8_t zero[8]{};
+            if (size < sizeof(zero) || !memcmp(p, zero, sizeof(zero)))
+                return false;
+            memcpy(out.turnToken.data(), p, out.turnToken.size());
+            p += out.turnToken.size();
+            size -= out.turnToken.size();
+            const uint8_t *row = p;
+            size_t remaining = size;
+            unsigned count = 0;
+            while (remaining) {
+                if (remaining < 6 || !objectId(row) || row[4] > 10 || !row[5] || row[5] > 35 || row[5] > remaining - 6 ||
+                    ++count > 4 || !validText(row + 6, row[5]))
+                    return false;
+                remaining -= 6 + row[5];
+                row += 6 + row[5];
+            }
+        }
     } else {
         if (size < 5 || !(out.id = objectId(p)) || !p[4] || p[4] > 10)
             return false;

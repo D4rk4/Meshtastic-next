@@ -107,8 +107,15 @@ struct Entry {
 };
 } // namespace
 
-// The display task owns the only transfer. No eviction is allowed until it
-// validates.
+// Park only the in-flight stream. The inflater, result buffer and cache stay shared.
+struct Objects::Partial {
+    uint64_t mask;
+    uint16_t length;
+    uint8_t method, count, received;
+    bool full;
+    uint8_t stream[LIMIT + META];
+};
+
 struct Objects::Workspace {
     lgfx_tinfl_decompressor inflater;
     uint8_t stream[LIMIT + META], result[LIMIT];
@@ -119,7 +126,7 @@ struct Objects::Workspace {
     Frame query{};
     uint8_t prompt[TAG]{};
 
-    Entry *find(uint8_t op, uint32_t id)
+    Entry *find(uint8_t op, uint32_t id, const uint8_t *tag = nullptr)
     {
         Entry *match = nullptr;
         for (auto &e : entries) {
@@ -127,7 +134,7 @@ struct Objects::Workspace {
                 continue;
             const bool same = (op == Create || op == Reply) ? (e.op == op && e.parent == id && !memcmp(e.prompt, prompt, TAG))
                                                             : (e.resource == op && e.task == id);
-            if (same && (!match || match->revision < e.revision))
+            if (same && (!tag || !memcmp(e.tag, tag, TAG)) && (!match || match->revision < e.revision))
                 match = &e;
         }
         if (match)
@@ -224,6 +231,42 @@ void Objects::restart(bool literal)
     mask = length = method = count = received = 0;
 }
 
+bool Objects::activeRequest(const Frame &packet) const
+{
+    return work && !verified && (!count || received < count) && packet.size == work->query.size &&
+           !memcmp(packet.bytes, work->query.bytes, packet.size);
+}
+
+bool Objects::save(Saved &saved) const
+{
+    if (!work || !received || received == count || saved)
+        return true;
+    auto *mem = reserveBytes(sizeof(Partial));
+    if (!mem)
+        return false;
+    auto *part = new (mem) Partial{mask, length, method, count, received, full, {}};
+    memcpy(part->stream, work->stream, sizeof(part->stream));
+    saved = Saved(part, [](Partial *p) {
+        clean(p, sizeof(Partial));
+        free(p);
+    });
+    return true;
+}
+
+void Objects::restore(Saved &saved)
+{
+    if (!saved)
+        return;
+    mask = saved->mask;
+    length = saved->length;
+    method = saved->method;
+    count = saved->count;
+    received = saved->received;
+    full = saved->full;
+    memcpy(work->stream, saved->stream, sizeof(saved->stream));
+    saved.reset();
+}
+
 bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
 {
     if (plain.size < HEADER || plain.size > HEADER + BLOCK || !validPrefix(plain.bytes, plain.size) || plain.bytes[16])
@@ -239,7 +282,9 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
             return false;
     }
     if (op == Turn) {
-        if (plain.size != HEADER + 4 || plain.bytes[17] || !get32(plain.bytes + HEADER) || retry)
+        if (plain.size != HEADER + 12 || plain.bytes[17] || !get32(plain.bytes + HEADER) ||
+            std::all_of(plain.bytes + HEADER + 4, plain.bytes + HEADER + 12, [](uint8_t b) { return !b; }) ||
+            (retry && (retry->size != plain.size || memcmp(retry->bytes, plain.bytes, plain.size))))
             return false;
     } else if (op != Create && op != Reply && plain.size != HEADER)
         return false;
@@ -252,16 +297,20 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
     restart(false);
     if (op == Turn) {
         work->base = nullptr;
-        work->query = packet = plain;
+        packet = retry ? *retry : plain;
+        packet.packetId = plain.packetId;
+        work->query = packet;
         return true;
     }
     const size_t n = plain.size - HEADER;
     digest(plain.bytes + HEADER, n, work->prompt);
-    auto *base = work->find(op, id);
-    if (!base && op == Reply)
-        base = work->find(Report, id);
-    if (base && (!matches(base->data, base->size, base->tag) || HEADER + TAG + n > MAX_PACKET))
-        base = nullptr;
+    const auto findBase = [&](const uint8_t *tag) {
+        auto *entry = work->find(op, id, tag);
+        if (!entry && op == Reply)
+            entry = work->find(Report, id, tag);
+        return entry && matches(entry->data, entry->size, entry->tag) ? entry : nullptr;
+    };
+    Entry *base = nullptr;
     if (retry) {
         if (retry->size < HEADER || retry->size > MAX_PACKET || retry->bytes[2] != VERSION ||
             memcmp(plain.bytes + 3, retry->bytes + 3, 13) || (retry->bytes[16] != 0 && retry->bytes[16] != TAG) ||
@@ -269,9 +318,12 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
             memcmp(plain.bytes + HEADER, retry->bytes + HEADER + retry->bytes[16], n))
             return false;
         packet = *retry;
-        if (base && (!packet.bytes[16] || memcmp(base->tag, packet.bytes + HEADER, TAG)))
-            base = nullptr;
+        // A different revision may have become current while this command was queued.
+        if (packet.bytes[16])
+            base = findBase(packet.bytes + HEADER);
     } else {
+        if (HEADER + TAG + n <= MAX_PACKET)
+            base = findBase(nullptr);
         packet = plain;
         packet.bytes[2] = VERSION;
         packet.bytes[16] = base ? TAG : 0;
@@ -408,11 +460,13 @@ bool Objects::repair(Frame &packet, bool selective)
     return true;
 }
 
-bool Objects::resume(Frame &packet)
+bool Objects::resume(Frame &packet, bool forceFull)
 {
     if (!work || verified || (count && received == count))
         return false;
-    if (received)
+    if (forceFull)
+        full = true;
+    else if (received)
         return repair(packet, true);
     packet = work->query;
     if (full) {

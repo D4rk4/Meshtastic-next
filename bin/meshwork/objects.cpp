@@ -81,9 +81,15 @@ static void profiles()
     Objects objects;
     assert(!objects.begin(request, sent));
     request.bytes[18] = 2;
+    assert(!objects.begin(request, sent));
+    request.size = HEADER + 12;
+    assert(!objects.begin(request, sent));
+    const uint8_t token[] = {1, 2, 0, 4, 5, 6, 7, 8};
+    memcpy(request.bytes + HEADER + 4, token, sizeof(token));
     assert(objects.begin(request, sent) == EXTENDED);
     if (EXTENDED)
-        assert(sent.size == 22 && !memcmp(sent.bytes, request.bytes, 22));
+        assert(sent.size == 30 && !memcmp(sent.bytes, request.bytes, 30) &&
+               !memcmp(sent.bytes + HEADER + 4, token, sizeof(token)));
     request.size = HEADER;
     request.bytes[3] = History;
     auto append = [&](const Frame &f) { return objects.append(f.bytes, f.size); };
@@ -169,9 +175,43 @@ static void profiles()
     puts(EXTENDED ? "PASS MW3.1 controls, bounds, mask and delta methods" : "PASS MW3 compatibility and bounds");
 }
 
+// CREATE is keyed by project and prompt. A later result must not replace the base named by a parked request.
+static void parkedCreateBase()
+{
+    Objects receiver;
+    Frame request{}, sent{};
+    memcpy(request.bytes, "MW\3", 3);
+    request.bytes[3] = Create;
+    request.bytes[4] = 1;
+    request.bytes[12] = 7;
+    request.bytes[HEADER] = 'Q';
+    request.size = HEADER + 1;
+    auto accept = [&](const char *text, uint8_t task) {
+        assert(receiver.begin(request, sent));
+        auto reply = response(sent, text, 128, text).front();
+        reply.bytes[14] = task;
+        assert(receiver.append(reply.bytes, reply.size) == Progress::Complete);
+        receiver.accept();
+    };
+    accept("first", 41);
+    ++request.bytes[4];
+    Frame parked{};
+    assert(receiver.begin(request, parked) && parked.bytes[16] == 16);
+    ++request.bytes[4];
+    accept("second", 42);
+    --request.bytes[4];
+    assert(receiver.begin(request, sent, &parked) && !memcmp(sent.bytes, parked.bytes, parked.size));
+    auto same = response(sent, "first", 130, "").front();
+    same.bytes[14] = 43;
+    assert(receiver.append(same.bytes, same.size) == Progress::Complete);
+    assert(receiver.task() == 43 && receiver.size() == 5 && !memcmp(receiver.data(), "first", 5));
+    puts("PASS CREATE retry uses original tagged base across project revisions");
+}
+
 int main()
 {
     profiles();
+    parkedCreateBase();
     // A compact control must bind to the request ID, operation and page.
     Frame req{}, sent{};
     req.size = HEADER;

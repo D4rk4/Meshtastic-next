@@ -77,25 +77,30 @@ struct Pending {
     Frame frame;
     std::string title;
     Frame sent{};
+    uint32_t busyStarted = 0, busyDuration = 0;
+    uint8_t busyOp = 0;
+    wire::Objects::Saved partial{nullptr, nullptr};
 };
 struct Client {
     Frame frame;
+    Frame original;
     Retry retry;
     wire::Versions versions;
+    std::array<uint8_t, 8> turnToken{};
     uint32_t turn = 0;
     unsigned turnIndex = 0;
     uint8_t turnPage = 0;
     bool turnMore = false;
-    uint32_t own = 0, gateway = 0, started = 0;
+    uint32_t own = 0, gateway = 0, started = 0, busyStarted = 0, busyDuration = 0, lastSentPacketId = 0;
     GatewayKey pinned{};
     uint32_t task = 0, approval = 0;
     View view = View::Main;
     Op op = Tasks;
     unsigned index = 0, line = 0;
-    uint8_t page = 0, state = 0;
+    uint8_t page = 0, state = 0, lastSentOp = 0, busyOp = 0;
     bool queued = false, delivered = false, failed = false, more = false, yes = false;
     bool demo = false;
-    bool object = false, cached = false, localError = false;
+    bool object = false, cached = false, localError = false, busy = false, busyInvalid = false;
     bool initialized = false, russian = false, creating = false, haveStats = false, online = false, tx = false;
     uint8_t counts[4]{};
     uint32_t lastSeen = 0;
@@ -159,6 +164,7 @@ void show(View view)
 void fail(const char *error)
 {
     c.queued = false;
+    c.busy = c.busyInvalid = false;
     show(View::Error);
     c.error = error;
     c.localError = true;
@@ -166,7 +172,28 @@ void fail(const char *error)
 
 bool expired()
 {
-    return c.failed || elapsed(c.started) >= c.retry.delay(c.object && objects.done(), objects.hasTail());
+    return !c.busy && (c.failed || elapsed(c.started) >= c.retry.delay(c.object && objects.done(), objects.hasTail()));
+}
+
+uint32_t busyRemaining(uint32_t start, uint32_t duration)
+{
+    const uint32_t spent = elapsed(start);
+    return spent >= duration ? 0 : (duration - spent + 999) / 1000;
+}
+
+uint32_t busyRemaining()
+{
+    return c.busy ? busyRemaining(c.busyStarted, c.busyDuration) : 0;
+}
+
+std::string retryIn(Language language, uint32_t seconds)
+{
+    return std::string(trStatic(language, "Retry in")) + " " + std::to_string(seconds) + " " + trStatic(language, "sec");
+}
+
+bool reloadTurns()
+{
+    return wire::EXTENDED && c.view == View::Error && !c.localError && c.op == Turn && c.task;
 }
 
 bool valid(const NodeRecord &node)
@@ -216,14 +243,38 @@ bool canSend(Mesh &mesh)
            fingerprint(mesh, c.gateway) == c.pinned;
 }
 
+uint32_t nextPacketId()
+{
+    auto packetId = randomId();
+    while (packetId == c.frame.packetId || packetId == c.lastSentPacketId)
+        packetId += 2;
+    return packetId;
+}
+
 void queueFrame()
 {
-    outbound.packetId = c.frame.packetId = randomId();
+    const auto packetId = nextPacketId();
+    outbound.packetId = c.frame.packetId = packetId;
+    if (c.sending >= 0 && size_t(c.sending) < c.outbox.size())
+        c.outbox[c.sending].frame.packetId = packetId;
     outbound.destination = c.gateway;
     c.started = ticks();
     c.delivered = c.failed = false;
     c.queued = true;
     show(View::Wait);
+}
+
+bool selectBusyRetry()
+{
+    if (c.busyInvalid && c.object) {
+        if (!objects.begin(c.frame, outbound, &c.original))
+            return false;
+    } else if (c.object && (c.busyOp == 31 || c.busyOp == 32) && objects.resume(outbound))
+        return true;
+    if (c.object && c.busyOp == 30)
+        return objects.resume(outbound, true);
+    outbound = c.original;
+    return true;
 }
 
 void transmit(Mesh &mesh)
@@ -232,26 +283,64 @@ void transmit(Mesh &mesh)
         return previewRequest();
     if (!canSend(mesh))
         return fail("Check TX and gateway key");
+    c.busy = c.busyInvalid = false;
     c.frame.destination = c.gateway;
     c.retry = {};
-    Frame *sent = c.sending >= 0 && size_t(c.sending) < c.outbox.size() ? &c.outbox[c.sending].sent : nullptr;
+    Pending *pending = c.sending >= 0 && size_t(c.sending) < c.outbox.size() ? &c.outbox[c.sending] : nullptr;
+    Frame *sent = pending ? &pending->sent : nullptr;
     const bool retry = sent && sent->size;
+    const bool resumingBusy = pending && pending->busyDuration && retry;
+    const bool waiting = resumingBusy && elapsed(pending->busyStarted) < pending->busyDuration;
+    if (resumingBusy)
+        c.busyOp = pending->busyOp;
     c.object = wire::isObject(c.op);
     if (c.object) {
-        if (!objects.begin(c.frame, outbound, retry ? sent : nullptr))
-            return fail("MW3 buffer unavailable");
+        if (retry && objects.activeRequest(*sent)) {
+            outbound = *sent;
+        } else {
+            // A queued reply can outlive the foreground transfer and its BUSY deadline.
+            for (auto &other : c.outbox)
+                if (&other != pending && other.sent.size && objects.activeRequest(other.sent) && !objects.save(other.partial))
+                    return fail("MW3 buffer unavailable");
+            if (!objects.begin(c.frame, outbound, retry ? sent : nullptr))
+                return fail("MW3 buffer unavailable");
+            if (retry)
+                objects.restore(pending->partial);
+        }
     } else if (!wire::encodeControl(c.frame, outbound))
         return fail("Invalid MW3 request");
+    c.original = outbound;
     // Preserve the request ID and the original base hint across retries.
     if (sent && !retry)
         *sent = outbound;
+    if (waiting) {
+        c.busy = c.delivered = true;
+        c.busyStarted = pending->busyStarted;
+        c.busyDuration = pending->busyDuration;
+        c.queued = c.failed = false;
+        return show(View::Wait);
+    }
+    if (resumingBusy && !selectBusyRetry())
+        return fail("Invalid MW3 request");
+    if (pending)
+        pending->busyDuration = 0;
     queueFrame();
 }
 
 void retryRequest(Mesh &mesh, bool automatic)
 {
+    if (c.busy && busyRemaining())
+        return;
     if (!canSend(mesh))
         return fail("Check TX and gateway key");
+    if (c.busy) {
+        if (!selectBusyRetry())
+            return fail("Invalid MW3 request");
+        c.busy = c.busyInvalid = false;
+        if (c.sending >= 0 && size_t(c.sending) < c.outbox.size())
+            c.outbox[c.sending].busyDuration = 0;
+        return queueFrame();
+    }
     if (c.object ? !objects.resume(outbound) : !wire::encodeControl(c.frame, outbound))
         return fail("Invalid MW3 request");
     if (!automatic)
@@ -270,7 +359,7 @@ void pauseTransfer(Mesh &mesh)
     c.queued = false;
     if (dispatched && canSend(mesh)) {
         outbound = c.frame;
-        outbound.packetId = randomId();
+        outbound.packetId = nextPacketId();
         outbound.bytes[3] = 33;
         outbound.size = wire::PREFIX;
         c.queued = true;
@@ -284,6 +373,7 @@ void abandon(Mesh &mesh)
         pauseTransfer(mesh);
     else
         c.queued = false;
+    c.busy = c.busyInvalid = false;
 }
 
 const wire::Hint &estimate()
@@ -299,6 +389,7 @@ void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::st
         op = ReadPlus;
     if (op == Read || op == ReadPlus || op == Create || op == Reply || op == Approval)
         c.versions = {};
+    c.busy = c.busyInvalid = false;
     c.op = op;
     c.cached = c.object = false;
     c.queued = false;
@@ -326,7 +417,8 @@ void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::st
     c.frame.size = HEADER + text.size();
     if (op == Turn) {
         write32(p + HEADER, c.turn);
-        c.frame.size = HEADER + 4;
+        memcpy(p + HEADER + 4, c.turnToken.data(), c.turnToken.size());
+        c.frame.size = HEADER + 12;
     }
     c.sending = -1;
     if (op == Create || op == Reply) {
@@ -685,7 +777,14 @@ void detail(slint::ListFrame &p)
 
 void poll(Mesh &mesh)
 {
-    if (c.demo || c.view != View::Wait || c.queued || c.retry.attempts >= 8 || c.retry.misses >= 3)
+    if (c.demo || c.view != View::Wait || c.queued)
+        return;
+    if (c.busy) {
+        if (!busyRemaining())
+            retryRequest(mesh, true);
+        return;
+    }
+    if (c.retry.attempts >= 8 || c.retry.misses >= 3)
         return;
     if (elapsed(c.started) >= c.retry.delay(c.object && objects.done(), objects.hasTail()))
         retryRequest(mesh, true);
@@ -705,8 +804,10 @@ void leave(Mesh &mesh)
     if (c.view == View::Wait) {
         abandon(mesh);
         show(View::Main);
-    } else if (c.view == View::Paused)
+    } else if (c.view == View::Paused) {
+        c.busy = c.busyInvalid = false;
         show(View::Main);
+    }
 }
 
 const GatewayKey &pairedKey()
@@ -724,12 +825,14 @@ const Frame *take()
         fail("Check gateway key");
         return nullptr;
     }
+    c.lastSentOp = outbound.bytes[3];
+    c.lastSentPacketId = outbound.packetId;
     return &outbound;
 }
 
 void delivery(uint32_t from, uint32_t id, bool failed)
 {
-    if (c.demo || c.view != View::Wait || !id || id != c.frame.packetId || (from != c.gateway && from != c.own))
+    if (c.demo || c.busy || c.view != View::Wait || !id || id != c.frame.packetId || (from != c.gateway && from != c.own))
         return;
     if (failed) {
         c.failed = true;
@@ -752,6 +855,10 @@ static void receiveObject(const uint8_t *packet, size_t size)
     }
     if (progress != wire::Progress::Complete || !objects.state() || objects.state() >= std::size(STATES) ||
         !validText(objects.data(), objects.size())) {
+        if (c.busy) {
+            c.busyInvalid = objects.parts() && objects.done() == objects.parts();
+            return;
+        }
         if (objects.repair(outbound, false)) {
             c.retry.measuring = false;
             ++c.retry.attempts;
@@ -765,6 +872,7 @@ static void receiveObject(const uint8_t *packet, size_t size)
     if (command && (c.sending < 0 || size_t(c.sending) >= c.outbox.size()))
         return;
     objects.accept();
+    c.busy = c.busyInvalid = false;
     c.lastSeen = ticks();
     c.online = true;
     c.queued = c.more = c.cached = false;
@@ -814,9 +922,29 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *key, siz
         return;
     if (!wire::validPrefix(packet, wireSize) || memcmp(packet + 4, c.frame.bytes + 4, 8))
         return;
+    if (packet[3] == 0xfe) {
+        uint16_t seconds = 0;
+        if (!wire::decodeBusy(c.frame, packet, wireSize, seconds))
+            return;
+        if (!c.busy)
+            c.busyOp = c.lastSentOp;
+        c.busy = true;
+        c.busyStarted = ticks();
+        c.busyDuration = uint32_t(seconds) * 1000;
+        if (c.sending >= 0 && size_t(c.sending) < c.outbox.size()) {
+            c.outbox[c.sending].busyStarted = c.busyStarted;
+            c.outbox[c.sending].busyDuration = c.busyDuration;
+            c.outbox[c.sending].busyOp = c.busyOp;
+        }
+        c.queued = c.failed = false;
+        c.delivered = c.online = true;
+        c.lastSeen = c.busyStarted;
+        c.retry.measuring = false;
+        return;
+    }
     if (packet[3] == wire::ERROR_REPLY) {
         if (wireSize > wire::PREFIX && validText(packet + wire::PREFIX, wireSize - wire::PREFIX)) {
-            c.queued = false;
+            c.queued = c.busy = c.busyInvalid = false;
             c.error.assign(reinterpret_cast<const char *>(packet + wire::PREFIX), wireSize - wire::PREFIX);
             c.localError = false;
             show(View::Error);
@@ -849,6 +977,8 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *key, siz
             data += 6 + data[5];
         }
         c.rows = std::move(items);
+        if (c.op == Turns)
+            c.turnToken = response.turnToken;
         if (c.op == Spaces)
             c.projects = c.rows;
         if (c.op == Spaces && c.creating && !c.rows.empty())
@@ -881,7 +1011,7 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *key, siz
             selectTask();
         }
     }
-    c.queued = false;
+    c.queued = c.busy = c.busyInvalid = false;
     c.lastSeen = ticks();
     c.online = true;
     c.state = state;
@@ -942,7 +1072,7 @@ const char *summary()
     if (c.demo)
         return "Demo";
     if (c.view == View::Wait)
-        return expired() ? "Check link" : c.delivered ? "Delivered" : "Sending";
+        return c.busy ? "Busy" : expired() ? "Check link" : c.delivered ? "Delivered" : "Sending";
     if (c.view == View::Review)
         return "Review";
     if (!c.outbox.empty())
@@ -960,6 +1090,8 @@ bool key(Mesh &mesh, uint32_t code)
     if (code == Escape) {
         if (c.view == View::Wait)
             abandon(mesh);
+        else if (c.view == View::Paused)
+            c.busy = c.busyInvalid = false;
         if (c.view == View::Main) {
             if (!c.demo)
                 return false;
@@ -968,8 +1100,8 @@ bool key(Mesh &mesh, uint32_t code)
         }
         if (c.op == Turn && (c.view == View::Reader || c.view == View::Paused || c.view == View::Wait))
             returnToTurns();
-        else if (c.view == View::Confirm || c.view == View::Review || c.view == View::Reader || c.view == View::Result ||
-                 c.view == View::Estimate || (c.view == View::List && c.op == Turns) ||
+        else if (reloadTurns() || c.view == View::Confirm || c.view == View::Review || c.view == View::Reader ||
+                 c.view == View::Result || c.view == View::Estimate || (c.view == View::List && c.op == Turns) ||
                  ((c.view == View::Paused || c.view == View::Wait) && (c.op == History || c.op == Report || c.op == Activity)) ||
                  (c.view == View::Compose && c.task))
             selectTask();
@@ -1095,7 +1227,9 @@ bool key(Mesh &mesh, uint32_t code)
             retryRequest(mesh, false);
         break;
     case View::Error:
-        if (enter)
+        if (reloadTurns() && (enter || code == 'r' || code == 'R'))
+            request(mesh, Turns, c.task);
+        else if (enter)
             show(View::Main);
         break;
     case View::List: {
@@ -1274,11 +1408,16 @@ void drawView(slint::ListFrame &p)
             paragraph(p, trStatic(p.language, "No queued commands."), 120);
         for (unsigned i = 0; i < c.outbox.size(); i++) {
             auto &q = c.outbox[i];
+            const auto wait = busyRemaining(q.busyStarted, q.busyDuration);
             p.row(37 + 36 * i, 36, i == c.index, icons::Chat, q.title,
-                  trStatic(p.language, q.frame.bytes[3] == Create ? "New" : "Reply"),
+                  wait ? std::to_string(wait) + " " + trStatic(p.language, "sec")
+                       : trStatic(p.language, q.frame.bytes[3] == Create ? "New" : "Reply"),
                   std::string(reinterpret_cast<const char *>(q.frame.bytes + HEADER), q.frame.size - HEADER));
         }
-        p.footer("Back", "Up / Dn", "Del", "Send");
+        p.footer("Back", "Up / Dn", "Del",
+                 c.index < c.outbox.size() && busyRemaining(c.outbox[c.index].busyStarted, c.outbox[c.index].busyDuration)
+                     ? "Wait"
+                     : "Send");
         break;
     case View::List:
     case View::Nodes:
@@ -1333,25 +1472,32 @@ void drawView(slint::ListFrame &p)
                   144);
         p.footer("Back", "", "", "Open");
         break;
-    case View::Paused:
+    case View::Paused: {
+        const auto wait = busyRemaining();
         p.title(trStatic(p.language, "Download paused"), "MW3.1");
-        paragraph(p,
-                  std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
-                      trStatic(p.language, "fragments") + "\n" + trStatic(p.language, "Task not stopped."),
-                  144);
-        p.footer("Cancel", "", "", "Resume");
+        std::string text = std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
+                           trStatic(p.language, "fragments") + "\n";
+        if (wait)
+            text += retryIn(p.language, wait) + "\n";
+        paragraph(p, text + trStatic(p.language, "Task not stopped."), 144);
+        p.footer("Cancel", "", "", wait ? "Wait" : "Resume");
         break;
-    case View::Wait:
+    }
+    case View::Wait: {
+        const auto wait = busyRemaining();
         p.title("MeshWork", c.object ? (wire::EXTENDED ? "MW3.1 / " : "MW3 / ") + nodeId(c.gateway) : nodeId(c.gateway));
         p.row(50, 40, false, icons::Network, trStatic(p.language, "Radio"),
               trStatic(p.language, c.delivered ? "Delivered"
                                    : c.failed  ? "Failed"
                                                : "Sent"));
         p.row(90, 40, false, icons::Tool, trStatic(p.language, "Gateway"),
-              trStatic(p.language, expired()          ? "No reply"
+              trStatic(p.language, wait               ? "Busy"
+                                   : expired()        ? "No reply"
                                    : c.retry.attempts ? "Repair"
                                                       : "Waiting"));
-        if (c.object && objects.parts() && !expired())
+        if (wait)
+            p.text(12, 136, 296, retryIn(p.language, wait), 14);
+        else if (c.object && objects.parts() && !expired())
             p.text(12, 157, 296,
                    (wire::EXTENDED ? "MW3.1  " : "MW3  ") + std::to_string(objects.done()) + " / " +
                        std::to_string(objects.parts()) + " " + trStatic(p.language, "fragments"),
@@ -1359,14 +1505,20 @@ void drawView(slint::ListFrame &p)
         else
             p.text(12, 157, 296, trStatic(p.language, expired() ? "Retry uses the same request ID." : "Esc leaves this screen."),
                    14);
+        if (wait && c.object && objects.parts())
+            p.text(12, 160, 296,
+                   std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " " +
+                       trStatic(p.language, "fragments"),
+                   14);
         if (wire::EXTENDED && c.object)
             p.text(12, 184, 296, trStatic(p.language, "Esc cancels transfer only."), 14);
         p.footer("Back", wire::EXTENDED && c.object ? "P Pause" : "", "", expired() ? "Retry" : "Wait");
         break;
+    }
     case View::Error:
-        p.title("MeshWork", trStatic(p.language, "Check link"));
+        p.title("MeshWork", trStatic(p.language, reloadTurns() ? "Turns" : "Check link"));
         paragraph(p, c.localError ? trStatic(p.language, c.error.c_str()) : c.error.c_str(), 160);
-        p.footer("Back", "", "", "Menu");
+        p.footer("Back", reloadTurns() ? "R" : "", "", reloadTurns() ? "Refresh" : "Menu");
         break;
     case View::Detail:
         detail(p);

@@ -1,5 +1,6 @@
 #pragma once
 #include "MeshWorkProtocol.h"
+#include <memory>
 #include <string>
 
 namespace flipctl::meshwork::wire
@@ -9,6 +10,7 @@ enum class Progress { Ignore, Advanced, Complete, Invalid };
 class Objects
 {
     struct Workspace;
+    struct Partial;
     Workspace *work = nullptr;
     uint64_t mask = 0;
     uint16_t length = 0;
@@ -27,9 +29,13 @@ class Objects
     void clear();
     size_t cacheBytes() const;
     bool begin(const Frame &plain, Frame &packet, const Frame *retry = nullptr);
+    using Saved = std::unique_ptr<Partial, void (*)(Partial *)>;
+    bool activeRequest(const Frame &packet) const;
+    bool save(Saved &saved) const;
+    void restore(Saved &saved);
     Progress append(const uint8_t *p, size_t size);
     bool repair(Frame &packet, bool selective);
-    bool resume(Frame &packet);
+    bool resume(Frame &packet, bool forceFull = false);
     bool hasTail() const { return length != 0; }
     void accept();
     void refresh(uint32_t task, const Versions &versions);

@@ -17,4 +17,9 @@ for extended in 0 1; do
 	"${CXX:-c++}" "$@" -Wall -Wextra -Werror -DM9_MW31="$extended" "$variant/MeshWorkObjects.cpp" \
 		"$variant/MeshWorkProtocol.cpp" "$root/bin/meshwork/objects.cpp" "$tmp"/*.o -o "$tmp/objects"
 	"$tmp/objects"
+	checks="$variant/slint/checks"
+	"${CXX:-c++}" "$@" -Wall -Wextra -Werror -DM9_MW31="$extended" -DM9_SIM_TEST -I"$checks/simulator" -I"$checks/stubs" \
+		"$variant/MeshWorkObjects.cpp" "$variant/MeshWorkProtocol.cpp" -x c++ "$checks/meshwork-reliability.cpp.in" \
+		-x none "$tmp"/*.o -o "$tmp/reliability"
+	"$tmp/reliability"
 done

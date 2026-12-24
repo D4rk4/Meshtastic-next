@@ -28,6 +28,17 @@ static void verifyTable()
     assert(std::strcmp(trStatic(Language::German, "Language"), "Sprache") == 0);
     assert(std::strcmp(trStatic(Language::Serbian, "Language"), "Jezik") == 0);
     assert(std::strcmp(trStatic(Language::Greek, "Language"), "Γλώσσα") == 0);
+    const char *meshworkLabels[] = {"Busy", "Retry in", "sec"};
+    for (const char *source : meshworkLabels) {
+        assert(trStatic(Language::English, source) == source);
+        for (unsigned i = 1; i < languages.size(); ++i) {
+            const char *localized = trStatic(Language(i), source);
+            assert(localized && *localized && std::strcmp(localized, source) != 0);
+        }
+    }
+    assert(std::strcmp(trStatic(Language::Russian, "Busy"), "Занят") == 0);
+    assert(std::strcmp(trStatic(Language::Russian, "Retry in"), "Повтор через") == 0);
+    assert(std::strcmp(trStatic(Language::Russian, "sec"), "с") == 0);
 }
 
 int main()

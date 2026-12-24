@@ -36,7 +36,10 @@ bool Objects::begin(const Frame &plain, Frame &out, const Frame *retry)
 Progress Objects::append(const uint8_t *, size_t) { ++appendCalls; return appendResult; }
 bool Objects::repair(Frame &, bool) { ++repairCalls; return repairable; }
 #ifndef M9_BASELINE
-bool Objects::resume(Frame &) { ++retryCalls; return repairable; }
+bool Objects::activeRequest(const Frame &) const { return false; }
+bool Objects::save(Saved &) const { return true; }
+void Objects::restore(Saved &) {}
+bool Objects::resume(Frame &, bool) { ++retryCalls; return repairable; }
 void Objects::refresh(uint32_t, const Versions &) {}
 #endif
 void Objects::accept() { ++acceptCalls; }
@@ -426,13 +429,14 @@ static void checkTurnTransfer(TestMesh &mesh)
     assert(list && list->bytes[3] == Turns && read32(list->bytes + 12) == 42);
     std::vector<uint8_t> rows(list->bytes, list->bytes + wire::PREFIX);
     rows[3] |= wire::CONTROL;
-    rows.insert(rows.end(), {0, 0, 2, 0, 0, 0, 0, 1, 'A'});
+    rows.insert(rows.end(), {0, 0x80, 1, 2, 3, 4, 5, 6, 7, 8, 2, 0, 0, 0, 0, 1, 'A'});
     feed(11, 10, true, rows.data(), rows.size());
     assert(c.view == View::List && c.rows.size() == 1);
     wire::beginResult = true;
     key(mesh, Enter);
     const auto *turn = take();
-    assert(turn && turn->bytes[3] == Turn && read32(turn->bytes + wire::HEADER) == 2);
+    assert(turn && turn->bytes[3] == Turn && turn->size == 30 && read32(turn->bytes + wire::HEADER) == 2 &&
+           !std::memcmp(turn->bytes + 22, rows.data() + 14, 8));
     auto late = packet(Turn, 42, 9, "late");
     key(mesh, 'P');
     const auto *cancel = take();
@@ -447,6 +451,86 @@ static void checkTurnTransfer(TestMesh &mesh)
     leave(mesh);
     cancel = take();
     assert(c.view == View::Main && cancel && cancel->bytes[3] == 33 && !take());
+}
+
+static std::pair<Frame, Frame> openTurnForError(TestMesh &mesh)
+{
+    resetMocks();
+    installPeer(mesh);
+    mesh.tx = true;
+    mesh.locked = false;
+    prepare(Read);
+    c.detail = "Task detail";
+    c.taskState = 9;
+    request(mesh, Turns, 42, 2);
+    const auto *list = take();
+    assert(list && list->bytes[3] == Turns && list->bytes[16] == 2);
+    const Frame originalList = *list;
+    std::vector<uint8_t> rows(list->bytes, list->bytes + wire::PREFIX);
+    rows[3] |= wire::CONTROL;
+    rows.insert(rows.end(), {2, 0x80, 1, 2, 3, 4, 5, 6, 7, 8, 2, 0, 0, 0, 0, 1, 'A'});
+    feed(11, 10, true, rows.data(), rows.size());
+    assert(c.view == View::List && c.page == 2 && c.rows.size() == 1);
+    wire::beginResult = true;
+    key(mesh, Enter);
+    const auto *turn = take();
+    assert(turn && turn->bytes[3] == Turn && c.view == View::Wait);
+    return {originalList, *turn};
+}
+
+static void remoteError()
+{
+    std::vector<uint8_t> reply(c.frame.bytes, c.frame.bytes + wire::PREFIX);
+    reply[3] = wire::ERROR_REPLY;
+    const std::string message = "Selection changed. Reopen the list.";
+    reply.insert(reply.end(), message.begin(), message.end());
+    feed(11, 10, true, reply.data(), reply.size());
+    assert(c.view == View::Error && !c.localError);
+}
+
+static void checkStaleTurnError(TestMesh &mesh)
+{
+    for (uint32_t code : std::array<uint32_t, 3>{'R', 'r', Enter}) {
+        const auto [list, turn] = openTurnForError(mesh);
+        remoteError();
+        key(mesh, code);
+        const auto *refresh = take();
+        assert(refresh && c.view == View::Wait && refresh->bytes[3] == Turns && refresh->size == 17 &&
+               read32(refresh->bytes + 12) == 42 && refresh->bytes[16] == 0 &&
+               memcmp(refresh->bytes + 4, turn.bytes + 4, 8) && memcmp(refresh->bytes + 4, list.bytes + 4, 8));
+        assert(!take());
+    }
+    openTurnForError(mesh);
+    remoteError();
+    key(mesh, Escape);
+    assert(c.view == View::Detail && c.task == 42 && c.detail == "Task detail" && !take());
+
+    resetMocks();
+    installPeer(mesh);
+    prepare(Read);
+    request(mesh, Read, 42);
+    assert(take());
+    remoteError();
+    key(mesh, 'R');
+    assert(c.view == View::Error && !take());
+    key(mesh, Enter);
+    assert(c.view == View::Main && !take());
+
+    prepare(Read);
+    request(mesh, Read, 42);
+    assert(take());
+    remoteError();
+    key(mesh, Escape);
+    assert(c.view == View::Main && !take());
+
+    prepare(Turn);
+    c.view = View::Error;
+    c.localError = true;
+    key(mesh, 'R');
+    assert(c.view == View::Error && !take());
+    key(mesh, Enter);
+    assert(c.view == View::Main && !take());
+    std::cout << "CHECK stale TURN error refresh and navigation passed\n";
 }
 #endif
 
@@ -818,6 +902,7 @@ int main()
     checkPairAndState(mesh);
 #if M9_MW31
     checkTurnTransfer(mesh);
+    checkStaleTurnError(mesh);
 #endif
     const char *seedText = std::getenv("M9_MESHWORK_SEED");
     if (seedText && *seedText) {

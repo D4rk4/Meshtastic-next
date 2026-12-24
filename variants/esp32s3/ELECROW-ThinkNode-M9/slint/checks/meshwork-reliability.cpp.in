@@ -1,0 +1,684 @@
+// Exercise the real Slint controller and object decoder through the MW3.1
+// revision and BUSY wire exchanges, including retry timing and clock wrap.
+#include "MeshWork.cpp"
+#include <SHA256.h>
+#include <cassert>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+using namespace flipctl;
+using namespace flipctl::meshwork;
+
+static uint32_t now = 100;
+uint32_t flipctl::ticks() { return now; }
+
+struct TestMesh final : Mesh {
+    NodeStore::Records peers;
+    geo::View camera;
+    bool tx = true, locked = false;
+    Status status() const override
+    {
+        return {"EU_868", "LongFast", "CLIENT", "83%", "M9", 10, 0, 0, 70, 60, 12,
+                true, true, tx, locked, true, false, false};
+    }
+    Panel panel() const override { return Panel::Home; }
+    const NodeStore::Records &nodes() const override { return peers; }
+    const char *channelName(uint32_t) const override { return ""; }
+    ChannelKey channelKey(uint32_t) const override { return ChannelKey::None; }
+    uint32_t chatId() const override { return 0; }
+    unsigned chatCount() const override { return 0; }
+    uint32_t chatAt(unsigned) const override { return 0; }
+    const ChatHistory *history(uint32_t) const override { return nullptr; }
+    const char *reply(unsigned) const override { return nullptr; }
+    bool send(uint32_t, const std::string &) override { return false; }
+    geo::View &mapView() override { return camera; }
+    bool drawMap(MapPixels &, bool, carto::Roads *) override { return false; }
+    bool act(Action, uint32_t) override { return false; }
+};
+
+static void setup(TestMesh &mesh)
+{
+    objects.clear();
+    c = Client{};
+    outbound = {};
+    testPeer = {1, 2, 3};
+    NodeRecord peer{};
+    peer.id = 11;
+    peer.hasKey = true;
+    peer.user.publicKeySize = 32;
+    mesh.peers.clear();
+    mesh.peers.emplace(11, peer);
+    mesh.tx = true;
+    mesh.locked = false;
+    c.own = 10;
+    c.gateway = 11;
+    c.pinned = testPeer;
+    c.task = 42;
+    c.session = {42, "Session"};
+    c.taskState = 9;
+    c.view = View::Detail;
+    c.online = true;
+    c.lastSeen = now;
+}
+
+static Frame sent(uint8_t opcode)
+{
+    const auto *packet = take();
+    assert(packet && packet->destination == 11 && packet->bytes[3] == opcode);
+    Frame copy = *packet;
+    assert(!take());
+    return copy;
+}
+
+static void feed(const std::vector<uint8_t> &p)
+{
+    receive(11, 10, true, testPeer.data(), testPeer.size(), p.data(), p.size());
+}
+
+static void advance(TestMesh &mesh, uint32_t ms)
+{
+    now += ms;
+    poll(mesh);
+}
+
+static bool same(const Frame &a, const Frame &b)
+{
+    return a.size == b.size && !std::memcmp(a.bytes, b.bytes, a.size);
+}
+
+static std::vector<uint8_t> busy(const Frame &q, unsigned seconds)
+{
+    std::vector<uint8_t> p(q.bytes, q.bytes + wire::PREFIX);
+    p[3] = 0xfe;
+    p.push_back(seconds & 255);
+    p.push_back((seconds >> 8) & 255);
+    return p;
+}
+
+static std::vector<uint8_t> list(const Frame &q, uint8_t page, bool more, uint32_t id)
+{
+    std::vector<uint8_t> p(q.bytes, q.bytes + wire::PREFIX);
+    p[3] = wire::CONTROL | Turns;
+    p.insert(p.end(), {page, uint8_t(0x80 | more), 0x45, 0x23, 0, 0x67, 0x89, 0xab, 0xcd, uint8_t(page + 1),
+                       uint8_t(id), uint8_t(id >> 8), uint8_t(id >> 16),
+                       uint8_t(id >> 24), 9, 1, 'Q'});
+    return p;
+}
+
+static std::vector<std::vector<uint8_t>> fragments(const Frame &q, const std::string &text)
+{
+    std::vector<uint8_t> raw(23 + text.size());
+    std::memcpy(raw.data(), q.bytes + wire::PREFIX, 4);
+    raw[4] = 9;
+    raw[5] = text.size();
+    raw[6] = text.size() >> 8;
+    SHA256 hash;
+    hash.update(text.data(), text.size());
+    hash.finalize(raw.data() + 7, 16);
+    std::memcpy(raw.data() + 23, text.data(), text.size());
+    const size_t total = (raw.size() + 172) / 173;
+    std::vector<std::vector<uint8_t>> result;
+    for (size_t i = 0; i < total; ++i) {
+        std::vector<uint8_t> p(q.bytes, q.bytes + wire::PREFIX);
+        p[3] = 128;
+        p.push_back(i);
+        p.push_back(total);
+        auto first = raw.begin() + i * 173;
+        auto last = raw.begin() + std::min(raw.size(), (i + 1) * 173);
+        p.insert(p.end(), first, last);
+        result.push_back(std::move(p));
+    }
+    return result;
+}
+
+static bool screenContains(const char *text)
+{
+    slint::Frame result{};
+    std::array<Icon, 6> icons{};
+    slint::ListFrame::Storage storage;
+    slint::ListFrame frame(result, icons, storage);
+    draw(frame);
+    frame.finish();
+    for (unsigned i = 0; i < std::size(result.details); ++i)
+        if (result.details[i] && std::strstr(result.details[i], text))
+            return true;
+    for (unsigned i = 0; i < result.blockCount; ++i)
+        if (result.blocks[i].label && std::strstr(result.blocks[i].label, text))
+            return true;
+    return false;
+}
+
+static void turnCodec()
+{
+    wire::Objects decoder;
+    Frame q{}, encoded;
+    q.bytes[0] = 'M'; q.bytes[1] = 'W'; q.bytes[2] = 3; q.bytes[3] = Turn;
+    q.bytes[4] = 1;
+    write32(q.bytes + 12, 42);
+    write32(q.bytes + 18, 1234);
+    q.bytes[23] = 7; // A nonzero revision may contain zero octets.
+    q.size = 30;
+    if (!wire::EXTENDED) {
+        assert(!decoder.begin(q, encoded));
+        return;
+    }
+    assert(decoder.begin(q, encoded) && same(q, encoded));
+    auto old = q;
+    old.size = 22;
+    assert(!decoder.begin(old, encoded));
+    auto zero = q;
+    std::memset(zero.bytes + 22, 0, 8);
+    assert(!decoder.begin(zero, encoded));
+    auto bad = q;
+    bad.bytes[17] = 1;
+    assert(!decoder.begin(bad, encoded));
+    assert(decoder.begin(q, encoded, &q) && same(q, encoded));
+    bad = q;
+    bad.bytes[29] ^= 1;
+    assert(!decoder.begin(q, encoded, &bad));
+}
+
+static void turnsControlCodec()
+{
+    Frame request{};
+    request.bytes[0] = 'M'; request.bytes[1] = 'W'; request.bytes[2] = 3; request.bytes[3] = Turns;
+    request.bytes[4] = 3;
+    request.bytes[16] = 7;
+    write32(request.bytes + 12, 42);
+    request.size = wire::HEADER;
+    auto packet = list(request, 7, false, 1);
+    packet.resize(22);
+    wire::Control result;
+    if (!wire::EXTENDED) {
+        assert(!wire::decodeControl(request, packet.data(), packet.size(), result));
+        return;
+    }
+    assert(wire::decodeControl(request, packet.data(), packet.size(), result));
+    assert(result.page == 7 && !result.more && result.data == packet.data() + 22 && result.size == 0);
+    assert(!std::memcmp(result.turnToken.data(), packet.data() + 14, 8));
+    packet[13] = 0x81;
+    for (unsigned i = 1; i <= 4; ++i) {
+        packet.insert(packet.end(), {uint8_t(i), 0, 0, 0, 9, 35});
+        packet.insert(packet.end(), 35, 'X');
+    }
+    assert(packet.size() == 186 && wire::decodeControl(request, packet.data(), packet.size(), result));
+    assert(result.more && result.size == 164);
+    packet.resize(22);
+    for (unsigned i = 1; i <= 5; ++i)
+        packet.insert(packet.end(), {uint8_t(i), 0, 0, 0, 9, 1, 'X'});
+    assert(!wire::decodeControl(request, packet.data(), packet.size(), result));
+    packet.resize(22);
+    packet.insert(packet.end(), {0, 0, 0, 0, 9, 1, 'X'});
+    assert(!wire::decodeControl(request, packet.data(), packet.size(), result));
+    packet.resize(22);
+    packet.insert(packet.end(), {1, 0, 0, 0, 9, 1, 0xff});
+    assert(!wire::decodeControl(request, packet.data(), packet.size(), result));
+}
+
+static void turnsUseDisplayedRevision(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    key(mesh, 't');
+    auto first = sent(Turns);
+    feed(list(first, 0, true, 123));
+    assert(c.view == View::List && c.rows[0].id == 123);
+    key(mesh, Right);
+    auto second = sent(Turns);
+    assert(std::memcmp(first.bytes + 4, second.bytes + 4, 8));
+    auto answer = list(second, 1, false, 456);
+    auto malformed = answer;
+    malformed[12] = 0;
+    feed(malformed);
+    malformed = answer; malformed[13] = 0; feed(malformed);
+    malformed = answer; malformed[13] = 0x82; feed(malformed);
+    malformed = answer; std::memset(malformed.data() + 14, 0, 8); feed(malformed);
+    malformed = answer; malformed.resize(21); feed(malformed);
+    malformed = answer; malformed.resize(14); malformed[13] = 0; feed(malformed);
+    malformed = answer; malformed[27] = 36; malformed.resize(28 + 36, 'X'); feed(malformed);
+    assert(c.view == View::Wait);
+    feed(answer);
+    assert(c.view == View::List && c.page == 1 && c.rows[0].id == 456);
+    key(mesh, Enter);
+    auto turn = sent(Turn);
+    assert(turn.size == 30 && read32(turn.bytes + 18) == 456);
+    assert(!std::memcmp(turn.bytes + 22, answer.data() + 14, 8));
+    assert(std::memcmp(turn.bytes + 22, turn.bytes + 4, 8));
+    advance(mesh, 45000);
+    assert(same(turn, sent(Turn)));
+    key(mesh, 'p');
+    sent(33);
+    key(mesh, Enter);
+    assert(same(turn, sent(Turn)));
+    for (const auto &p : fragments(turn, std::string(200, 'a')))
+        feed(p);
+    assert(c.view == View::Reader);
+    key(mesh, 'r');
+    auto refresh = sent(Turn);
+    assert(refresh.size == 30 && !std::memcmp(refresh.bytes + 22, answer.data() + 14, 8));
+    for (const auto &p : fragments(refresh, std::string(200, 'a')))
+        feed(p);
+    key(mesh, Escape);
+    assert(c.view == View::List && c.page == 1 && c.rows[0].id == 456);
+    key(mesh, Enter);
+    auto reopened = sent(Turn);
+    assert(reopened.size == 30 && !std::memcmp(reopened.bytes + 22, answer.data() + 14, 8));
+    key(mesh, Escape);
+    sent(33);
+    key(mesh, Left);
+    auto back = sent(Turns);
+    auto previous = list(back, 0, true, 987);
+    feed(previous);
+    key(mesh, Enter);
+    auto backTurn = sent(Turn);
+    assert(read32(backTurn.bytes + 18) == 987 && !std::memcmp(backTurn.bytes + 22, previous.data() + 14, 8));
+}
+
+static void busyControl(TestMesh &mesh)
+{
+    now = std::numeric_limits<uint32_t>::max() - 15000;
+    setup(mesh);
+    request(mesh, Overview);
+    const auto q = sent(Overview);
+    auto p = busy(q, 60);
+    for (unsigned seconds : {0U, 3601U})
+        feed(busy(q, seconds));
+    auto wrong = p; wrong[4] ^= 1; feed(wrong);
+    wrong = p; wrong[3] = 0xfd; feed(wrong);
+    wrong = p; wrong.pop_back(); feed(wrong);
+    wrong = p; wrong.push_back(0); feed(wrong);
+    auto other = testPeer; other[0] ^= 1;
+    receive(11, 10, false, testPeer.data(), testPeer.size(), p.data(), p.size());
+    receive(12, 10, true, testPeer.data(), testPeer.size(), p.data(), p.size());
+    receive(11, 10, true, other.data(), other.size(), p.data(), p.size());
+    assert(c.view == View::Wait && !screenContains("Busy"));
+    feed(p);
+    if (!wire::EXTENDED) {
+        assert(!screenContains("Busy"));
+        advance(mesh, 45000);
+        assert(same(q, sent(Overview)));
+        return;
+    }
+    assert(screenContains("Busy") && std::string(summary()) == "Busy");
+    delivery(11, q.packetId, true);
+    advance(mesh, 45000);
+    key(mesh, Enter);
+    assert(!take() && c.retry.attempts == 0 && c.retry.misses == 0 && screenContains("Busy"));
+    advance(mesh, 14999);
+    assert(!take());
+    advance(mesh, 1);
+    assert(same(q, sent(Overview)));
+    assert(c.retry.attempts == 0 && c.retry.misses == 0);
+    feed(busy(q, 1));
+    key(mesh, Escape);
+    assert(c.view == View::Main);
+    advance(mesh, 5000);
+    assert(!take());
+}
+
+static void busyFragmentsAndPause(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    request(mesh, History, 42);
+    auto seed = sent(History);
+    feed(fragments(seed, "cached")[0]);
+    assert(c.view == View::Reader);
+    request(mesh, History, 42, 0, {}, true);
+    const auto q = sent(History);
+    assert(q.bytes[16] == 16 && q.size == wire::HEADER + 16);
+    auto parts = fragments(q, std::string(400, 'b'));
+    assert(parts.size() == 3);
+    feed(parts[0]);
+    assert(objects.done() == 1);
+    feed(busy(q, 10));
+    auto conflicting = parts[0];
+    conflicting[20] ^= 1;
+    feed(conflicting);
+    assert(!take() && objects.done() == 1);
+    feed(parts[1]);
+    assert(objects.done() == 2 && screenContains("Busy"));
+    advance(mesh, 9999);
+    key(mesh, Enter);
+    assert(!take() && objects.done() == 2);
+    advance(mesh, 1);
+    assert(same(q, sent(History)) && objects.done() == 2);
+    feed(parts[2]);
+    assert(c.view == View::Reader && c.body == std::string(400, 'b'));
+
+    request(mesh, History, 42, 0, {}, true);
+    const auto invalid = sent(History);
+    auto validParts = fragments(invalid, std::string(200, 'c'));
+    auto damaged = validParts[1];
+    damaged.back() ^= 1;
+    feed(busy(invalid, 1));
+    feed(validParts[0]);
+    feed(damaged);
+    assert(!take());
+    advance(mesh, 1000);
+    assert(same(invalid, sent(History)));
+    for (const auto &part : validParts)
+        feed(part);
+    assert(c.view == View::Reader && c.body == std::string(200, 'c'));
+
+    request(mesh, Activity, 42);
+    const auto paused = sent(Activity);
+    feed(busy(paused, 2));
+    key(mesh, 'p');
+    sent(33);
+    assert(c.view == View::Paused);
+    key(mesh, Enter);
+    assert(c.view == View::Paused && !take());
+    advance(mesh, 2000);
+    assert(!take());
+    key(mesh, Enter);
+    assert(same(paused, sent(Activity)));
+    feed(busy(paused, 1));
+    leave(mesh);
+    sent(33);
+    advance(mesh, 5000);
+    assert(c.view == View::Main && !take());
+}
+
+static void busyBoundsAndCompletion(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    request(mesh, Overview);
+    const auto q = sent(Overview);
+    c.retry.attempts = 8;
+    c.retry.misses = 3;
+    feed(busy(q, 3600));
+    advance(mesh, 3599999);
+    key(mesh, Enter);
+    assert(!take() && screenContains("Busy"));
+    feed(busy(q, 1));
+    advance(mesh, 999);
+    assert(!take());
+    advance(mesh, 1);
+    assert(same(q, sent(Overview)) && c.retry.attempts == 8 && c.retry.misses == 3);
+
+    setup(mesh);
+    c.target = {42, "Session"};
+    request(mesh, Reply, 42, 0, "original payload");
+    const auto command = sent(Reply);
+    assert(c.outbox.size() == 1);
+    feed(busy(command, 1));
+    advance(mesh, 1000);
+    assert(same(command, sent(Reply)) && c.outbox.size() == 1);
+    feed(busy(command, 5));
+    feed(fragments(command, "accepted")[0]);
+    assert(c.view == View::Result && c.outbox.empty());
+    advance(mesh, 6000);
+    assert(!take());
+}
+
+static void busyQueuedCommandReopened(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    c.target = {42, "Session"};
+    request(mesh, Reply, 42, 0, "payload stays queued");
+    const auto command = sent(Reply);
+    const auto parts = fragments(command, std::string(200, 'd'));
+    feed(parts[0]);
+    feed(busy(command, 10));
+    assert(objects.done() == 1 && c.outbox.size() == 1);
+    leave(mesh);
+    sent(33);
+    show(View::Outbox);
+    key(mesh, Enter);
+    assert(c.view == View::Wait && screenContains("Busy") && !take() && objects.done() == 1);
+    advance(mesh, 9999);
+    key(mesh, Enter);
+    assert(!take());
+    advance(mesh, 1);
+    assert(same(command, sent(Reply)) && objects.done() == 1);
+    feed(parts[1]);
+    assert(c.view == View::Result && c.outbox.empty() && c.body == std::string(200, 'd'));
+
+    setup(mesh);
+    c.target = {42, "Session"};
+    request(mesh, Reply, 42, 0, "payload stays queued");
+    const auto delayed = sent(Reply);
+    const auto delayedParts = fragments(delayed, std::string(200, 'e'));
+    feed(delayedParts[0]);
+    feed(busy(delayed, 2));
+    leave(mesh);
+    sent(33);
+    advance(mesh, 2000);
+    show(View::Outbox);
+    key(mesh, Enter);
+    assert(same(delayed, sent(Reply)) && objects.done() == 1);
+    feed(delayedParts[1]);
+    assert(c.view == View::Result && c.outbox.empty() && c.body == std::string(200, 'e'));
+}
+
+static void busyRepairPreservesMissingSet(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    request(mesh, History, 42);
+    const auto notYetRepaired = sent(History);
+    const auto delayedParts = fragments(notYetRepaired, std::string(400, 'j'));
+    feed(delayedParts[0]);
+    feed(delayedParts[2]);
+    advance(mesh, 6000);
+    feed(busy(notYetRepaired, 1));
+    assert(!take());
+    advance(mesh, 1000);
+    assert(same(notYetRepaired, sent(History)));
+    feed(delayedParts[1]);
+    assert(c.view == View::Reader);
+
+    setup(mesh);
+    request(mesh, History, 42);
+    const auto query = sent(History);
+    const auto parts = fragments(query, std::string(1800, 'f'));
+    assert(parts.size() == 11);
+    for (size_t i = 0; i < parts.size(); ++i)
+        if (i != 1 && i != 9)
+            feed(parts[i]);
+    advance(mesh, 6000);
+    const auto mask = sent(32);
+    assert(mask.size == 18 && mask.bytes[12] == 2 && mask.bytes[13] == 2);
+    feed(busy(mask, 2));
+    feed(parts[1]);
+    advance(mesh, 1999);
+    key(mesh, Enter);
+    assert(!take());
+    advance(mesh, 1);
+    const auto repair = sent(31);
+    assert(repair.size == 14 && repair.bytes[12] == 8 && repair.bytes[13] == 2 &&
+           !std::memcmp(repair.bytes + 4, query.bytes + 4, 8) && repair.packetId != mask.packetId);
+    feed(parts[9]);
+    assert(c.view == View::Reader && c.body == std::string(1800, 'f'));
+
+    setup(mesh);
+    request(mesh, History, 42);
+    const auto original = sent(History);
+    const auto good = fragments(original, std::string(200, 'g'));
+    auto corrupt = good[1];
+    corrupt.back() ^= 1;
+    feed(good[0]);
+    feed(corrupt);
+    const auto full = sent(30);
+    feed(busy(full, 1));
+    advance(mesh, 1000);
+    const auto fullRetry = sent(30);
+    assert(same(full, fullRetry) && fullRetry.packetId != full.packetId);
+    feed(good[0]);
+    feed(good[1]);
+    assert(c.view == View::Reader && c.body == std::string(200, 'g'));
+
+    setup(mesh);
+    request(mesh, History, 42);
+    const auto invalid = sent(History);
+    const auto repairParts = fragments(invalid, std::string(400, 'h'));
+    feed(repairParts[0]);
+    feed(repairParts[2]);
+    advance(mesh, 6000);
+    const auto pendingRepair = sent(31);
+    feed(busy(pendingRepair, 1));
+    auto damaged = repairParts[1];
+    damaged.back() ^= 1;
+    feed(damaged);
+    advance(mesh, 1000);
+    assert(same(invalid, sent(History)));
+    for (const auto &part : repairParts)
+        feed(part);
+    assert(c.view == View::Reader && c.body == std::string(400, 'h'));
+}
+
+static void busyRepairQueuedCommand(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    for (bool reopenEarly : {true, false}) {
+        setup(mesh);
+        c.target = {42, "Session"};
+        request(mesh, Reply, 42, 0, "keep this command");
+        const auto command = sent(Reply);
+        const auto parts = fragments(command, std::string(400, 'i'));
+        feed(parts[0]);
+        feed(parts[2]);
+        advance(mesh, 6000);
+        const auto repair = sent(31);
+        feed(busy(repair, 2));
+        leave(mesh);
+        const auto cancel = sent(33);
+        if (!reopenEarly)
+            advance(mesh, 2000);
+        show(View::Outbox);
+        key(mesh, Enter);
+        if (reopenEarly) {
+            assert(c.view == View::Wait && screenContains("Busy") && !take() && objects.done() == 2);
+            feed(busy(repair, 2));
+            advance(mesh, 1999);
+            assert(!take());
+            advance(mesh, 1);
+        }
+        assert(same(command, c.outbox[0].sent));
+        const auto resumed = sent(31);
+        assert(same(repair, resumed) && resumed.packetId != repair.packetId && resumed.packetId != cancel.packetId &&
+               same(command, c.outbox[0].sent));
+        feed(parts[1]);
+        assert(c.view == View::Result && c.outbox.empty() && c.body == std::string(400, 'i'));
+    }
+}
+
+// Once the gateway defers FULL, late progress must not turn it into a selective repair.
+static void deferredFullWithProgress(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    for (bool reopen : {false, true}) {
+        setup(mesh);
+        c.target = {42, "Session"};
+        request(mesh, Reply, 42, 0, "send once");
+        const auto command = sent(Reply);
+        const auto parts = fragments(command, std::string(400, 'f'));
+        auto bad = parts[2];
+        bad.back() ^= 1;
+        feed(parts[0]);
+        feed(parts[1]);
+        feed(bad);
+        const auto full = sent(30);
+        feed(busy(full, 1));
+        feed(parts[0]);
+        if (reopen) {
+            leave(mesh);
+            sent(33);
+            request(mesh, History, 42);
+            feed(fragments(sent(History), "history")[0]);
+            show(View::Outbox);
+            key(mesh, Enter);
+        }
+        advance(mesh, 999);
+        assert(!take() && objects.done() == 1);
+        advance(mesh, 1);
+        const auto retry = sent(30);
+        assert(same(full, retry) && retry.packetId != full.packetId && objects.done() == 1);
+        feed(parts[1]);
+        feed(parts[2]);
+        assert(c.view == View::Result && c.outbox.empty() && c.body == std::string(400, 'f'));
+    }
+}
+
+// A different object can reuse the decoder while a command is waiting in the outbox.
+static void interleavedReplies(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    std::array<Frame, 2> repairs;
+    std::array<std::vector<std::vector<uint8_t>>, 2> packets;
+    for (unsigned i = 0; i < 2; ++i) {
+        c.target = {42 + i, "Session"};
+        request(mesh, Reply, 42 + i, 0, i ? "second" : "first");
+        packets[i] = fragments(sent(Reply), std::string(400, 'a' + i));
+        feed(packets[i][0]);
+        feed(packets[i][2]);
+        advance(mesh, 6000);
+        repairs[i] = sent(31);
+        feed(busy(repairs[i], 30));
+        leave(mesh);
+        sent(33);
+    }
+    request(mesh, History, 42);
+    feed(fragments(sent(History), "history")[0]);
+    assert(c.view == View::Reader);
+    for (unsigned i = 0; i < 2; ++i) {
+        show(View::Outbox);
+        key(mesh, Enter);
+        assert(objects.done() == 2 && objects.parts() == 3 && !take());
+        advance(mesh, i ? 6000 : 24000);
+        const auto retry = sent(31);
+        assert(same(repairs[i], retry) && retry.packetId != repairs[i].packetId);
+        feed(packets[i][1]);
+        assert(c.view == View::Result && c.outbox.size() == 1 - i && c.body == std::string(400, 'a' + i));
+    }
+}
+
+// After the deadline a paused transfer must show Resume without a stale zero-second BUSY.
+static void pausedCountdown(TestMesh &mesh)
+{
+    if (!wire::EXTENDED)
+        return;
+    setup(mesh);
+    request(mesh, History, 42);
+    auto q = sent(History);
+    feed(busy(q, 1));
+    key(mesh, 'p');
+    sent(33);
+    assert(screenContains("Retry in 1") && screenContains("Task not stopped."));
+    advance(mesh, 1000);
+    assert(!take() && !screenContains("Busy") && !screenContains("Retry in"));
+    key(mesh, Enter);
+    assert(same(q, sent(History)));
+}
+
+int main()
+{
+    TestMesh mesh;
+    turnCodec();
+    turnsControlCodec();
+    turnsUseDisplayedRevision(mesh);
+    busyControl(mesh);
+    busyFragmentsAndPause(mesh);
+    busyBoundsAndCompletion(mesh);
+    busyQueuedCommandReopened(mesh);
+    busyRepairPreservesMissingSet(mesh);
+    busyRepairQueuedCommand(mesh);
+    deferredFullWithProgress(mesh);
+    interleavedReplies(mesh);
+    pausedCountdown(mesh);
+    std::cout << "PASS " << (wire::EXTENDED ? "MW3.1" : "MW3") << " Slint reliability\n";
+}
